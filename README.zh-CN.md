@@ -39,7 +39,7 @@ VoidCast 不把媒体解码、节点计算、控制界面和视频输出全塞�
 
 ## 实际界面演示
 
-以下截图直接采集自本机运行的原生 GPU **`voidcast-studio`** 桌面窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` DX12 后端，NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，已嵌入 Windows EXE 资源图标与实时窗口标题栏图标，默认中文界面并支持 `中 / EN` 实时切换，预置纯程序化内置示例素材）。
+以下截图直接采集自本机运行的原生 GPU **`voidcast-studio`** 桌面窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` + 真实 `wgpu 31.0.1` 6 组 WGSL 实时着色器与 4 轨 GPU 合成管线，DX12 后端 / NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，已嵌入 Windows EXE 资源图标与实时窗口标题栏图标，默认中文界面并支持 `中 / EN` 实时切换，预置纯程序化 WGSL 示例素材）。
 
 ### 原生 GPU 引擎启动开屏动画
 
@@ -99,7 +99,7 @@ VoidCast 将舞台呈现、主引擎计算与桌面控制拆分为清晰边界�
 $env:CGO_ENABLED="0"
 go build ./...
 go test -v ./...
-go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./pkg/protocol
+go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./internal/deck ./internal/mod ./pkg/protocol
 
 # 2. Rust 工作区：ABI 内存布局、原生核、保底呈现器与控制端测试
 cargo test --workspace

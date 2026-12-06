@@ -10,9 +10,12 @@ default = []
 # Native GPU GPUI + gpui-component UI window (verified on Rust 1.95 x86_64-pc-windows-gnu).
 # Kept optional in Phase 0 so 3-OS CI remains fast and free of Linux X11/Wayland dev headers;
 # enable with `--features gpui-ui` to build & launch the full GPU ShadCN Studio window.
-gpui-ui = ["dep:gpui", "dep:gpui-component"]
+gpui-ui = ["dep:gpui", "dep:gpui-component", "dep:voidcast-native", "dep:image", "dep:smallvec"]
 
 [dependencies]
 voidcast-abi = { path = "../voidcast-abi" }
+voidcast-native = { path = "../voidcast-native", optional = true }
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
 gpui-component = { version = "0.5.1", default-features = false, optional = true }
+image = { version = "0.25", optional = true }
+smallvec = { version = "1", optional = true }

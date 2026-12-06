@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod hwdec;
 pub mod msdf;
+pub mod renderer;
 pub mod vram_pool;
 
 use core::pin::Pin;

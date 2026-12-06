@@ -308,6 +308,24 @@ impl StudioTheme {
         *self = Self::new(next);
     }
 
+    /// Tight Pro-Studio dock corner radius (`1px` hairline edge-to-edge panels).
+    #[inline]
+    pub const fn pro_dock_radius_px(&self) -> f32 {
+        1.0
+    }
+
+    /// Tight Pro-Studio inner control radius (`3px`).
+    #[inline]
+    pub const fn pro_control_radius_px(&self) -> f32 {
+        3.0
+    }
+
+    /// Micro Pro-Studio indicator radius (`2px`).
+    #[inline]
+    pub const fn pro_badge_radius_px(&self) -> f32 {
+        2.0
+    }
+
     /// Audits every semantic pair against `min_ratio` (4.5 for WCAG 2.1 AA normal text).
     pub fn verify_wcag_aa(&self) -> Result<(), Vec<String>> {
         const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
@@ -327,6 +345,70 @@ impl StudioTheme {
             Err(failures)
         }
     }
+}
+
+/// Converts a [`Color`] to GPUI [`gpui::Rgba`].
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub fn to_gpui_rgb(c: Color) -> gpui::Rgba {
+    gpui::rgb(((u32::from(c.r)) << 16) | ((u32::from(c.g)) << 8) | u32::from(c.b))
+}
+
+/// Converts a [`Color`] to GPUI [`gpui::Hsla`].
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub fn to_gpui_hsla(c: Color) -> gpui::Hsla {
+    gpui::Hsla::from(to_gpui_rgb(c))
+}
+
+/// Synchronizes `gpui-component` global theme tokens with VoidCast's [`StudioTheme`]
+/// so `Resizable`, `TabBar`, `PopupMenu`, `Tooltip`, and `Scrollbar` share the
+/// exact 1px `#2e2e2a` Pro-Studio ShadCN chrome.
+#[cfg(feature = "gpui-ui")]
+pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
+    let p = studio.palette;
+    let mode = match studio.mode {
+        ThemeMode::DarkStudio => gpui_component::ThemeMode::Dark,
+        ThemeMode::WarmLight => gpui_component::ThemeMode::Light,
+    };
+    let theme = gpui_component::Theme::global_mut(cx);
+    theme.mode = mode;
+    theme.radius = gpui::px(studio.pro_control_radius_px());
+    theme.radius_lg = gpui::px(studio.pro_dock_radius_px());
+    theme.tile_radius = gpui::px(0.0);
+    theme.shadow = false;
+    theme.colors.background = to_gpui_hsla(p.background);
+    theme.colors.border = to_gpui_hsla(p.border);
+    theme.colors.drag_border = to_gpui_hsla(p.preview);
+    theme.colors.popover = to_gpui_hsla(p.popover);
+    theme.colors.popover_foreground = to_gpui_hsla(p.foreground);
+    theme.colors.foreground = to_gpui_hsla(p.foreground);
+    theme.colors.muted = to_gpui_hsla(p.card);
+    theme.colors.muted_foreground = to_gpui_hsla(p.muted_foreground);
+    theme.colors.primary = to_gpui_hsla(p.primary);
+    theme.colors.primary_foreground = to_gpui_hsla(p.primary_foreground);
+    theme.colors.primary_hover = to_gpui_hsla(p.primary);
+    theme.colors.primary_active = to_gpui_hsla(p.primary);
+    theme.colors.secondary = to_gpui_hsla(p.popover);
+    theme.colors.secondary_foreground = to_gpui_hsla(p.secondary_foreground);
+    theme.colors.secondary_hover = to_gpui_hsla(p.border);
+    theme.colors.secondary_active = to_gpui_hsla(p.border);
+    theme.colors.accent = to_gpui_hsla(p.popover);
+    theme.colors.accent_foreground = to_gpui_hsla(p.foreground);
+    theme.colors.tab_bar = to_gpui_hsla(p.card);
+    theme.colors.tab_bar_segmented = to_gpui_hsla(p.background);
+    theme.colors.tab = gpui::transparent_black();
+    theme.colors.tab_foreground = to_gpui_hsla(p.muted_foreground);
+    theme.colors.tab_active = to_gpui_hsla(p.popover);
+    theme.colors.tab_active_foreground = to_gpui_hsla(p.foreground);
+    theme.colors.input = to_gpui_hsla(p.border);
+    theme.colors.caret = to_gpui_hsla(p.preview);
+    theme.colors.scrollbar = to_gpui_hsla(p.background);
+    theme.colors.scrollbar_thumb = to_gpui_hsla(p.border);
+    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.muted_foreground);
+    theme.colors.danger = to_gpui_hsla(p.destructive);
+    theme.colors.danger_foreground = to_gpui_hsla(p.destructive_foreground);
+    theme.colors.ring = to_gpui_hsla(p.preview);
 }
 
 #[cfg(test)]

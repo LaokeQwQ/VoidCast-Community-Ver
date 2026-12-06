@@ -82,7 +82,7 @@ jobs:
       - name: Enforce 0 B/op and 0 allocs/op Hot-Path Benchmarks (R3)
         shell: bash
         run: |
-          BENCH_OUT=$(go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./pkg/protocol)
+          BENCH_OUT=$(go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./internal/deck ./internal/mod ./pkg/protocol)
           echo "$BENCH_OUT"
           if echo "$BENCH_OUT" | grep -E '^Benchmark' | grep -vE '[[:space:]]0[[:space:]]+B/op[[:space:]]+0[[:space:]]+allocs/op'; then
             echo "ERROR: Redline R3 violated — non-zero allocation detected in hot-path benchmark!"

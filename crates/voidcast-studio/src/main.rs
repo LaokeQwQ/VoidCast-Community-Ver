@@ -4,10 +4,14 @@
 
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
+#[cfg(feature = "gpui-ui")]
+pub mod gpu_preview;
 pub mod i18n;
 pub mod preview;
 pub mod telemetry;
 pub mod theme;
+#[cfg(feature = "gpui-ui")]
+pub mod widgets;
 pub mod win_icon;
 pub mod workspace;
 

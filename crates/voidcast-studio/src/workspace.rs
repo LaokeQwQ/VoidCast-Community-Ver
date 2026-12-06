@@ -9,8 +9,20 @@
 
 use std::fmt;
 
+use crate::i18n::Strings;
+
 /// Minimum interactive hit target dimension in On-Air live show mode (logical px).
 pub const ON_AIR_MIN_HIT_TARGET_PX: f32 = 48.0;
+
+/// Built-in 6 WGSL starter sample mappings `(layer, col, shader_id)`.
+pub const STARTER_SLOT_LAYOUT: [(u16, u16, u8); 6] = [
+    (0, 0, 0), // AudioFft
+    (0, 1, 4), // TestBars
+    (1, 0, 1), // PrismBeams
+    (1, 1, 3), // PulseScan
+    (2, 0, 2), // GlitchWave
+    (3, 0, 5), // StageGrid
+];
 
 /// Studio operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,6 +137,9 @@ pub struct ClipSlot {
     pub label: String,
     pub has_media: bool,
     pub active: bool,
+    pub persistent: bool,
+    /// Built-in WGSL shader id (`0..=5`) when populated with a procedural generator.
+    pub shader_kind: Option<u8>,
 }
 
 /// Virtualized Clip Matrix backing 500+ slots without instantiating off-screen UI elements.
@@ -139,19 +154,26 @@ pub struct ClipMatrixModel {
 
 impl ClipMatrixModel {
     /// Creates a matrix of `layers x columns` (e.g. `8 x 64 = 512` slots).
+    /// Only the 6 built-in WGSL starter samples are pre-populated; all other slots start empty.
     pub fn new(layers: u16, columns: u16) -> Self {
         let total = usize::from(layers) * usize::from(columns);
         let mut slots = Vec::with_capacity(total);
         for layer in 0..layers {
             for column in 0..columns {
                 let id = u32::from(layer) * u32::from(columns) + u32::from(column);
+                let starter = STARTER_SLOT_LAYOUT
+                    .iter()
+                    .find(|&&(l, c, _)| l == layer && c == column)
+                    .map(|&(_, _, s)| s);
                 slots.push(ClipSlot {
                     id,
                     layer,
                     column,
                     label: format!("L{}-C{}", layer + 1, column + 1),
-                    has_media: id % 3 == 0,
+                    has_media: starter.is_some(),
                     active: false,
+                    persistent: false,
+                    shader_kind: starter,
                 });
             }
         }
@@ -166,6 +188,24 @@ impl ClipMatrixModel {
 
     pub fn total_slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Returns an immutable reference to a slot `(layer, column)`.
+    pub fn slot(&self, layer: u16, column: u16) -> Option<&ClipSlot> {
+        if layer >= self.layers || column >= self.columns {
+            return None;
+        }
+        let idx = usize::from(layer) * usize::from(self.columns) + usize::from(column);
+        self.slots.get(idx)
+    }
+
+    /// Returns a mutable reference to a slot `(layer, column)`.
+    pub fn slot_mut(&mut self, layer: u16, column: u16) -> Option<&mut ClipSlot> {
+        if layer >= self.layers || column >= self.columns {
+            return None;
+        }
+        let idx = usize::from(layer) * usize::from(self.columns) + usize::from(column);
+        self.slots.get_mut(idx)
     }
 
     /// Returns only the visible virtualized slice for a scrolled viewport (`O(viewport)`).
@@ -305,17 +345,22 @@ impl NodeGraphCanvas {
         let mut canvas = Self {
             nodes: Vec::new(),
             edges: Vec::new(),
-            selected_node: Some(1),
+            selected_node: Some(2),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
             next_id: 1,
         };
-        let src = canvas.push_node_unchecked(GraphNodeKind::Top, "HAP_Deck_1", 80.0, 120.0);
-        let fx = canvas.push_node_unchecked(GraphNodeKind::Top, "WGSL_ChromaKey", 320.0, 120.0);
-        let out = canvas.push_node_unchecked(GraphNodeKind::Output, "LED_Main_Out", 580.0, 120.0);
+        let src = canvas.push_node_unchecked(GraphNodeKind::Top, "Audio_FFT_TOP", 32.0, 56.0);
+        let chop = canvas.push_node_unchecked(GraphNodeKind::Chop, "Env_Beat_CHOP", 32.0, 152.0);
+        let fx = canvas.push_node_unchecked(GraphNodeKind::Compute, "Stage_Comp_WGSL", 178.0, 102.0);
+        let out = canvas.push_node_unchecked(GraphNodeKind::Output, "Main_LED_OUT", 324.0, 102.0);
         canvas.edges.push(GraphEdge {
             from_node: src,
+            to_node: fx,
+        });
+        canvas.edges.push(GraphEdge {
+            from_node: chop,
             to_node: fx,
         });
         canvas.edges.push(GraphEdge {
@@ -334,7 +379,7 @@ impl NodeGraphCanvas {
             title: title.to_string(),
             x,
             y,
-            cooked_this_frame: kind == GraphNodeKind::Output || id <= 3,
+            cooked_this_frame: kind == GraphNodeKind::Output || id <= 4,
         });
         id
     }
@@ -353,7 +398,7 @@ pub struct WgslEditorState {
 impl Default for WgslEditorState {
     fn default() -> Self {
         Self {
-            shader_name: "chroma_grade.wgsl".to_string(),
+            shader_name: "stage_compositor.wgsl".to_string(),
             source: "@fragment fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    return vec4<f32>(uv, 0.25, 1.0);\n}".to_string(),
             dirty: false,
             compiled_generation: 1,
@@ -413,7 +458,7 @@ pub enum ArenaInspectorTab {
     NodeGraph,
 }
 
-/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `Files` | `Outputs`).
+/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `Samples` | `Advanced Output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArenaBrowserTab {
     Effects,
@@ -430,13 +475,48 @@ pub enum CrossfaderBus {
     B,
 }
 
-/// Resolume Arena layer blend modes.
+/// Parameter modulation source attached to any continuous slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ModSource {
+    #[default]
+    None,
+    Fft,
+    Bpm,
+    Lfo,
+    Env,
+}
+
+impl ModSource {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::None => Self::Fft,
+            Self::Fft => Self::Bpm,
+            Self::Bpm => Self::Lfo,
+            Self::Lfo => Self::Env,
+            Self::Env => Self::None,
+        }
+    }
+
+    pub const fn short_label(self, s: &Strings) -> &'static str {
+        match self {
+            Self::None => s.mod_none,
+            Self::Fft => s.mod_fft,
+            Self::Bpm => s.mod_bpm,
+            Self::Lfo => s.mod_lfo,
+            Self::Env => s.mod_env,
+        }
+    }
+}
+
+/// Resolume Arena layer blend modes (mapped 1:1 to WGSL compositor modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlendMode {
     Alpha,
     Add,
     Screen,
     FiftyAdd,
+    Multiply,
+    LumaKey,
 }
 
 impl BlendMode {
@@ -446,6 +526,8 @@ impl BlendMode {
             Self::Add => "Add",
             Self::Screen => "Screen",
             Self::FiftyAdd => "50 Add",
+            Self::Multiply => "Multiply",
+            Self::LumaKey => "LumaKey",
         }
     }
 
@@ -454,7 +536,9 @@ impl BlendMode {
             Self::Alpha => Self::Add,
             Self::Add => Self::Screen,
             Self::Screen => Self::FiftyAdd,
-            Self::FiftyAdd => Self::Alpha,
+            Self::FiftyAdd => Self::Multiply,
+            Self::Multiply => Self::LumaKey,
+            Self::LumaKey => Self::Alpha,
         }
     }
 }
@@ -488,14 +572,26 @@ pub struct ArenaLayerState {
     pub solo: bool,
     pub bus: CrossfaderBus,
     pub audio_level: f32,
+    pub auto_transition_sec: f32,
+    pub scale: f32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub rotation_deg: f32,
+    pub mod_opacity: ModSource,
+    pub mod_scale: ModSource,
+    pub mod_rotation: ModSource,
 }
 
 /// Interactive effect slot inside the Layer Inspector Effects Stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArenaEffectSlot {
+    pub kind_id: u8,
     pub name: &'static str,
     pub bypassed: bool,
+    pub opacity: f32,
+    pub param_value: f32,
     pub param_summary: &'static str,
+    pub mod_source: ModSource,
 }
 
 /// Resolume Arena workstation state layered cleanly over `StudioWorkspace`.
@@ -504,6 +600,9 @@ pub struct ArenaDeckState {
     pub active_deck: usize,
     pub decks: Vec<&'static str>,
     pub active_column: Option<u16>,
+    pub selected_layer: usize,
+    pub selected_clip: Option<(u16, u16)>,
+    pub preview_shader: Option<u8>,
     pub bpm: f32,
     pub beat_phase: f32,
     pub fft_sync: bool,
@@ -511,27 +610,43 @@ pub struct ArenaDeckState {
     pub blackout: bool,
     pub freeze_hold: bool,
     pub global_bypass: bool,
+    pub show_test_card: bool,
+    pub show_shortcuts: bool,
     pub master_opacity: f32,
     pub crossfader: f32,
+    pub take_active: bool,
+    pub take_mix: f32,
     pub layer_strips: [ArenaLayerState; 4],
     pub inspector_tab: ArenaInspectorTab,
     pub browser_tab: ArenaBrowserTab,
     pub browser_filter: &'static str,
+    pub browser_search: String,
+    pub browser_category: u8,
     pub clip_playing: bool,
     pub clip_play_mode: ClipPlayMode,
     pub clip_speed: f32,
     pub clip_playhead: f32,
+    pub clip_in_norm: f32,
+    pub clip_out_norm: f32,
+    pub clip_reverse: bool,
+    pub beat_loopr: Option<u8>,
+    pub clip_cues: [Option<f32>; 6],
     pub active_cue: u8,
     pub preview_playing: bool,
     pub effects_stack: Vec<ArenaEffectSlot>,
+    pub edge_blend_pct: f32,
+    pub slice_corners: [[f32; 2]; 4],
 }
 
 impl Default for ArenaDeckState {
     fn default() -> Self {
         Self {
             active_deck: 0,
-            decks: vec!["Starter Deck"],
+            decks: vec!["Deck 1", "Deck 2"],
             active_column: Some(0),
+            selected_layer: 0,
+            selected_clip: Some((0, 0)),
+            preview_shader: Some(3),
             bpm: 128.00,
             beat_phase: 0.25,
             fft_sync: true,
@@ -539,8 +654,12 @@ impl Default for ArenaDeckState {
             blackout: false,
             freeze_hold: false,
             global_bypass: false,
+            show_test_card: false,
+            show_shortcuts: false,
             master_opacity: 1.0,
             crossfader: 0.22,
+            take_active: false,
+            take_mix: 0.0,
             layer_strips: [
                 ArenaLayerState {
                     name: "L1 Main",
@@ -549,58 +668,111 @@ impl Default for ArenaDeckState {
                     solo: false,
                     bus: CrossfaderBus::A,
                     audio_level: 0.85,
+                    auto_transition_sec: 0.5,
+                    scale: 1.0,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::None,
+                    mod_scale: ModSource::Fft,
+                    mod_rotation: ModSource::None,
                 },
                 ArenaLayerState {
-                    name: "L2 Tunnel",
-                    blend: BlendMode::Screen,
+                    name: "L2 Prism",
+                    blend: BlendMode::Add,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::B,
                     audio_level: 0.62,
+                    auto_transition_sec: 1.2,
+                    scale: 1.04,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::Bpm,
+                    mod_scale: ModSource::None,
+                    mod_rotation: ModSource::Lfo,
                 },
                 ArenaLayerState {
-                    name: "L3 FX Over",
-                    blend: BlendMode::Alpha,
+                    name: "L3 Glitch",
+                    blend: BlendMode::Screen,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::None,
-                    audio_level: 0.0,
+                    audio_level: 0.24,
+                    auto_transition_sec: 0.0,
+                    scale: 1.0,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::None,
+                    mod_scale: ModSource::None,
+                    mod_rotation: ModSource::None,
                 },
                 ArenaLayerState {
-                    name: "L4 Text",
+                    name: "L4 Grid",
                     blend: BlendMode::FiftyAdd,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::None,
-                    audio_level: 0.0,
+                    audio_level: 0.18,
+                    auto_transition_sec: 0.8,
+                    scale: 1.0,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::None,
+                    mod_scale: ModSource::None,
+                    mod_rotation: ModSource::None,
                 },
             ],
             inspector_tab: ArenaInspectorTab::Layer,
             browser_tab: ArenaBrowserTab::Effects,
             browser_filter: "",
+            browser_search: String::new(),
+            browser_category: 0,
             clip_playing: true,
             clip_play_mode: ClipPlayMode::Loop,
             clip_speed: 1.00,
             clip_playhead: 0.42,
+            clip_in_norm: 0.0,
+            clip_out_norm: 1.0,
+            clip_reverse: false,
+            beat_loopr: None,
+            clip_cues: [Some(0.0), Some(0.25), Some(0.5), None, None, None],
             active_cue: 1,
             preview_playing: true,
             effects_stack: vec![
                 ArenaEffectSlot {
+                    kind_id: 0,
                     name: "Chroma Grade",
                     bypassed: false,
-                    param_summary: "Sat 1.18 · Warm",
+                    opacity: 0.88,
+                    param_value: 1.18,
+                    param_summary: "Sat 1.18",
+                    mod_source: ModSource::None,
                 },
                 ArenaEffectSlot {
+                    kind_id: 1,
                     name: "RGB Shift",
                     bypassed: false,
-                    param_summary: "Offset 2.4px",
+                    opacity: 0.65,
+                    param_value: 2.4,
+                    param_summary: "2.4 px",
+                    mod_source: ModSource::Fft,
                 },
                 ArenaEffectSlot {
+                    kind_id: 2,
                     name: "Vignette",
                     bypassed: true,
-                    param_summary: "Radius 0.78",
+                    opacity: 0.72,
+                    param_value: 0.78,
+                    param_summary: "R 0.78",
+                    mod_source: ModSource::None,
                 },
             ],
+            edge_blend_pct: 0.18,
+            slice_corners: [[0.06, 0.08], [0.94, 0.05], [0.96, 0.94], [0.04, 0.92]],
         }
     }
 }
@@ -824,6 +996,8 @@ impl StudioWorkspace {
                 label: format!("L{}-C{}", next_layer + 1, col + 1),
                 has_media: false,
                 active: false,
+                persistent: false,
+                shader_kind: None,
             });
         }
         self.clip_matrix.layers = new_layers;
@@ -896,6 +1070,118 @@ impl StudioWorkspace {
                 .all(|d| d.hit_target_px >= ON_AIR_MIN_HIT_TARGET_PX)
     }
 
+    /// Resolume Arena thumbnail click: triggers the clip live on its layer.
+    pub fn trigger_clip_live(&mut self, layer: u16, column: u16) -> Result<u32, StudioError> {
+        let id = self.clip_matrix.trigger_slot(layer, column)?;
+        if usize::from(layer) < self.arena.layer_strips.len() {
+            self.arena.selected_layer = usize::from(layer);
+        }
+        self.arena.selected_clip = Some((layer, column));
+        if let Some(slot) = self.clip_matrix.slot(layer, column) {
+            if let Some(shader) = slot.shader_kind {
+                self.arena.preview_shader = Some(shader);
+            }
+        }
+        if self.arena.clip_play_mode == ClipPlayMode::OneShot {
+            self.arena.clip_playhead = self.arena.clip_in_norm;
+            self.arena.clip_playing = true;
+        }
+        Ok(id)
+    }
+
+    /// Resolume Arena titlebar click: selects & previews clip WITHOUT interrupting live Program.
+    pub fn select_clip_for_preview(&mut self, layer: u16, column: u16) -> Result<(), StudioError> {
+        let Some(slot) = self.clip_matrix.slot(layer, column) else {
+            return Err(StudioError::OutOfBounds("clip_slot"));
+        };
+        let shader = slot.shader_kind;
+        if usize::from(layer) < self.arena.layer_strips.len() {
+            self.arena.selected_layer = usize::from(layer);
+        }
+        self.arena.selected_clip = Some((layer, column));
+        if let Some(sh) = shader {
+            self.arena.preview_shader = Some(sh);
+        }
+        Ok(())
+    }
+
+    /// Assigns a built-in shader source/sample into a clip slot (empty or occupied).
+    pub fn assign_slot_shader(
+        &mut self,
+        layer: u16,
+        column: u16,
+        shader_id: u8,
+        label: &str,
+    ) -> Result<(), StudioError> {
+        self.require_authoring("assign_slot_shader")?;
+        let slot = self
+            .clip_matrix
+            .slot_mut(layer, column)
+            .ok_or(StudioError::OutOfBounds("clip_slot"))?;
+        slot.has_media = true;
+        slot.shader_kind = Some(shader_id % 6);
+        slot.label = label.to_string();
+        self.arena.selected_clip = Some((layer, column));
+        self.arena.preview_shader = Some(shader_id % 6);
+        Ok(())
+    }
+
+    /// Clears a clip slot back to empty state (and stops it if active).
+    pub fn clear_slot(&mut self, layer: u16, column: u16) -> Result<(), StudioError> {
+        self.require_authoring("clear_slot")?;
+        let slot = self
+            .clip_matrix
+            .slot_mut(layer, column)
+            .ok_or(StudioError::OutOfBounds("clip_slot"))?;
+        let was_active = slot.active;
+        let slot_id = slot.id;
+        slot.has_media = false;
+        slot.active = false;
+        slot.persistent = false;
+        slot.shader_kind = None;
+        slot.label = format!("L{}-C{}", layer + 1, column + 1);
+        if was_active {
+            let l = usize::from(layer);
+            if self.clip_matrix.active_slot_per_layer.get(l).copied().flatten() == Some(slot_id) {
+                self.clip_matrix.active_slot_per_layer[l] = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Toggles persistent flag on a clip slot.
+    pub fn toggle_slot_persistent(&mut self, layer: u16, column: u16) -> Result<bool, StudioError> {
+        self.require_authoring("toggle_slot_persistent")?;
+        let slot = self
+            .clip_matrix
+            .slot_mut(layer, column)
+            .ok_or(StudioError::OutOfBounds("clip_slot"))?;
+        slot.persistent = !slot.persistent;
+        Ok(slot.persistent)
+    }
+
+    /// Toggles or appends an effect in the Effects Stack (active = not bypassed).
+    pub fn toggle_or_add_effect(&mut self, kind_id: u8, name: &'static str, summary: &'static str) {
+        if let Some(existing) = self
+            .arena
+            .effects_stack
+            .iter_mut()
+            .find(|fx| fx.kind_id == kind_id)
+        {
+            existing.bypassed = !existing.bypassed;
+        } else {
+            self.arena.effects_stack.push(ArenaEffectSlot {
+                kind_id,
+                name,
+                bypassed: false,
+                opacity: 0.85,
+                param_value: 1.0,
+                param_summary: summary,
+                mod_source: ModSource::None,
+            });
+        }
+    }
+
     /// Triggers all 4 visible Resolume Arena layers in `col` simultaneously.
     pub fn trigger_arena_column(&mut self, col: u16) -> Result<(), StudioError> {
         if col >= self.clip_matrix.columns {
@@ -939,7 +1225,7 @@ impl StudioWorkspace {
         }
     }
 
-    /// Cycles a layer's blend mode (`Alpha` -> `Add` -> `Screen` -> `50 Add`).
+    /// Cycles a layer's blend mode (`Alpha` -> `Add` -> `Screen` -> `50 Add` -> `Multiply` -> `LumaKey`).
     pub fn cycle_layer_blend(&mut self, layer: usize) {
         if let Some(strip) = self.arena.layer_strips.get_mut(layer) {
             strip.blend = strip.blend.next();
@@ -954,6 +1240,132 @@ impl StudioWorkspace {
     /// Scales BPM by factor (e.g. `0.5` for `÷2`, `2.0` for `×2`).
     pub fn scale_bpm(&mut self, factor: f32) {
         self.arena.bpm = (self.arena.bpm * factor).clamp(40.0, 240.0);
+    }
+
+    /// Starts a 500ms Smoothstep GPU TAKE transition from Preview to Program.
+    pub fn start_take_transition(&mut self) {
+        self.arena.take_active = true;
+        self.arena.take_mix = 0.0;
+    }
+
+    /// Advances playback, BPM beat clock, BeatLoopr slicing, and 500ms TAKE crossfade.
+    pub fn advance_playback(&mut self, dt_sec: f32) {
+        let dt = dt_sec.max(0.0);
+        // Advance beat phase (0..1 per beat)
+        let beats_per_sec = self.arena.bpm / 60.0;
+        self.arena.beat_phase = (self.arena.beat_phase + dt * beats_per_sec).fract();
+
+        // Advance 500ms Smoothstep TAKE transition
+        if self.arena.take_active {
+            self.arena.take_mix = (self.arena.take_mix + dt * 2.0).min(1.0);
+            if self.arena.take_mix >= 1.0 {
+                self.arena.take_active = false;
+                self.arena.take_mix = 0.0;
+                // Commit preview clip/shader onto selected layer
+                if let Some((l, c)) = self.arena.selected_clip {
+                    let _ = self.clip_matrix.trigger_slot(l, c);
+                } else {
+                    let next_col = match self.arena.active_column {
+                        Some(0) => 1,
+                        _ => 0,
+                    };
+                    let _ = self.trigger_arena_column(next_col);
+                }
+            }
+        }
+
+        // Advance clip playhead obeying Loop / Bounce / OneShot / Pause & BeatLoopr
+        if !self.arena.clip_playing || self.arena.clip_play_mode == ClipPlayMode::Pause {
+            return;
+        }
+        let (range_in, range_out) = if let Some(loopr) = self.arena.beat_loopr {
+            let span = match loopr {
+                1 => 0.0625, // 1/4 beat of 4-beat bar
+                2 => 0.125,  // 1/2 beat
+                3 => 0.25,   // 1 beat
+                _ => 0.5,    // 2 beats
+            };
+            let start = self.arena.clip_in_norm.clamp(0.0, 1.0 - span);
+            (start, (start + span).min(1.0))
+        } else {
+            let lo = self.arena.clip_in_norm.clamp(0.0, 0.95);
+            let hi = self.arena.clip_out_norm.clamp(lo + 0.05, 1.0);
+            (lo, hi)
+        };
+
+        let speed = self.arena.clip_speed.clamp(0.1, 4.0);
+        let step = dt * 0.25 * speed;
+        match self.arena.clip_play_mode {
+            ClipPlayMode::Loop => {
+                let mut next = self.arena.clip_playhead + step;
+                if next > range_out || next < range_in {
+                    next = range_in + ((next - range_in).rem_euclid((range_out - range_in).max(0.01)));
+                }
+                self.arena.clip_playhead = next;
+            }
+            ClipPlayMode::Bounce => {
+                if self.arena.clip_reverse {
+                    let next = self.arena.clip_playhead - step;
+                    if next <= range_in {
+                        self.arena.clip_playhead = range_in;
+                        self.arena.clip_reverse = false;
+                    } else {
+                        self.arena.clip_playhead = next;
+                    }
+                } else {
+                    let next = self.arena.clip_playhead + step;
+                    if next >= range_out {
+                        self.arena.clip_playhead = range_out;
+                        self.arena.clip_reverse = true;
+                    } else {
+                        self.arena.clip_playhead = next;
+                    }
+                }
+            }
+            ClipPlayMode::OneShot => {
+                let next = self.arena.clip_playhead + step;
+                if next >= range_out {
+                    self.arena.clip_playhead = range_out;
+                    self.arena.clip_playing = false;
+                } else {
+                    self.arena.clip_playhead = next;
+                }
+            }
+            ClipPlayMode::Pause => {}
+        }
+    }
+
+    /// Resets selected layer transform parameters back to neutral defaults.
+    pub fn reset_layer_transform(&mut self, layer: usize) {
+        if let Some(strip) = self.arena.layer_strips.get_mut(layer) {
+            strip.scale = 1.0;
+            strip.pos_x = 0.0;
+            strip.pos_y = 0.0;
+            strip.rotation_deg = 0.0;
+        }
+        let _ = self.clip_matrix.set_layer_opacity(layer as u16, 1.0);
+    }
+
+    /// Resets output slice offsets & 4-corner perspective quad (blocked in On-Air).
+    pub fn reset_slice_warp(&mut self) -> Result<(), StudioError> {
+        self.require_authoring("reset_slice_warp")?;
+        if let Some(slice) = self.slices.first_mut() {
+            slice.offset_x_px = 0.0;
+            slice.offset_y_px = 0.0;
+        }
+        self.arena.slice_corners = [[0.06, 0.08], [0.94, 0.05], [0.96, 0.94], [0.04, 0.92]];
+        self.arena.edge_blend_pct = 0.18;
+        Ok(())
+    }
+
+    /// Resets the entire composition to default starter state (blocked in On-Air).
+    pub fn reset_composition(&mut self) -> Result<(), StudioError> {
+        self.require_authoring("reset_composition")?;
+        *self = Self::new();
+        let _ = self.clip_matrix.trigger_slot(0, 0);
+        let _ = self.clip_matrix.trigger_slot(1, 0);
+        let _ = self.clip_matrix.trigger_slot(3, 0);
+        Ok(())
     }
 }
 
@@ -970,6 +1382,10 @@ mod tests {
             ws.clip_matrix.total_slots()
         );
         assert_eq!(ws.clip_matrix.total_slots(), 512);
+
+        // Only the 6 built-in starter samples are populated initially
+        let populated = ws.clip_matrix.slots.iter().filter(|s| s.has_media).count();
+        assert_eq!(populated, 6);
 
         // Virtualized viewport returns only requested visible columns
         let window = ws.clip_matrix.visible_window(10, 8);
@@ -1119,5 +1535,51 @@ mod tests {
         for layer in 0..4 {
             assert_eq!(ws.clip_matrix.active_slot_per_layer[layer], None);
         }
+    }
+
+    #[test]
+    fn preview_selection_does_not_interrupt_live_program_and_playback_modes_differ() {
+        let mut ws = StudioWorkspace::new();
+        ws.trigger_clip_live(0, 0).unwrap();
+        assert_eq!(ws.clip_matrix.active_slot_per_layer[0], Some(0));
+
+        // Selecting clip (1, 1) for preview MUST NOT alter active Program on layer 1
+        ws.select_clip_for_preview(1, 1).unwrap();
+        assert_eq!(ws.clip_matrix.active_slot_per_layer[1], None);
+        assert_eq!(ws.arena.selected_clip, Some((1, 1)));
+        assert_eq!(ws.arena.preview_shader, Some(3));
+
+        // Bounce reverses at range_out
+        ws.arena.clip_play_mode = ClipPlayMode::Bounce;
+        ws.arena.clip_playhead = 0.95;
+        ws.arena.clip_reverse = false;
+        ws.advance_playback(0.5);
+        assert!(ws.arena.clip_reverse);
+
+        // OneShot stops at range_out
+        ws.arena.clip_play_mode = ClipPlayMode::OneShot;
+        ws.arena.clip_playing = true;
+        ws.arena.clip_playhead = 0.96;
+        ws.advance_playback(0.5);
+        assert!(!ws.arena.clip_playing);
+
+        // Pause holds playhead steady
+        ws.arena.clip_play_mode = ClipPlayMode::Pause;
+        ws.arena.clip_playhead = 0.33;
+        ws.advance_playback(1.0);
+        assert!((ws.arena.clip_playhead - 0.33).abs() < 1e-6);
+
+        // Assign & clear empty slot
+        ws.assign_slot_shader(0, 4, 2, "Custom Glitch").unwrap();
+        assert!(ws.clip_matrix.slot(0, 4).unwrap().has_media);
+        ws.toggle_slot_persistent(0, 4).unwrap();
+        assert!(ws.clip_matrix.slot(0, 4).unwrap().persistent);
+        ws.clear_slot(0, 4).unwrap();
+        assert!(!ws.clip_matrix.slot(0, 4).unwrap().has_media);
+
+        // Effects toggle
+        let initial_bypassed = ws.arena.effects_stack[0].bypassed;
+        ws.toggle_or_add_effect(0, "Chroma Grade", "Sat");
+        assert_ne!(ws.arena.effects_stack[0].bypassed, initial_bypassed);
     }
 }

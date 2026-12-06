@@ -20,7 +20,9 @@ func TestDaemonCLIModesAndRedlines(t *testing.T) {
 	if code := run([]string{"--check-redlines"}, &out, &errBuf); code != 0 {
 		t.Fatalf("--check-redlines exit=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "redlines OK") {
+	if !strings.Contains(out.String(), "redlines OK") ||
+		!strings.Contains(out.String(), "Deck=8Lx64Cx8D") ||
+		!strings.Contains(out.String(), "Mod=256Slots") {
 		t.Fatalf("unexpected --check-redlines output: %q", out.String())
 	}
 

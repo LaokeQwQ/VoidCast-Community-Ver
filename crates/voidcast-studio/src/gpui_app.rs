@@ -1,23 +1,34 @@
 //! Native GPU ShadCN Studio Window built on Zed's `gpui` + `gpui-component`.
 //!
 //! Zero WebView, Zero Chromium, Zero browser dependency (Redline R2).
-//! Supports Chinese-first (`zh-CN`) & English (`en-US`) i18n, starter procedural sample clips,
-//! full Resolume Arena 7 Authoring workspace, and a structurally separate On-Air console.
+//! Powered by real `wgpu 31.0.1` WGSL shaders (`voidcast_native::renderer::OffscreenStageRenderer`),
+//! Pro-Studio 1px resizable split-pane layout, continuous-drag recessed sliders,
+//! 4x MSAA `gpui::canvas` Node Graph / 2D Slice Mapping / Stereo VU, and a dedicated On-Air Console.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, rgb, size, App, Context, Div, FocusHandle, Focusable, FontWeight,
-    Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit, Render, Rgba, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, img, prelude::*, px, size, AnyElement, App, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render, RenderImage,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_component::input::{Input, InputState};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem};
+use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{h_flex, v_flex, Root, Sizable as _};
 
+use crate::gpu_preview::{load_png_as_render_image, GpuPreviewPipeline};
 use crate::i18n::{strings, Locale, Strings};
 use crate::telemetry::TelemetryBank;
-use crate::theme::{Color, StudioPalette, StudioTheme, ThemeMode};
+use crate::theme::{sync_gpui_component_theme, to_gpui_rgb, Color, StudioTheme, ThemeMode};
+use crate::widgets::{
+    clip_timeline_canvas, compact_inline_fader, node_graph_canvas, recessed_slider,
+    slice_mapping_canvas, stereo_vu_canvas, CompactFaderSpec, ParamDragId, RecessedSliderSpec,
+};
 use crate::win_icon;
 use crate::workspace::{
     ArenaBrowserTab, ArenaInspectorTab, BlendMode, ClipPlayMode, CrossfaderBus, StudioMode,
@@ -26,7 +37,7 @@ use crate::workspace::{
 
 const VISIBLE_LAYERS: usize = 4;
 const VISIBLE_COLS: usize = 8;
-const SPLASH_DURATION_SECS: f32 = 2.2;
+const SPLASH_DURATION_SECS: f32 = 2.0;
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/brand/voidcast-logo.png");
 
 /// Controls whether the application boots through the animated GPU Splash Screen.
@@ -37,115 +48,52 @@ pub enum StartupMode {
     NoSplash,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArtworkKind {
-    AudioSpectrum,
-    TestBars,
-    LaserBeams,
-    PulseScan,
-    GlitchWave,
-    MsdfTitle,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SampleKind {
-    AudioFft,
-    TestBars,
-    PrismBeams,
-    PulseScan,
-    GlitchWave,
-    StageTitle,
-}
-
-impl SampleKind {
-    const fn short_name(self, s: &Strings) -> &'static str {
-        match self {
-            Self::AudioFft => s.sample_audio_fft_short,
-            Self::TestBars => s.sample_test_bars_short,
-            Self::PrismBeams => s.sample_prism_beams_short,
-            Self::PulseScan => s.sample_pulse_scan_short,
-            Self::GlitchWave => s.sample_glitch_wave_short,
-            Self::StageTitle => s.sample_stage_title_short,
-        }
-    }
-
-    const fn full_name(self, s: &Strings) -> &'static str {
-        match self {
-            Self::AudioFft => s.sample_audio_fft_full,
-            Self::TestBars => s.sample_test_bars_full,
-            Self::PrismBeams => s.sample_prism_beams_full,
-            Self::PulseScan => s.sample_pulse_scan_full,
-            Self::GlitchWave => s.sample_glitch_wave_full,
-            Self::StageTitle => s.sample_stage_title_full,
-        }
-    }
-
-    const fn codec(self) -> &'static str {
-        match self {
-            Self::AudioFft => "CHOP",
-            Self::TestBars => "GEN",
-            Self::PrismBeams | Self::PulseScan | Self::GlitchWave => "WGSL",
-            Self::StageTitle => "MSDF",
-        }
-    }
-
-    const fn vram_mb(self) -> u32 {
-        match self {
-            Self::AudioFft => 8,
-            Self::TestBars => 4,
-            Self::PrismBeams => 12,
-            Self::PulseScan => 10,
-            Self::GlitchWave => 14,
-            Self::StageTitle => 16,
-        }
-    }
-
-    const fn artwork(self) -> ArtworkKind {
-        match self {
-            Self::AudioFft => ArtworkKind::AudioSpectrum,
-            Self::TestBars => ArtworkKind::TestBars,
-            Self::PrismBeams => ArtworkKind::LaserBeams,
-            Self::PulseScan => ArtworkKind::PulseScan,
-            Self::GlitchWave => ArtworkKind::GlitchWave,
-            Self::StageTitle => ArtworkKind::MsdfTitle,
-        }
-    }
-}
-
-/// Built-in procedural starter sample slots ONLY (6 genuine starter samples, remaining slots empty).
-const STARTER_SAMPLES: [(u16, u16, SampleKind); 6] = [
-    (0, 0, SampleKind::AudioFft),
-    (0, 1, SampleKind::TestBars),
-    (1, 0, SampleKind::PrismBeams),
-    (1, 1, SampleKind::PulseScan),
-    (2, 0, SampleKind::GlitchWave),
-    (3, 0, SampleKind::StageTitle),
-];
-
 #[inline]
-fn starter_sample_at(layer: u16, col: u16) -> Option<SampleKind> {
-    STARTER_SAMPLES
-        .iter()
-        .find(|&&(l, c, _)| l == layer && c == col)
-        .map(|&(_, _, kind)| kind)
+const fn shader_title(shader_id: u8, s: &Strings) -> &'static str {
+    match shader_id % 6 {
+        0 => s.sample_audio_fft_short,
+        1 => s.sample_prism_beams_short,
+        2 => s.sample_glitch_wave_short,
+        3 => s.sample_pulse_scan_short,
+        4 => s.sample_test_bars_short,
+        _ => s.sample_stage_title_short,
+    }
 }
 
 #[inline]
-fn to_gpui_rgb(c: Color) -> Rgba {
-    rgb(((u32::from(c.r)) << 16) | ((u32::from(c.g)) << 8) | u32::from(c.b))
+const fn shader_full_title(shader_id: u8, s: &Strings) -> &'static str {
+    match shader_id % 6 {
+        0 => s.sample_audio_fft_full,
+        1 => s.sample_prism_beams_full,
+        2 => s.sample_glitch_wave_full,
+        3 => s.sample_pulse_scan_full,
+        4 => s.sample_test_bars_full,
+        _ => s.sample_stage_title_full,
+    }
 }
 
 #[inline]
-fn localized_blend_label(blend: BlendMode, s: &Strings) -> &'static str {
+const fn shader_codec(shader_id: u8) -> &'static str {
+    match shader_id % 6 {
+        0 => "CHOP",
+        4 => "GEN",
+        _ => "WGSL",
+    }
+}
+
+#[inline]
+const fn localized_blend_label(blend: BlendMode, s: &Strings) -> &'static str {
     match blend {
         BlendMode::Alpha => s.blend_alpha,
         BlendMode::Add => s.blend_add,
         BlendMode::Screen => s.blend_screen,
+        BlendMode::Multiply => s.blend_multiply,
         BlendMode::FiftyAdd => s.blend_50add,
+        BlendMode::LumaKey => s.blend_luma_key,
     }
 }
 
-fn pill(
+fn micro_badge(
     label: impl Into<SharedString>,
     bg: Color,
     fg: Color,
@@ -158,8 +106,8 @@ fn pill(
         .bg(to_gpui_rgb(bg))
         .text_color(to_gpui_rgb(fg))
         .rounded(px(radius_px))
-        .px(px(6.0))
-        .py(px(2.0))
+        .px(px(5.0))
+        .py(px(1.5))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .flex_shrink_0()
@@ -170,7 +118,7 @@ fn pill(
     el
 }
 
-fn compact_tag(
+fn compact_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     bg: Color,
@@ -189,7 +137,7 @@ fn compact_tag(
         .border_color(to_gpui_rgb(border))
         .rounded(px(radius_px))
         .px(px(5.0))
-        .py(px(1.0))
+        .py(px(1.5))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .flex_shrink_0()
@@ -197,211 +145,22 @@ fn compact_tag(
         .child(label.into())
 }
 
-fn param_slider_row(
-    label: &str,
-    value_label: impl Into<SharedString>,
-    ratio: f32,
-    fill_color: Color,
-    p: StudioPalette,
-) -> Div {
-    let pct_w = (ratio.clamp(0.05, 1.0) * 100.0).round();
-    h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .py(px(2.0))
-        .child(
-            div()
-                .w(px(86.0))
-                .text_xs()
-                .text_color(to_gpui_rgb(p.muted_foreground))
-                .truncate()
-                .child(SharedString::from(label.to_string())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(7.0))
-                .bg(to_gpui_rgb(p.background))
-                .border_1()
-                .border_color(to_gpui_rgb(p.border))
-                .rounded(px(3.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(gpui::relative(pct_w / 100.0))
-                        .h_full()
-                        .bg(to_gpui_rgb(fill_color)),
-                ),
-        )
-        .child(
-            div()
-                .w(px(80.0))
-                .min_w_0()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_gpui_rgb(p.secondary_foreground))
-                .text_right()
-                .truncate()
-                .child(value_label.into()),
-        )
-}
-
-/// Renders procedural visual artwork for built-in starter samples and monitors.
-fn render_procedural_artwork(kind: ArtworkKind, p: StudioPalette, height_px: f32, phase: f32) -> Div {
-    let canvas = div()
-        .w_full()
-        .h(px(height_px))
-        .bg(to_gpui_rgb(p.background))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center();
-
-    match kind {
-        ArtworkKind::AudioSpectrum => {
-            let heights = [0.35, 0.72, 0.90, 0.55, 0.96, 0.68, 0.84, 0.42, 0.76, 0.58];
-            let mut row = h_flex()
-                .w_full()
-                .h_full()
-                .items_end()
-                .justify_center()
-                .gap(px(2.0))
-                .px(px(6.0))
-                .pb(px(3.0));
-            for (i, h) in heights.iter().enumerate() {
-                let jitter = ((phase * std::f32::consts::TAU + i as f32 * 0.7).sin() * 0.10)
-                    .clamp(-0.1, 0.1);
-                let bh = ((h + jitter).clamp(0.18, 0.96) * (height_px - 6.0)).max(4.0);
-                let col = match i % 3 {
-                    0 => p.primary,
-                    1 => p.preview,
-                    _ => p.signal_ok,
-                };
-                row = row.child(div().flex_1().h(px(bh)).bg(to_gpui_rgb(col)).rounded(px(1.5)));
-            }
-            canvas.child(row)
-        }
-        ArtworkKind::TestBars => {
-            let bar_cols = [
-                p.foreground,
-                p.primary,
-                p.preview,
-                p.signal_ok,
-                p.destructive,
-                p.secondary_foreground,
-                p.muted_foreground,
-            ];
-            let mut row = h_flex().w_full().h_full().gap(px(2.0)).p(px(4.0));
-            for col in bar_cols {
-                row = row.child(div().flex_1().h_full().bg(to_gpui_rgb(col)).rounded(px(1.5)));
-            }
-            canvas.child(row)
-        }
-        ArtworkKind::LaserBeams => {
-            let mut col = v_flex()
-                .w_full()
-                .h_full()
-                .justify_center()
-                .gap(px(3.0))
-                .px(px(6.0));
-            for idx in 0..4 {
-                let offset = ((idx as f32) * 0.14 + (phase * 0.25)) % 0.45;
-                let accent = if idx % 2 == 0 { p.primary } else { p.preview };
-                col = col.child(
-                    h_flex().w_full().pl(gpui::relative(offset)).child(
-                        div()
-                            .w(gpui::relative(0.52))
-                            .h(px(3.5))
-                            .bg(to_gpui_rgb(accent))
-                            .rounded(px(2.0)),
-                    ),
-                );
-            }
-            canvas.child(col)
-        }
-        ArtworkKind::PulseScan => {
-            let levels = [0.28, 0.52, 0.86, 0.94, 0.86, 0.52, 0.28];
-            let mut row = h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap(px(2.5))
-                .px(px(8.0));
-            for (idx, lv) in levels.iter().enumerate() {
-                let bh = (lv * (height_px - 8.0)).max(4.0);
-                let col = if idx == 3 { p.primary } else { p.preview };
-                row = row.child(div().flex_1().h(px(bh)).bg(to_gpui_rgb(col)).rounded(px(2.0)));
-            }
-            canvas.child(row)
-        }
-        ArtworkKind::GlitchWave => {
-            let mut rows = v_flex()
-                .w_full()
-                .h_full()
-                .justify_center()
-                .gap(px(2.5))
-                .px(px(5.0));
-            let bands = [
-                (0.08, 0.65, p.destructive),
-                (0.24, 0.55, p.preview),
-                (0.04, 0.82, p.primary),
-                (0.32, 0.45, p.signal_ok),
-            ];
-            for (l, w, c) in bands {
-                rows = rows.child(
-                    h_flex().w_full().pl(gpui::relative(l)).child(
-                        div()
-                            .w(gpui::relative(w))
-                            .h(px(4.0))
-                            .bg(to_gpui_rgb(c))
-                            .rounded(px(1.0)),
-                    ),
-                );
-            }
-            canvas.child(rows)
-        }
-        ArtworkKind::MsdfTitle => canvas.child(
-            v_flex()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.foreground))
-                        .child("VOID // 零帧"),
-                )
-                .child(
-                    div()
-                        .w(px(52.0))
-                        .h(px(2.0))
-                        .bg(to_gpui_rgb(p.primary))
-                        .rounded(px(1.0)),
-                ),
-        ),
-    }
-}
-
-/// Root GPUI view rendering Splash, Authoring Arena Workspace, and On-Air Performance Console.
+/// Root GPUI view powering VoidCast Studio (Splash, Authoring Workbench, On-Air Console).
 pub struct VoidCastStudioView {
     theme: StudioTheme,
     locale: Locale,
     workspace: StudioWorkspace,
     telemetry: TelemetryBank,
-    logo_image: Arc<Image>,
+    gpu: GpuPreviewPipeline,
+    logo_image: Option<Arc<RenderImage>>,
+    search_input: Entity<InputState>,
     focus_handle: FocusHandle,
     show_splash: bool,
     splash_frozen_demo: bool,
     splash_progress: f32,
-    shimmer_phase: f32,
-    program_clip: (u16, u16),
-    preview_clip: (u16, u16),
-    selected_layer: u16,
-    last_menu_status: &'static str,
+    elapsed_sec: f32,
+    first_frame_pending: bool,
+    theme_dirty: bool,
 }
 
 impl Focusable for VoidCastStudioView {
@@ -410,30 +169,41 @@ impl Focusable for VoidCastStudioView {
     }
 }
 
+/// Launch configuration passed into [`VoidCastStudioView::new`].
+pub struct StudioLaunchConfig {
+    pub theme: StudioTheme,
+    pub workspace: StudioWorkspace,
+    pub telemetry: TelemetryBank,
+    pub gpu: GpuPreviewPipeline,
+    pub startup: StartupMode,
+    pub locale: Locale,
+}
+
 impl VoidCastStudioView {
     pub fn new(
-        theme: StudioTheme,
-        mut workspace: StudioWorkspace,
-        telemetry: TelemetryBank,
-        startup: StartupMode,
-        locale: Locale,
+        cfg: StudioLaunchConfig,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_opacities = [1.0_f32, 0.85, 0.72, 1.0];
-        for (idx, opacity) in default_opacities.iter().enumerate() {
-            let _ = workspace.clip_matrix.set_layer_opacity(idx as u16, *opacity);
-        }
-        let _ = workspace.clip_matrix.trigger_slot(0, 0);
-        let _ = workspace.clip_matrix.trigger_slot(1, 0);
-        let _ = workspace.clip_matrix.trigger_slot(3, 0);
+        let StudioLaunchConfig {
+            theme,
+            workspace,
+            telemetry,
+            gpu,
+            startup,
+            locale,
+        } = cfg;
+        let logo_image = load_png_as_render_image(LOGO_PNG_BYTES);
 
-        let logo_image = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            LOGO_PNG_BYTES.to_vec(),
-        ));
+        let s = strings(locale);
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(s.search_placeholder)
+                .clean_on_escape()
+        });
 
         let (show_splash, splash_frozen_demo, splash_progress) = match startup {
-            StartupMode::AnimatedSplash => (true, false, 0.02),
+            StartupMode::AnimatedSplash => (true, false, 0.04),
             StartupMode::DemoSplash72 => (true, true, 0.72),
             StartupMode::NoSplash => (false, false, 1.0),
         };
@@ -443,16 +213,16 @@ impl VoidCastStudioView {
             locale,
             workspace,
             telemetry,
+            gpu,
             logo_image,
+            search_input,
             focus_handle: cx.focus_handle(),
             show_splash,
             splash_frozen_demo,
             splash_progress,
-            shimmer_phase: 0.35,
-            program_clip: (0, 0),
-            preview_clip: (1, 0),
-            selected_layer: 0,
-            last_menu_status: "",
+            elapsed_sec: 0.42,
+            first_frame_pending: true,
+            theme_dirty: true,
         };
         view.start_animation_loop(cx);
         view
@@ -465,7 +235,7 @@ impl VoidCastStudioView {
 
     fn start_animation_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(35)).await;
+            cx.background_executor().timer(Duration::from_millis(30)).await;
             win_icon::apply_current_thread_window_icons();
 
             let mut last_tick = Instant::now();
@@ -477,8 +247,7 @@ impl VoidCastStudioView {
 
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        view.shimmer_phase = (view.shimmer_phase + dt * 0.75) % 1.0;
-
+                        view.elapsed_sec += dt;
                         if view.show_splash && !view.splash_frozen_demo {
                             view.splash_progress += dt / SPLASH_DURATION_SECS;
                             if view.splash_progress >= 1.0 {
@@ -488,14 +257,7 @@ impl VoidCastStudioView {
                         }
 
                         if !view.show_splash && !view.workspace.arena.freeze_hold {
-                            let beats_per_sec = view.workspace.arena.bpm / 60.0;
-                            view.workspace.arena.beat_phase =
-                                (view.workspace.arena.beat_phase + dt * beats_per_sec * 0.25) % 1.0;
-                            if view.workspace.arena.clip_playing {
-                                view.workspace.arena.clip_playhead = (view.workspace.arena.clip_playhead
-                                    + dt * 0.08 * view.workspace.arena.clip_speed)
-                                    % 1.0;
-                            }
+                            view.workspace.advance_playback(dt);
                         }
 
                         cx.notify();
@@ -516,7 +278,27 @@ impl VoidCastStudioView {
         cx.notify();
     }
 
-    fn button_variant(cx: &App, bg: Color, fg: Color, border: Option<Color>) -> ButtonCustomVariant {
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme.toggle_mode();
+        self.theme_dirty = true;
+        cx.notify();
+    }
+
+    fn toggle_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.locale = self.locale.toggle();
+        let placeholder = self.tr().search_placeholder;
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn button_variant(
+        cx: &App,
+        bg: Color,
+        fg: Color,
+        border: Option<Color>,
+    ) -> ButtonCustomVariant {
         let mut variant = ButtonCustomVariant::new(cx)
             .color(to_gpui_rgb(bg).into())
             .foreground(to_gpui_rgb(fg).into())
@@ -528,32 +310,129 @@ impl VoidCastStudioView {
         variant
     }
 
-    fn active_sample_or_default(&self, coords: (u16, u16)) -> SampleKind {
-        starter_sample_at(coords.0, coords.1).unwrap_or(SampleKind::AudioFft)
+    fn handle_global_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        if self.show_splash {
+            if matches!(key, "escape" | "enter" | "space") {
+                self.dismiss_splash(cx);
+            }
+            return;
+        }
+
+        if key == "escape" {
+            if self.workspace.arena.show_shortcuts {
+                self.workspace.arena.show_shortcuts = false;
+                cx.notify();
+                return;
+            }
+            if self.workspace.mode == StudioMode::OnAir && !self.workspace.tally.exit_hotkey_inhibited {
+                self.workspace.exit_on_air();
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.workspace.arena.show_shortcuts {
+            return;
+        }
+
+        match key {
+            "space" => {
+                if self.workspace.mode == StudioMode::OnAir {
+                    self.workspace.start_take_transition();
+                } else {
+                    self.workspace.arena.clip_playing = !self.workspace.arena.clip_playing;
+                }
+                cx.notify();
+            }
+            "b" => {
+                self.workspace.arena.blackout = !self.workspace.arena.blackout;
+                cx.notify();
+            }
+            "x" => {
+                self.workspace.arena.global_bypass = !self.workspace.arena.global_bypass;
+                cx.notify();
+            }
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                if let Ok(n) = key.parse::<u16>() {
+                    let _ = self.workspace.trigger_arena_column(n - 1);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Assigns a source/sample shader into the selected (or first empty) slot on the selected layer.
+    fn mount_source_to_slot(&mut self, shader_id: u8, label: &str) {
+        let layer = self.workspace.arena.selected_layer.min(3) as u16;
+        let target_col = if let Some((sl, sc)) = self.workspace.arena.selected_clip {
+            let slot_empty = self
+                .workspace
+                .clip_matrix
+                .slot(sl, sc)
+                .map(|s| !s.has_media)
+                .unwrap_or(false);
+            if slot_empty {
+                (sl, sc)
+            } else {
+                (0..VISIBLE_COLS as u16)
+                    .find(|&c| {
+                        self.workspace
+                            .clip_matrix
+                            .slot(layer, c)
+                            .map(|s| !s.has_media)
+                            .unwrap_or(false)
+                    })
+                    .map(|c| (layer, c))
+                    .unwrap_or((sl, sc))
+            }
+        } else {
+            (layer, 2)
+        };
+        let _ = self
+            .workspace
+            .assign_slot_shader(target_col.0, target_col.1, shader_id, label);
     }
 
     // -------------------------------------------------------------------------
-    // 1. NATIVE GPU ANIMATED SPLASH SCREEN (zh-CN / en-US)
+    // 1. NATIVE GPU SPLASH SCREEN
     // -------------------------------------------------------------------------
     fn render_splash_screen(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let pct = (self.splash_progress * 100.0).round() as u32;
-        let shimmer_left = (self.shimmer_phase * 0.82).clamp(0.0, 0.82);
+        let gpu_tag = format!("{} · WGPU v31", self.gpu.backend_name().to_uppercase());
+        let step1_line = format!(
+            "{} {} ({})",
+            s.splash_step1_prefix,
+            self.gpu.adapter_name(),
+            self.gpu.backend_name()
+        );
+
+        let all_steps: [String; 5] = [
+            step1_line,
+            s.splash_steps_tail[0].to_string(),
+            s.splash_steps_tail[1].to_string(),
+            s.splash_steps_tail[2].to_string(),
+            s.splash_steps_tail[3].to_string(),
+        ];
 
         let mut log_box = v_flex()
             .w_full()
             .bg(to_gpui_rgb(p.background))
             .border_1()
             .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.control_px))
+            .rounded(px(2.0))
             .px(px(14.0))
             .py(px(10.0))
             .gap(px(5.0));
 
         let thresholds = [0.14_f32, 0.32, 0.50, 0.68, 0.88];
-        for (idx, text) in s.splash_steps.iter().enumerate() {
+        for (idx, text) in all_steps.iter().enumerate() {
             let threshold = thresholds[idx];
             let next_threshold = thresholds.get(idx + 1).copied().unwrap_or(1.01);
             let (tag, tag_col, text_col) = if self.splash_progress >= next_threshold {
@@ -581,7 +460,7 @@ impl VoidCastStudioView {
                         div()
                             .text_xs()
                             .text_color(to_gpui_rgb(text_col))
-                            .child(*text),
+                            .child(SharedString::from(text.clone())),
                     ),
             );
         }
@@ -595,14 +474,6 @@ impl VoidCastStudioView {
             .justify_between()
             .p(px(24.0))
             .cursor_pointer()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape"
-                    || event.keystroke.key == "enter"
-                    || event.keystroke.key == "space"
-                {
-                    this.dismiss_splash(cx);
-                }
-            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dismiss_splash(cx);
             }))
@@ -611,18 +482,24 @@ impl VoidCastStudioView {
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .child(pill(
+                    .child(micro_badge(
                         s.splash_badge,
                         p.card,
                         p.muted_foreground,
                         Some(p.border),
-                        r.badge_px,
+                        2.0,
                     ))
                     .child(
                         h_flex()
                             .gap(px(6.0))
-                            .child(pill(s.splash_gpu_tag, p.card, p.preview, Some(p.border), r.badge_px))
-                            .child(pill(s.splash_tier0_tag, p.card, p.signal_ok, Some(p.border), r.badge_px)),
+                            .child(micro_badge(gpu_tag, p.card, p.preview, Some(p.border), 2.0))
+                            .child(micro_badge(
+                                s.splash_tier0_tag,
+                                p.card,
+                                p.signal_ok,
+                                Some(p.border),
+                                2.0,
+                            )),
                     ),
             )
             .child(
@@ -631,131 +508,108 @@ impl VoidCastStudioView {
                     .bg(to_gpui_rgb(p.card))
                     .border_1()
                     .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.panel_px))
-                    .overflow_hidden()
+                    .rounded(px(2.0))
+                    .p(px(26.0))
+                    .gap(px(16.0))
+                    .items_center()
                     .child(
                         h_flex()
-                            .w_full()
-                            .h(px(3.0))
-                            .bg(to_gpui_rgb(p.border))
-                            .child(div().w(gpui::relative(0.55)).h_full().bg(to_gpui_rgb(p.primary)))
-                            .child(div().w(gpui::relative(0.45)).h_full().bg(to_gpui_rgb(p.preview))),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .px(px(32.0))
-                            .py(px(28.0))
                             .items_center()
-                            .gap(px(18.0))
-                            .child(
-                                div()
-                                    .w(px(140.0))
-                                    .h(px(140.0))
-                                    .bg(to_gpui_rgb(p.background))
-                                    .border_1()
-                                    .border_color(to_gpui_rgb(p.border))
-                                    .rounded(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        img(ImageSource::Image(self.logo_image.clone()))
-                                            .w(px(116.0))
-                                            .h(px(116.0))
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                            )
+                            .gap(px(14.0))
+                            .when_some(self.logo_image.clone(), |this, logo| {
+                                this.child(
+                                    img(ImageSource::Render(logo))
+                                        .w(px(58.0))
+                                        .h(px(58.0))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
                             .child(
                                 v_flex()
-                                    .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
                                     .child(
                                         div()
                                             .text_2xl()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(to_gpui_rgb(p.foreground))
-                                            .child("VOIDCAST"),
+                                            .child(s.app_name),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
+                                            .text_color(to_gpui_rgb(p.primary))
                                             .child(s.splash_subtitle),
                                     ),
-                            )
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap(px(6.0))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(to_gpui_rgb(p.secondary_foreground))
-                                                    .child(s.splash_init_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(to_gpui_rgb(p.primary))
-                                                    .child(SharedString::from(format!("{pct}%"))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(8.0))
-                                            .bg(to_gpui_rgb(p.background))
-                                            .border_1()
-                                            .border_color(to_gpui_rgb(p.border))
-                                            .rounded(px(4.0))
-                                            .overflow_hidden()
-                                            .relative()
-                                            .child(
-                                                div()
-                                                    .w(gpui::relative(self.splash_progress.clamp(0.02, 1.0)))
-                                                    .h_full()
-                                                    .bg(to_gpui_rgb(p.primary))
-                                                    .rounded(px(3.0)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left(gpui::relative(shimmer_left))
-                                                    .w(gpui::relative(0.18))
-                                                    .bg(to_gpui_rgb(p.preview)),
-                                            ),
-                                    ),
-                            )
-                            .child(log_box)
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.0))
                             .child(
                                 h_flex()
                                     .w_full()
                                     .justify_between()
-                                    .items_center()
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(s.splash_hint),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui_rgb(p.secondary_foreground))
+                                            .child(s.splash_init_label),
                                     )
-                                    .child(pill(
-                                        s.splash_skip,
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(to_gpui_rgb(p.primary))
+                                            .child(SharedString::from(format!("{pct}%"))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .bg(to_gpui_rgb(p.background))
+                                    .border_1()
+                                    .border_color(to_gpui_rgb(p.border))
+                                    .rounded(px(2.0))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(self.splash_progress.clamp(0.02, 1.0)))
+                                            .bg(to_gpui_rgb(p.primary)),
+                                    ),
+                            ),
+                    )
+                    .child(log_box)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(s.splash_hint),
+                            )
+                            .child(
+                                Button::new("splash-skip-btn")
+                                    .label(s.splash_skip)
+                                    .xsmall()
+                                    .compact()
+                                    .custom(Self::button_variant(
+                                        cx,
                                         p.popover,
                                         p.secondary_foreground,
                                         Some(p.border),
-                                        r.badge_px,
-                                    )),
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_splash(cx);
+                                    })),
                             ),
                     ),
             )
@@ -763,77 +617,169 @@ impl VoidCastStudioView {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(s.splash_footer_left),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(s.splash_footer_right),
-                    ),
+                    .text_xs()
+                    .text_color(to_gpui_rgb(p.muted_foreground))
+                    .child(s.splash_footer_left)
+                    .child(s.splash_footer_right),
             )
     }
 
     // -------------------------------------------------------------------------
-    // SHARED SUB-COMPONENTS: BPM CLOCK & STEREO VU
+    // 2. TOP MENU & TRANSPORT BAR (PRO-STUDIO SHADCN)
     // -------------------------------------------------------------------------
-    fn render_bpm_clock_block(&self, cx: &mut Context<Self>, compact: bool) -> Div {
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let active_beat = ((arena.beat_phase * 4.0).floor() as usize).min(3);
+        let active_deck = arena.active_deck;
+        let show_test_card = arena.show_test_card;
+        let snap = self.telemetry.latest();
+        let view = cx.entity().clone();
 
-        let mut beat_leds = h_flex().items_center().gap(px(3.0));
-        for beat in 0..4 {
-            let is_cur = beat == active_beat;
-            let led_bg = if is_cur {
-                if beat == 0 { p.primary } else { p.preview }
-            } else {
-                p.popover
-            };
-            let led_fg = if is_cur {
-                if beat == 0 {
-                    p.primary_foreground
-                } else {
-                    p.preview_foreground
-                }
-            } else {
-                p.muted_foreground
-            };
-            beat_leds = beat_leds.child(
-                div()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(3.0))
-                    .bg(to_gpui_rgb(led_bg))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if is_cur { led_bg } else { p.border }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(led_fg))
-                    .child(SharedString::from(format!("{}", beat + 1))),
-            );
+        let make_menu_btn = |idx: usize, label: &'static str| {
+            let v = view.clone();
+            Button::new(SharedString::from(format!("top-menu-{idx}")))
+                .label(label)
+                .xsmall()
+                .compact()
+                .custom(Self::button_variant(cx, p.card, p.secondary_foreground, None))
+                .dropdown_menu(move |menu, _, _| {
+                    let v0 = v.clone();
+                    let v1 = v.clone();
+                    let v2 = v.clone();
+                    let v3 = v.clone();
+                    let v4 = v.clone();
+                    let v5 = v.clone();
+                    match idx {
+                        0 => menu
+                            .item(PopupMenuItem::new(s.menu_reset_comp).on_click(move |_, _, cx| {
+                                v0.update(cx, |this, cx| {
+                                    let _ = this.workspace.reset_composition();
+                                    cx.notify();
+                                });
+                            }))
+                            .item(PopupMenuItem::new(s.menu_eject_all).on_click(move |_, _, cx| {
+                                v1.update(cx, |this, cx| {
+                                    this.workspace.eject_all_arena_layers();
+                                    cx.notify();
+                                });
+                            }))
+                            .separator()
+                            .item(PopupMenuItem::new(s.menu_enter_on_air).on_click(move |_, _, cx| {
+                                v2.update(cx, |this, cx| {
+                                    let _ = this.workspace.enter_on_air();
+                                    cx.notify();
+                                });
+                            })),
+                        1 => menu
+                            .item(
+                                PopupMenuItem::new(s.starter_deck_name)
+                                    .checked(active_deck == 0)
+                                    .on_click(move |_, _, cx| {
+                                        v0.update(cx, |this, cx| {
+                                            this.workspace.arena.active_deck = 0;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(s.deck_2_name)
+                                    .checked(active_deck == 1)
+                                    .on_click(move |_, _, cx| {
+                                        v1.update(cx, |this, cx| {
+                                            this.workspace.arena.active_deck = 1;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        2 | 3 => menu
+                            .item(PopupMenuItem::new(s.menu_add_layer).on_click(move |_, _, cx| {
+                                v0.update(cx, |this, cx| {
+                                    let l = this.workspace.arena.selected_layer;
+                                    this.workspace.reset_layer_transform(l);
+                                    cx.notify();
+                                });
+                            }))
+                            .item(PopupMenuItem::new(s.ctx_preview_only).on_click(move |_, _, cx| {
+                                v1.update(cx, |this, cx| {
+                                    let l = this.workspace.arena.selected_layer as u16;
+                                    let _ = this.workspace.select_clip_for_preview(l, 0);
+                                    cx.notify();
+                                });
+                            })),
+                        4 => menu
+                            .item(
+                                PopupMenuItem::new(s.menu_toggle_test_card)
+                                    .checked(show_test_card)
+                                    .on_click(move |_, _, cx| {
+                                        v0.update(cx, |this, cx| {
+                                            this.workspace.arena.show_test_card =
+                                                !this.workspace.arena.show_test_card;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(PopupMenuItem::new(s.menu_new_slice).on_click(move |_, _, cx| {
+                                v1.update(cx, |this, cx| {
+                                    let _ = this.workspace.reset_slice_warp();
+                                    this.workspace.arena.browser_tab = ArenaBrowserTab::Outputs;
+                                    cx.notify();
+                                });
+                            })),
+                        5 => menu
+                            .item(PopupMenuItem::new(s.menu_toggle_theme).on_click(move |_, _, cx| {
+                                v3.update(cx, |this, cx| {
+                                    this.toggle_theme(cx);
+                                });
+                            }))
+                            .item(PopupMenuItem::new(s.menu_toggle_lang).on_click(move |_, window, cx| {
+                                v4.update(cx, |this, cx| {
+                                    this.toggle_locale(window, cx);
+                                });
+                            })),
+                        _ => menu.item(PopupMenuItem::new(s.menu_shortcuts).on_click(
+                            move |_, _, cx| {
+                                v5.update(cx, |this, cx| {
+                                    this.workspace.arena.show_shortcuts =
+                                        !this.workspace.arena.show_shortcuts;
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                    }
+                })
+        };
+
+        let mut menu_row = h_flex().items_center().gap(px(2.0));
+        for (idx, item) in s.menu_items.iter().enumerate() {
+            menu_row = menu_row.child(make_menu_btn(idx, item));
         }
 
-        let mut row = h_flex()
+        // BPM beat phase indicator box (lights up on quarter beat)
+        let beat_lit = arena.beat_phase < 0.25;
+        let bpm_transport = h_flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(4.0))
             .bg(to_gpui_rgb(p.background))
             .border_1()
             .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.control_px))
-            .px(px(8.0))
-            .py(px(3.0))
-            .flex_shrink_0()
+            .rounded(px(3.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(1.5))
+                    .bg(to_gpui_rgb(if beat_lit { p.preview } else { p.border })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.foreground))
+                    .child(SharedString::from(format!("{:.2}", arena.bpm))),
+            )
             .child(
                 div()
                     .text_xs()
@@ -841,325 +787,77 @@ impl VoidCastStudioView {
                     .child(s.bpm_label),
             )
             .child(
-                div()
-                    .w(px(48.0))
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.primary))
-                    .child(SharedString::from(format!("{:.2}", arena.bpm))),
-            );
-
-        if !compact {
-            row = row
-                .child(
-                    compact_tag("bpm-minus", "-", p.popover, p.secondary_foreground, p.border, r.badge_px)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.adjust_bpm(-1.0);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    compact_tag("bpm-plus", "+", p.popover, p.secondary_foreground, p.border, r.badge_px)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.adjust_bpm(1.0);
-                            cx.notify();
-                        })),
-                );
-        }
-
-        row = row
+                compact_btn("bpm-minus", "-", p.card, p.secondary_foreground, p.border, 2.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.adjust_bpm(-1.0);
+                        cx.notify();
+                    })),
+            )
             .child(
-                compact_tag("bpm-tap", s.bpm_tap, p.popover, p.foreground, p.border, r.badge_px)
+                compact_btn("bpm-plus", "+", p.card, p.secondary_foreground, p.border, 2.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.adjust_bpm(1.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                compact_btn("bpm-half", "÷2", p.card, p.muted_foreground, p.border, 2.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.scale_bpm(0.5);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                compact_btn("bpm-dbl", "×2", p.card, p.muted_foreground, p.border, 2.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.scale_bpm(2.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                compact_btn("bpm-tap", s.bpm_tap, p.popover, p.secondary_foreground, p.border, 2.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.arena.beat_phase = 0.0;
                         cx.notify();
                     })),
             )
             .child(
-                compact_tag("bpm-resync", s.bpm_resync, p.popover, p.secondary_foreground, p.border, r.badge_px)
+                compact_btn("bpm-resync", s.bpm_resync, p.popover, p.preview, p.border, 2.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.arena.beat_phase = 0.0;
-                        this.workspace.arena.clip_playhead = 0.0;
+                        this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
                         cx.notify();
                     })),
             );
 
-        if !compact {
-            row = row
-                .child(
-                    compact_tag("bpm-half", "÷2", p.popover, p.muted_foreground, p.border, r.badge_px)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.scale_bpm(0.5);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    compact_tag("bpm-double", "×2", p.popover, p.muted_foreground, p.border, r.badge_px)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.scale_bpm(2.0);
-                            cx.notify();
-                        })),
-                );
-        }
-
-        row.child(beat_leds).child(
-            compact_tag(
-                "sync-fft",
-                "FFT",
-                if arena.fft_sync { p.signal_ok } else { p.popover },
-                if arena.fft_sync {
-                    p.signal_ok_foreground
-                } else {
-                    p.muted_foreground
-                },
-                if arena.fft_sync { p.signal_ok } else { p.border },
-                r.badge_px,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.workspace.arena.fft_sync = !this.workspace.arena.fft_sync;
-                cx.notify();
-            })),
-        )
-    }
-
-    fn render_vu_meter_column(&self, label: &'static str, level: f32, p: StudioPalette) -> Div {
-        let lit_count = (level.clamp(0.0, 1.0) * 12.0).round() as usize;
-        let mut segments = v_flex().flex_1().w(px(8.0)).gap(px(2.0)).justify_end();
-        for idx in (0..12).rev() {
-            let is_lit = idx < lit_count;
-            let seg_col = if !is_lit {
-                p.background
-            } else if idx >= 10 {
-                p.destructive
-            } else if idx >= 7 {
-                p.primary
-            } else {
-                p.signal_ok
-            };
-            segments = segments.child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .bg(to_gpui_rgb(seg_col))
-                    .rounded(px(1.5)),
-            );
-        }
-        v_flex()
-            .h_full()
-            .items_center()
-            .gap(px(3.0))
-            .child(segments)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(label),
-            )
-    }
-
-    fn render_crossfader_widget(&self, cx: &mut Context<Self>, wide: bool) -> Div {
-        let p = self.theme.palette;
-        let r = self.theme.radius;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-
-        let mut xfade_track = if wide {
-            h_flex().flex_1().h(px(24.0))
-        } else {
-            h_flex().w(px(184.0)).h(px(18.0))
-        }
-        .bg(to_gpui_rgb(p.background))
-        .border_1()
-        .border_color(to_gpui_rgb(p.border))
-        .rounded(px(4.0))
-        .p(px(2.0))
-        .gap(px(2.0));
-        let active_seg = ((arena.crossfader * 8.0).round() as usize).min(8);
-        for seg in 0..9 {
-            let val = seg as f32 / 8.0;
-            let is_thumb = seg == active_seg;
-            let seg_col = if is_thumb {
-                if seg < 4 {
-                    p.primary
-                } else if seg > 4 {
-                    p.preview
-                } else {
-                    p.foreground
-                }
-            } else {
-                p.popover
-            };
-            xfade_track = xfade_track.child(
-                div()
-                    .id(SharedString::from(format!("xfade-seg-{seg}")))
-                    .flex_1()
-                    .h_full()
-                    .bg(to_gpui_rgb(seg_col))
-                    .rounded(px(2.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.arena.crossfader = val;
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let xfade_pct_b = (arena.crossfader * 100.0).round() as u32;
-        let xfade_pct_a = 100 - xfade_pct_b;
-        let snap_min_h = if wide { 34.0 } else { 20.0 };
-
-        h_flex()
-            .when(wide, |el| el.w_full())
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(if wide {
-                        s.master_crossfader_label
-                    } else {
-                        s.crossfader_label
-                    }),
-            )
-            .child(
-                compact_tag(
-                    "xfade-snap-a",
-                    "A",
-                    if arena.crossfader < 0.35 { p.primary } else { p.popover },
-                    if arena.crossfader < 0.35 {
-                        p.primary_foreground
-                    } else {
-                        p.secondary_foreground
-                    },
-                    p.primary,
-                    r.badge_px,
-                )
-                .min_h(px(snap_min_h))
-                .px(px(7.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.crossfader = 0.0;
-                    cx.notify();
-                })),
-            )
-            .child(xfade_track)
-            .child(
-                compact_tag(
-                    "xfade-snap-b",
-                    "B",
-                    if arena.crossfader > 0.65 { p.preview } else { p.popover },
-                    if arena.crossfader > 0.65 {
-                        p.preview_foreground
-                    } else {
-                        p.secondary_foreground
-                    },
-                    p.preview,
-                    r.badge_px,
-                )
-                .min_h(px(snap_min_h))
-                .px(px(7.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.crossfader = 1.0;
-                    cx.notify();
-                })),
-            )
-            .child(
-                compact_tag(
-                    "xfade-snap-mid",
-                    "50/50",
-                    p.popover,
-                    p.secondary_foreground,
-                    p.border,
-                    r.badge_px,
-                )
-                .min_h(px(snap_min_h))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.crossfader = 0.5;
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .w(px(58.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .text_right()
-                    .child(SharedString::from(format!("A{xfade_pct_a}/B{xfade_pct_b}"))),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // 2. AUTHORING MODE: RESOLUME ARENA 7 WORKSPACE
-    // -------------------------------------------------------------------------
-    fn render_authoring_top_bar(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let r = self.theme.radius;
-        let s = self.tr();
-        let latest = self.telemetry.latest();
-        let arena = &self.workspace.arena;
-
-        let mut menu_row = h_flex().items_center().gap(px(1.0));
-        for item in s.menu_items {
-            menu_row = menu_row.child(
-                div()
-                    .id(SharedString::from(format!("menu-{item}")))
-                    .px(px(5.0))
-                    .py(px(3.0))
-                    .rounded(px(r.badge_px))
-                    .text_xs()
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.last_menu_status = item;
-                        cx.notify();
-                    }))
-                    .child(item),
-            );
-        }
-
-        let theme_label = match self.theme.mode {
-            ThemeMode::DarkStudio => s.theme_dark,
-            ThemeMode::WarmLight => s.theme_light,
-        };
-        let theme_btn = Self::button_variant(cx, p.popover, p.secondary_foreground, Some(p.border));
-        let cta_btn = Self::button_variant(cx, p.primary, p.primary_foreground, None);
+        let gpu_label = format!(
+            "{} · {:.1} FPS · {:.1}ms",
+            self.gpu.adapter_name(),
+            snap.fps,
+            self.gpu.last_render_ms
+        );
 
         h_flex()
             .w_full()
-            .h(px(38.0))
+            .h(px(34.0))
+            .bg(to_gpui_rgb(p.card))
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.border))
+            .px(px(8.0))
             .justify_between()
             .items_center()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .px(px(8.0))
-            .gap(px(5.0))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .bg(to_gpui_rgb(p.background))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(ImageSource::Image(self.logo_image.clone()))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    )
+                    .gap(px(6.0))
+                    .when_some(self.logo_image.clone(), |this, logo| {
+                        this.child(
+                            img(ImageSource::Render(logo))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -1167,18 +865,16 @@ impl VoidCastStudioView {
                             .text_color(to_gpui_rgb(p.foreground))
                             .child(s.app_name),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(to_gpui_rgb(p.border)))
                     .child(menu_row),
             )
-            .child(self.render_bpm_clock_block(cx, false))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
+                    .gap(px(6.0))
+                    .child(bpm_transport)
                     .child(
-                        compact_tag(
-                            "global-blackout",
+                        compact_btn(
+                            "top-blackout",
                             s.blackout_btn,
                             if arena.blackout { p.destructive } else { p.popover },
                             if arena.blackout {
@@ -1187,17 +883,18 @@ impl VoidCastStudioView {
                                 p.secondary_foreground
                             },
                             if arena.blackout { p.destructive } else { p.border },
-                            r.badge_px,
+                            3.0,
                         )
-                        .min_h(px(24.0))
+                        .px(px(7.0))
+                        .py(px(3.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workspace.arena.blackout = !this.workspace.arena.blackout;
                             cx.notify();
                         })),
                     )
                     .child(
-                        compact_tag(
-                            "global-bypass",
+                        compact_btn(
+                            "top-bypass",
                             s.bypass_btn,
                             if arena.global_bypass { p.primary } else { p.popover },
                             if arena.global_bypass {
@@ -1206,51 +903,71 @@ impl VoidCastStudioView {
                                 p.secondary_foreground
                             },
                             if arena.global_bypass { p.primary } else { p.border },
-                            r.badge_px,
+                            3.0,
                         )
-                        .min_h(px(24.0))
+                        .px(px(7.0))
+                        .py(px(3.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workspace.arena.global_bypass = !this.workspace.arena.global_bypass;
                             cx.notify();
                         })),
-                    )
-                    .child(pill(
-                        format!("RTX 3050 · {:.1} FPS", latest.fps),
-                        p.popover,
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(micro_badge(
+                        gpu_label,
+                        p.background,
                         p.signal_ok,
                         Some(p.border),
-                        r.badge_px,
+                        2.0,
                     ))
                     .child(
-                        compact_tag(
-                            "toggle-locale-auth",
+                        compact_btn(
+                            "top-lang",
                             self.locale.toggle_label(),
                             p.popover,
                             p.secondary_foreground,
                             p.border,
-                            r.badge_px,
+                            3.0,
                         )
-                        .min_h(px(24.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.locale = this.locale.toggle();
-                            cx.notify();
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_locale(window, cx);
                         })),
                     )
                     .child(
-                        Button::new("toggle-theme")
-                            .xsmall()
-                            .custom(theme_btn)
-                            .label(theme_label)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme.toggle_mode();
-                                cx.notify();
-                            })),
+                        compact_btn(
+                            "top-theme",
+                            match self.theme.mode {
+                                ThemeMode::DarkStudio => s.theme_dark,
+                                ThemeMode::WarmLight => s.theme_light,
+                            },
+                            p.popover,
+                            p.secondary_foreground,
+                            p.border,
+                            3.0,
+                        )
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_theme(cx);
+                        })),
                     )
                     .child(
                         Button::new("enter-on-air")
-                            .xsmall()
-                            .custom(cta_btn)
                             .label(s.enter_on_air)
+                            .xsmall()
+                            .compact()
+                            .custom(Self::button_variant(
+                                cx,
+                                p.primary,
+                                p.primary_foreground,
+                                Some(p.primary),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = this.workspace.enter_on_air();
                                 cx.notify();
@@ -1259,28 +976,93 @@ impl VoidCastStudioView {
             )
     }
 
-    fn render_arena_clip_deck(&self, cx: &mut Context<Self>) -> Div {
+    // -------------------------------------------------------------------------
+    // 3. TOP SPLIT PANE: CLIP MATRIX & LAYER STACK (RESOLUME ARENA ERGONOMICS)
+    // -------------------------------------------------------------------------
+    fn render_clip_matrix_panel(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
+        let view = cx.entity().clone();
 
-        let comp_master_pct = (arena.master_opacity * 100.0).round() as u32;
-        let comp_header = h_flex()
-            .w(px(252.0))
+        // Master M slider turns red when < 100%
+        let master_op = arena.master_opacity;
+        let master_danger = master_op < 0.995;
+        let master_pct = (master_op * 100.0).round() as u32;
+        let v_master = view.clone();
+        let master_slider = compact_inline_fader(
+            CompactFaderSpec {
+                elem_id: "comp-master-m",
+                drag_id: ParamDragId::MasterOpacity,
+                norm: master_op,
+                fill_color: p.primary,
+                danger_mode: master_danger,
+            },
+            p,
+            move |val, _, cx| {
+                v_master.update(cx, |this, cx| {
+                    this.workspace.arena.master_opacity = val;
+                    cx.notify();
+                });
+            },
+            {
+                let vr = view.clone();
+                move |_, cx| {
+                    vr.update(cx, |this, cx| {
+                        this.workspace.arena.master_opacity = 1.0;
+                        cx.notify();
+                    });
+                }
+            },
+        );
+
+        let mut col_headers = h_flex().flex_1().h_full().gap(px(3.0));
+        for col in 0..VISIBLE_COLS as u16 {
+            let is_active = arena.active_column == Some(col);
+            col_headers = col_headers.child(
+                div()
+                    .id(SharedString::from(format!("col-hdr-{col}")))
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(to_gpui_rgb(if is_active { p.primary } else { p.popover }))
+                    .border_1()
+                    .border_color(to_gpui_rgb(if is_active { p.primary } else { p.border }))
+                    .rounded(px(2.0))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(if is_active {
+                        p.primary_foreground
+                    } else {
+                        p.secondary_foreground
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.workspace.trigger_arena_column(col);
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(format!("{} {}", s.col_prefix, col + 1))),
+            );
+        }
+
+        let matrix_header = h_flex()
+            .w_full()
             .h(px(26.0))
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.popover))
-            .border_1()
+            .bg(to_gpui_rgb(p.card))
+            .border_b_1()
             .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.control_px))
-            .px(px(8.0))
-            .justify_between()
+            .px(px(6.0))
+            .py(px(2.0))
+            .gap(px(6.0))
             .items_center()
             .child(
                 h_flex()
+                    .w(px(266.0))
+                    .flex_shrink_0()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .text_xs()
@@ -1289,100 +1071,64 @@ impl VoidCastStudioView {
                             .child(s.composition),
                     )
                     .child(
-                        compact_tag("comp-eject", "X", p.card, p.muted_foreground, p.border, 3.0)
+                        compact_btn("comp-eject", "X", p.popover, p.muted_foreground, p.border, 2.0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.eject_all_arena_layers();
                                 cx.notify();
                             })),
                     )
                     .child(
-                        compact_tag(
-                            "comp-bypass",
-                            "B",
-                            if arena.global_bypass { p.primary } else { p.card },
+                        compact_btn(
+                            "comp-byp",
+                            if arena.global_bypass { s.fx_bypassed_label } else { s.fx_active_label },
+                            if arena.global_bypass { p.background } else { p.signal_ok },
                             if arena.global_bypass {
-                                p.primary_foreground
-                            } else {
                                 p.muted_foreground
+                            } else {
+                                p.signal_ok_foreground
                             },
-                            p.border,
-                            3.0,
+                            if arena.global_bypass { p.border } else { p.signal_ok },
+                            2.0,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workspace.arena.global_bypass = !this.workspace.arena.global_bypass;
                             cx.notify();
                         })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .w(px(40.0))
-                            .h(px(5.0))
-                            .bg(to_gpui_rgb(p.background))
-                            .rounded(px(2.0))
-                            .child(
-                                div()
-                                    .w(gpui::relative(arena.master_opacity.clamp(0.05, 1.0)))
-                                    .h_full()
-                                    .bg(to_gpui_rgb(p.primary))
-                                    .rounded(px(2.0)),
-                            ),
                     )
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_gpui_rgb(if master_danger {
+                                p.destructive
+                            } else {
+                                p.muted_foreground
+                            }))
+                            .child("M"),
+                    )
+                    .child(master_slider)
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(p.secondary_foreground))
-                            .child(SharedString::from(format!("{comp_master_pct}%"))),
+                            .text_color(to_gpui_rgb(if master_danger {
+                                p.destructive
+                            } else {
+                                p.secondary_foreground
+                            }))
+                            .text_right()
+                            .child(SharedString::from(format!("{master_pct}%"))),
                     ),
-            );
+            )
+            .child(col_headers);
 
-        let mut col_triggers = h_flex().flex_1().gap(px(5.0));
-        for col_idx in 0..VISIBLE_COLS {
-            let col_u16 = col_idx as u16;
-            let is_active_col = arena.active_column == Some(col_u16);
-            col_triggers = col_triggers.child(
-                div()
-                    .id(SharedString::from(format!("col-trig-{col_idx}")))
-                    .flex_1()
-                    .h(px(26.0))
-                    .bg(to_gpui_rgb(if is_active_col { p.primary } else { p.popover }))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if is_active_col { p.primary } else { p.border }))
-                    .rounded(px(r.control_px))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(if is_active_col {
-                        p.primary_foreground
-                    } else {
-                        p.secondary_foreground
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.workspace.trigger_arena_column(col_u16);
-                        this.program_clip = (this.selected_layer, col_u16);
-                        cx.notify();
-                    }))
-                    .child(SharedString::from(format!("{} {}", s.col_prefix, col_idx + 1))),
-            );
-        }
-
-        let trigger_row = h_flex().w_full().gap(px(6.0)).child(comp_header).child(col_triggers);
-
-        // Layer 4 down to Layer 1
-        let mut layer_rows = v_flex().w_full().flex_1().gap(px(4.0));
+        // 4 Layers bottom-up (L4 on top -> L1 at bottom)
+        let mut layer_rows = v_flex().w_full().flex_1().min_h_0().bg(to_gpui_rgb(p.background));
         for layer_idx in (0..VISIBLE_LAYERS).rev() {
             let layer_u16 = layer_idx as u16;
             let strip = &arena.layer_strips[layer_idx];
-            let layer_name = s.layer_names[layer_idx];
-            let blend_label = localized_blend_label(strip.blend, s);
+            let is_layer_selected = arena.selected_layer == layer_idx;
             let opacity = self
                 .workspace
                 .clip_matrix
@@ -1391,44 +1137,86 @@ impl VoidCastStudioView {
                 .copied()
                 .unwrap_or(1.0);
             let op_pct = (opacity * 100.0).round() as u32;
-            let is_selected = self.selected_layer == layer_u16;
-            let active_slot = self.workspace.clip_matrix.active_slot_per_layer[layer_idx];
 
+            let v_op = view.clone();
+            let v_op_r = view.clone();
+            let v_fader = compact_inline_fader(
+                CompactFaderSpec {
+                    elem_id: &format!("layer-v-{layer_idx}"),
+                    drag_id: ParamDragId::LayerOpacity(layer_idx),
+                    norm: opacity,
+                    fill_color: p.primary,
+                    danger_mode: false,
+                },
+                p,
+                move |val, _, cx| {
+                    v_op.update(cx, |this, cx| {
+                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, val);
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_op_r.update(cx, |this, cx| {
+                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, 1.0);
+                        cx.notify();
+                    });
+                },
+            );
+
+            let v_aud = view.clone();
+            let v_aud_r = view.clone();
+            let a_fader = compact_inline_fader(
+                CompactFaderSpec {
+                    elem_id: &format!("layer-a-{layer_idx}"),
+                    drag_id: ParamDragId::LayerAudio(layer_idx),
+                    norm: strip.audio_level,
+                    fill_color: p.signal_ok,
+                    danger_mode: false,
+                },
+                p,
+                move |val, _, cx| {
+                    v_aud.update(cx, |this, cx| {
+                        this.workspace.arena.layer_strips[layer_idx].audio_level = val;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_aud_r.update(cx, |this, cx| {
+                        this.workspace.arena.layer_strips[layer_idx].audio_level = 0.75;
+                        cx.notify();
+                    });
+                },
+            );
+
+            // Unified Bypass semantics: active = sage lit, bypassed = muted dark
             let layer_strip = v_flex()
-                .id(SharedString::from(format!("layer-strip-{layer_idx}")))
-                .w(px(252.0))
+                .w(px(266.0))
                 .h_full()
                 .flex_shrink_0()
-                .bg(to_gpui_rgb(p.popover))
-                .border_1()
-                .border_color(to_gpui_rgb(if is_selected { p.primary } else { p.border }))
-                .rounded(px(r.control_px))
-                .px(px(7.0))
+                .bg(to_gpui_rgb(if is_layer_selected { p.popover } else { p.card }))
+                .border_r_1()
+                .border_color(to_gpui_rgb(p.border))
+                .px(px(6.0))
                 .py(px(4.0))
                 .justify_between()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_layer = layer_u16;
-                    cx.notify();
-                }))
                 .child(
                     h_flex()
                         .w_full()
-                        .justify_between()
                         .items_center()
+                        .justify_between()
                         .gap(px(3.0))
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(2.0))
+                                .gap(px(3.0))
                                 .child(
-                                    compact_tag(
-                                        format!("l-eject-{layer_idx}"),
+                                    compact_btn(
+                                        format!("l-ej-{layer_idx}"),
                                         "X",
-                                        p.card,
+                                        p.background,
                                         p.muted_foreground,
                                         p.border,
-                                        3.0,
+                                        2.0,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.eject_arena_layer(layer_u16);
@@ -1436,17 +1224,25 @@ impl VoidCastStudioView {
                                     })),
                                 )
                                 .child(
-                                    compact_tag(
-                                        format!("l-bypass-{layer_idx}"),
-                                        "B",
-                                        if strip.bypassed { p.destructive } else { p.card },
+                                    compact_btn(
+                                        format!("l-byp-{layer_idx}"),
                                         if strip.bypassed {
-                                            p.destructive_foreground
+                                            s.fx_bypassed_label
                                         } else {
-                                            p.muted_foreground
+                                            s.fx_active_label
                                         },
-                                        p.border,
-                                        3.0,
+                                        if strip.bypassed {
+                                            p.background
+                                        } else {
+                                            p.signal_ok
+                                        },
+                                        if strip.bypassed {
+                                            p.muted_foreground
+                                        } else {
+                                            p.signal_ok_foreground
+                                        },
+                                        if strip.bypassed { p.border } else { p.signal_ok },
+                                        2.0,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.arena.layer_strips[layer_idx].bypassed =
@@ -1455,17 +1251,17 @@ impl VoidCastStudioView {
                                     })),
                                 )
                                 .child(
-                                    compact_tag(
+                                    compact_btn(
                                         format!("l-solo-{layer_idx}"),
                                         "S",
-                                        if strip.solo { p.signal_ok } else { p.card },
+                                        if strip.solo { p.preview } else { p.background },
                                         if strip.solo {
-                                            p.signal_ok_foreground
+                                            p.preview_foreground
                                         } else {
                                             p.muted_foreground
                                         },
-                                        p.border,
-                                        3.0,
+                                        if strip.solo { p.preview } else { p.border },
+                                        2.0,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.arena.layer_strips[layer_idx].solo =
@@ -1474,13 +1270,49 @@ impl VoidCastStudioView {
                                     })),
                                 )
                                 .child(
-                                    compact_tag(
+                                    div()
+                                        .id(SharedString::from(format!("l-sel-{layer_idx}")))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(to_gpui_rgb(if is_layer_selected {
+                                            p.preview
+                                        } else {
+                                            p.foreground
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workspace.arena.selected_layer = layer_idx;
+                                            cx.notify();
+                                        }))
+                                        .child(s.layer_names[layer_idx]),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    compact_btn(
+                                        format!("l-blend-{layer_idx}"),
+                                        localized_blend_label(strip.blend, s),
+                                        p.background,
+                                        p.secondary_foreground,
+                                        p.border,
+                                        2.0,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.workspace.cycle_layer_blend(layer_idx);
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    compact_btn(
                                         format!("l-bus-a-{layer_idx}"),
                                         "A",
                                         if strip.bus == CrossfaderBus::A {
                                             p.primary
                                         } else {
-                                            p.card
+                                            p.background
                                         },
                                         if strip.bus == CrossfaderBus::A {
                                             p.primary_foreground
@@ -1492,7 +1324,7 @@ impl VoidCastStudioView {
                                         } else {
                                             p.border
                                         },
-                                        3.0,
+                                        2.0,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.set_layer_bus(layer_idx, CrossfaderBus::A);
@@ -1500,13 +1332,13 @@ impl VoidCastStudioView {
                                     })),
                                 )
                                 .child(
-                                    compact_tag(
+                                    compact_btn(
                                         format!("l-bus-b-{layer_idx}"),
                                         "B",
                                         if strip.bus == CrossfaderBus::B {
                                             p.preview
                                         } else {
-                                            p.card
+                                            p.background
                                         },
                                         if strip.bus == CrossfaderBus::B {
                                             p.preview_foreground
@@ -1518,1017 +1350,1340 @@ impl VoidCastStudioView {
                                         } else {
                                             p.border
                                         },
-                                        3.0,
+                                        2.0,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.set_layer_bus(layer_idx, CrossfaderBus::B);
                                         cx.notify();
                                     })),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.foreground))
-                                .truncate()
-                                .child(layer_name),
-                        )
-                        .child(
-                            compact_tag(
-                                format!("l-blend-{layer_idx}"),
-                                blend_label,
-                                p.card,
-                                p.secondary_foreground,
-                                p.border,
-                                3.0,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.workspace.cycle_layer_blend(layer_idx);
-                                cx.notify();
-                            })),
                         ),
                 )
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(5.0))
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(p.primary))
-                                        .child("V"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(5.0))
-                                        .bg(to_gpui_rgb(p.background))
-                                        .rounded(px(2.0))
-                                        .child(
-                                            div()
-                                                .w(gpui::relative(opacity.clamp(0.05, 1.0)))
-                                                .h_full()
-                                                .bg(to_gpui_rgb(p.primary))
-                                                .rounded(px(2.0)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(30.0))
-                                        .text_xs()
-                                        .text_color(to_gpui_rgb(p.secondary_foreground))
-                                        .child(SharedString::from(format!("{op_pct}%"))),
-                                ),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgb(p.muted_foreground))
+                                .child("V"),
+                        )
+                        .child(v_fader)
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(to_gpui_rgb(p.secondary_foreground))
+                                .text_right()
+                                .child(SharedString::from(format!("{op_pct}%"))),
                         )
                         .child(
-                            h_flex()
-                                .w(px(68.0))
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(p.preview))
-                                        .child("A"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(5.0))
-                                        .bg(to_gpui_rgb(p.background))
-                                        .rounded(px(2.0))
-                                        .child(
-                                            div()
-                                                .w(gpui::relative(strip.audio_level.clamp(0.04, 1.0)))
-                                                .h_full()
-                                                .bg(to_gpui_rgb(p.preview))
-                                                .rounded(px(2.0)),
-                                        ),
-                                ),
-                        ),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgb(p.muted_foreground))
+                                .child("A"),
+                        )
+                        .child(a_fader),
                 );
 
-            let mut clips_row = h_flex().flex_1().h_full().gap(px(5.0));
-            for col_idx in 0..VISIBLE_COLS {
-                let col_u16 = col_idx as u16;
-                let Some(sample) = starter_sample_at(layer_u16, col_u16) else {
-                    clips_row = clips_row.child(
-                        div()
-                            .id(SharedString::from(format!("clip-empty-{layer_idx}-{col_idx}")))
-                            .flex_1()
-                            .h_full()
-                            .bg(to_gpui_rgb(p.background))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.control_px))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .truncate()
-                                    .child(if col_idx == 2 { s.empty_slot_hint } else { "+" }),
-                            ),
-                    );
-                    continue;
-                };
+            let mut cells = h_flex().flex_1().h_full().gap(px(3.0)).px(px(6.0)).py(px(2.0));
+            for col in 0..VISIBLE_COLS as u16 {
+                let slot = self.workspace.clip_matrix.slot(layer_u16, col);
+                let is_active = slot.map(|sl| sl.active).unwrap_or(false);
+                let is_selected = arena.selected_clip == Some((layer_u16, col));
+                let shader_id = slot.and_then(|sl| sl.shader_kind);
+                let is_persistent = slot.map(|sl| sl.persistent).unwrap_or(false);
 
-                let slot_id =
-                    u32::from(layer_u16) * u32::from(self.workspace.clip_matrix.columns) + u32::from(col_u16);
-                let is_playing = active_slot == Some(slot_id);
-                let is_preview = self.preview_clip == (layer_u16, col_u16);
-                let border_col = if is_playing {
+                let border_col = if is_active {
                     p.primary
-                } else if is_preview {
+                } else if is_selected {
                     p.preview
                 } else {
                     p.border
                 };
 
-                let thumb_el = render_procedural_artwork(sample.artwork(), p, 38.0, arena.beat_phase);
-                let clip_card = v_flex()
-                    .id(SharedString::from(format!("clip-pad-{layer_idx}-{col_idx}")))
-                    .flex_1()
-                    .h_full()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(border_col))
-                    .rounded(px(r.control_px))
-                    .overflow_hidden()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.workspace.clip_matrix.trigger_slot(layer_u16, col_u16);
-                        this.preview_clip = this.program_clip;
-                        this.program_clip = (layer_u16, col_u16);
-                        this.selected_layer = layer_u16;
-                        cx.notify();
-                    }))
-                    .child(thumb_el)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .h(px(18.0))
-                            .px(px(5.0))
-                            .justify_between()
-                            .items_center()
-                            .gap(px(3.0))
-                            .bg(to_gpui_rgb(if is_playing { p.primary } else { p.card }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(if is_playing {
-                                        p.primary_foreground
-                                    } else {
-                                        p.foreground
-                                    }))
-                                    .truncate()
-                                    .child(sample.short_name(s)),
+                let cell_inner: AnyElement = if let Some(sh_id) = shader_id {
+                    let thumb_opt = self.gpu.starter_thumbs[usize::from(sh_id % 6)].clone();
+                    let label = shader_title(sh_id, s);
+
+                    let thumb_area = div()
+                        .id(SharedString::from(format!("clip-thumb-{layer_idx}-{col}")))
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .bg(to_gpui_rgb(p.background))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.workspace.trigger_clip_live(layer_u16, col);
+                            cx.notify();
+                        }))
+                        .when_some(thumb_opt, |this, frame_img| {
+                            this.child(
+                                img(ImageSource::Render(frame_img))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
                             )
-                            .child(
+                        })
+                        .when(is_active, |this| {
+                            this.child(
                                 div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .left(px(3.0))
+                                    .px(px(4.0))
+                                    .py(px(0.5))
+                                    .rounded(px(2.0))
+                                    .bg(to_gpui_rgb(p.primary))
+                                    .text_color(to_gpui_rgb(p.primary_foreground))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(if is_playing {
-                                        p.primary_foreground
-                                    } else if is_preview {
-                                        p.preview
-                                    } else {
-                                        p.muted_foreground
-                                    }))
-                                    .flex_shrink_0()
-                                    .child(if is_preview && !is_playing {
-                                        s.preview_badge
-                                    } else {
-                                        sample.codec()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(2.0))
-                            .bg(to_gpui_rgb(p.background))
-                            .child(
+                                    .child("LIVE"),
+                            )
+                        })
+                        .when(is_persistent, |this| {
+                            this.child(
                                 div()
-                                    .w(gpui::relative(if is_playing {
-                                        arena.clip_playhead.clamp(0.08, 1.0)
-                                    } else if is_preview {
-                                        0.35
-                                    } else {
-                                        0.0
-                                    }))
-                                    .h_full()
-                                    .bg(to_gpui_rgb(if is_playing {
-                                        p.primary
-                                    } else {
-                                        p.preview
-                                    })),
-                            ),
-                    );
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(3.0))
+                                    .px(px(3.0))
+                                    .rounded(px(2.0))
+                                    .bg(to_gpui_rgb(p.preview))
+                                    .text_color(to_gpui_rgb(p.preview_foreground))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(s.persistent_badge),
+                            )
+                        });
 
-                clips_row = clips_row.child(clip_card);
+                    // Clicking bottom name bar selects & previews WITHOUT interrupting live Program!
+                    let name_bar = div()
+                        .id(SharedString::from(format!("clip-name-{layer_idx}-{col}")))
+                        .w_full()
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .bg(to_gpui_rgb(if is_selected { p.popover } else { p.card }))
+                        .border_t_1()
+                        .border_color(to_gpui_rgb(p.border))
+                        .px(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.workspace.select_clip_for_preview(layer_u16, col);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_active || is_selected {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(to_gpui_rgb(if is_active {
+                                    p.primary
+                                } else if is_selected {
+                                    p.preview
+                                } else {
+                                    p.secondary_foreground
+                                }))
+                                .truncate()
+                                .child(label),
+                        );
+
+                    v_flex()
+                        .size_full()
+                        .child(thumb_area)
+                        .child(name_bar)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("clip-empty-{layer_idx}-{col}")))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(to_gpui_rgb(p.background))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let sh = this.workspace.arena.preview_shader.unwrap_or(0);
+                            let name = shader_title(sh, strings(this.locale));
+                            let _ = this.workspace.assign_slot_shader(layer_u16, col, sh, name);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(to_gpui_rgb(p.border))
+                                .child(s.empty_slot_hint),
+                        )
+                        .into_any_element()
+                };
+
+                let v_ctx = view.clone();
+                let cell = div()
+                    .id(SharedString::from(format!("clip-cell-{layer_idx}-{col}")))
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .border_1()
+                    .border_color(to_gpui_rgb(border_col))
+                    .rounded(px(2.0))
+                    .overflow_hidden()
+                    .child(cell_inner)
+                    .context_menu(move |menu, _, _| {
+                        let v1 = v_ctx.clone();
+                        let v2 = v_ctx.clone();
+                        let v3 = v_ctx.clone();
+                        let v4 = v_ctx.clone();
+                        menu.item(PopupMenuItem::new(s.ctx_trigger_live).on_click(move |_, _, cx| {
+                            v1.update(cx, |this, cx| {
+                                let _ = this.workspace.trigger_clip_live(layer_u16, col);
+                                cx.notify();
+                            });
+                        }))
+                        .item(PopupMenuItem::new(s.ctx_preview_only).on_click(move |_, _, cx| {
+                            v2.update(cx, |this, cx| {
+                                let _ = this.workspace.select_clip_for_preview(layer_u16, col);
+                                cx.notify();
+                            });
+                        }))
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(s.ctx_toggle_persistent).on_click(move |_, _, cx| {
+                                v3.update(cx, |this, cx| {
+                                    let _ = this.workspace.toggle_slot_persistent(layer_u16, col);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .item(PopupMenuItem::new(s.ctx_clear_slot).on_click(move |_, _, cx| {
+                            v4.update(cx, |this, cx| {
+                                let _ = this.workspace.clear_slot(layer_u16, col);
+                                cx.notify();
+                            });
+                        }))
+                    });
+
+                cells = cells.child(cell);
             }
 
             layer_rows = layer_rows.child(
                 h_flex()
                     .w_full()
                     .flex_1()
-                    .min_h(px(54.0))
-                    .gap(px(6.0))
+                    .min_h_0()
+                    .border_b_1()
+                    .border_color(to_gpui_rgb(p.border))
                     .child(layer_strip)
-                    .child(clips_row),
+                    .child(cells),
             );
         }
 
-        let deck_and_xfader_row = h_flex()
+        // Bottom Deck Switcher & Real Continuous A/B Crossfader
+        let v_xf = view.clone();
+        let v_xf_r = view.clone();
+        let xf_pct = (arena.crossfader * 100.0).round() as u32;
+        let xf_slider = recessed_slider(
+            RecessedSliderSpec {
+                elem_id: "deck-xfader",
+                drag_id: ParamDragId::Crossfader,
+                label: s.crossfader_label.into(),
+                value_text: SharedString::from(format!("A {}% B", xf_pct)),
+                norm: arena.crossfader,
+                fill_color: p.primary,
+                danger_mode: false,
+                mod_source: crate::workspace::ModSource::None,
+                mod_level: 0.0,
+                track_height_px: 10.0,
+                label_width_px: 92.0,
+                value_width_px: 64.0,
+                show_mod_badge: false,
+            },
+            p,
+            s,
+            move |val, _, cx| {
+                v_xf.update(cx, |this, cx| {
+                    this.workspace.arena.crossfader = val;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                v_xf_r.update(cx, |this, cx| {
+                    this.workspace.arena.crossfader = 0.5;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
+        let deck_footer = h_flex()
             .w_full()
-            .h(px(30.0))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(p.card))
+            .px(px(8.0))
             .justify_between()
             .items_center()
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
-                        compact_tag(
-                            "deck-starter",
+                        compact_btn(
+                            "deck-0",
                             s.starter_deck_name,
-                            p.primary,
-                            p.primary_foreground,
-                            p.primary,
-                            r.control_px,
+                            if arena.active_deck == 0 { p.popover } else { p.card },
+                            if arena.active_deck == 0 {
+                                p.foreground
+                            } else {
+                                p.muted_foreground
+                            },
+                            if arena.active_deck == 0 { p.primary } else { p.border },
+                            2.0,
                         )
-                        .py(px(3.0))
-                        .px(px(8.0)),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace.arena.active_deck = 0;
+                            cx.notify();
+                        })),
                     )
-                    .child(pill(
-                        s.builtin_badge,
-                        p.popover,
-                        p.secondary_foreground,
-                        Some(p.border),
-                        r.badge_px,
-                    ))
                     .child(
-                        compact_tag("deck-add", "+", p.popover, p.muted_foreground, p.border, r.control_px)
-                            .py(px(3.0))
-                            .px(px(8.0)),
+                        compact_btn(
+                            "deck-1",
+                            s.deck_2_name,
+                            if arena.active_deck == 1 { p.popover } else { p.card },
+                            if arena.active_deck == 1 {
+                                p.foreground
+                            } else {
+                                p.muted_foreground
+                            },
+                            if arena.active_deck == 1 { p.primary } else { p.border },
+                            2.0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace.arena.active_deck = 1;
+                            cx.notify();
+                        })),
                     ),
             )
-            .child(self.render_crossfader_widget(cx, false));
+            .child(div().w(px(360.0)).child(xf_slider));
 
         v_flex()
-            .w_full()
-            .flex_1()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(8.0))
-            .gap(px(5.0))
-            .child(trigger_row)
+            .size_full()
+            .bg(to_gpui_rgb(p.background))
+            .child(matrix_header)
             .child(layer_rows)
-            .child(deck_and_xfader_row)
+            .child(deck_footer)
     }
 
-    fn render_authoring_monitors_pane(&self, cx: &mut Context<Self>) -> Div {
+    // -------------------------------------------------------------------------
+    // 4. BOTTOM DOCK PANE 1: GPU MONITORS + STEREO VU
+    // -------------------------------------------------------------------------
+    fn render_monitors_pane(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let pgm = self.active_sample_or_default(self.program_clip);
-        let pvw = self.active_sample_or_default(self.preview_clip);
 
-        let beat_pulse = (arena.beat_phase * std::f32::consts::TAU).sin().abs();
-        let vu_left = if arena.blackout { 0.05 } else { 0.66 + beat_pulse * 0.28 };
-        let vu_right = if arena.blackout { 0.05 } else { 0.60 + beat_pulse * 0.30 };
+        let fft_l = (0.35 + 0.55 * (arena.beat_phase * std::f32::consts::TAU).cos().abs())
+            * arena.layer_strips[0].audio_level.max(0.2);
+        let fft_r = (0.30 + 0.58 * (self.elapsed_sec * 4.2).sin().abs())
+            * arena.layer_strips[1].audio_level.max(0.2);
 
-        let output_canvas = if arena.blackout {
-            v_flex()
-                .w_full()
-                .flex_1()
-                .bg(to_gpui_rgb(p.background))
-                .border_1()
-                .border_color(to_gpui_rgb(p.destructive))
-                .rounded(px(r.control_px))
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .child(pill(
-                    s.blackout_active,
-                    p.destructive,
-                    p.destructive_foreground,
-                    None,
-                    r.badge_px,
-                ))
-                .child(
+        let prog_box = div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .bg(to_gpui_rgb(p.background))
+            .border_1()
+            .border_color(to_gpui_rgb(if arena.blackout { p.destructive } else { p.primary }))
+            .rounded(px(2.0))
+            .overflow_hidden()
+            .when_some(self.gpu.program_image.clone(), |this, img_arc| {
+                this.child(
+                    img(ImageSource::Render(img_arc))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(arena.blackout, |this| {
+                this.child(
                     div()
-                        .text_xs()
-                        .text_color(to_gpui_rgb(p.muted_foreground))
-                        .child(s.blackout_muted),
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(4.0))
+                        .child(micro_badge(
+                            s.blackout_active,
+                            p.destructive,
+                            p.destructive_foreground,
+                            None,
+                            2.0,
+                        )),
                 )
-        } else {
-            v_flex()
-                .w_full()
-                .flex_1()
-                .bg(to_gpui_rgb(p.background))
-                .border_1()
-                .border_color(to_gpui_rgb(p.primary))
-                .rounded(px(r.control_px))
-                .overflow_hidden()
-                .justify_between()
-                .child(render_procedural_artwork(pgm.artwork(), p, 92.0, arena.beat_phase))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .justify_between()
-                        .items_center()
-                        .bg(to_gpui_rgb(p.popover))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_rgb(p.foreground))
-                                .truncate()
-                                .child(pgm.short_name(s)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(to_gpui_rgb(p.signal_ok))
-                                .child("60.0 FPS"),
-                        ),
+            })
+            .when(arena.show_test_card, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .child(micro_badge(
+                            s.test_card_badge,
+                            p.preview,
+                            p.preview_foreground,
+                            None,
+                            2.0,
+                        )),
                 )
-        };
+            });
 
-        let preview_canvas = v_flex()
+        let pvw_box = div()
+            .relative()
             .w_full()
             .flex_1()
+            .min_h_0()
             .bg(to_gpui_rgb(p.background))
             .border_1()
             .border_color(to_gpui_rgb(p.preview))
-            .rounded(px(r.control_px))
+            .rounded(px(2.0))
             .overflow_hidden()
-            .justify_between()
-            .child(render_procedural_artwork(
-                pvw.artwork(),
-                p,
-                78.0,
-                if arena.preview_playing {
-                    arena.beat_phase
-                } else {
-                    0.0
-                },
-            ))
+            .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
+                this.child(
+                    img(ImageSource::Render(img_arc))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            });
+
+        v_flex()
+            .size_full()
+            .bg(to_gpui_rgb(p.card))
+            .p(px(6.0))
+            .gap(px(5.0))
             .child(
                 h_flex()
                     .w_full()
-                    .px(px(6.0))
-                    .py(px(3.0))
                     .justify_between()
                     .items_center()
-                    .gap(px(4.0))
-                    .bg(to_gpui_rgb(p.popover))
-                    .child(
-                        compact_tag(
-                            "pvw-play-toggle",
-                            if arena.preview_playing { "||" } else { "▶" },
-                            p.card,
-                            p.foreground,
-                            p.border,
-                            r.badge_px,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.preview_playing = !this.workspace.arena.preview_playing;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.secondary_foreground))
-                            .truncate()
-                            .child(pvw.short_name(s)),
-                    )
-                    .child(
-                        compact_tag(
-                            "pvw-trigger-btn",
-                            s.trigger_btn,
-                            p.preview,
-                            p.preview_foreground,
-                            p.preview,
-                            r.badge_px,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            std::mem::swap(&mut this.program_clip, &mut this.preview_clip);
-                            let _ = this
-                                .workspace
-                                .clip_matrix
-                                .trigger_slot(this.program_clip.0, this.program_clip.1);
-                            this.selected_layer = this.program_clip.0;
-                            cx.notify();
-                        })),
-                    ),
-            );
-
-        h_flex()
-            .w(px(272.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(8.0))
-            .gap(px(7.0))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .gap(px(6.0))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .w_full()
-                            .gap(px(4.0))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(pill(s.output_monitor, p.primary, p.primary_foreground, None, r.badge_px))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                                    .child("L1+L2+L4"),
-                                            )
-                                            .child(pill(
-                                                s.armed_badge,
-                                                p.signal_ok,
-                                                p.signal_ok_foreground,
-                                                None,
-                                                r.badge_px,
-                                            )),
-                                    ),
-                            )
-                            .child(output_canvas),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .w_full()
-                            .gap(px(4.0))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(pill(s.preview_monitor, p.preview, p.preview_foreground, None, r.badge_px))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child("3840x2160"),
-                                    ),
-                            )
-                            .child(preview_canvas),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w(px(32.0))
-                    .h_full()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .py(px(6.0))
-                    .px(px(4.0))
-                    .items_center()
-                    .gap(px(4.0))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(s.vu_label),
+                            .text_color(to_gpui_rgb(p.primary))
+                            .child(s.output_monitor),
                     )
+                    .child(micro_badge(
+                        s.armed_badge,
+                        p.background,
+                        p.signal_ok,
+                        Some(p.border),
+                        2.0,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(5.0))
+                    .child(prog_box)
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .gap(px(3.0))
-                            .child(self.render_vu_meter_column("L", vu_left, p))
-                            .child(self.render_vu_meter_column("R", vu_right, p)),
+                        v_flex()
+                            .w(px(24.0))
+                            .h_full()
+                            .gap(px(2.0))
+                            .child(stereo_vu_canvas(fft_l, fft_r, p).flex_1().w_full())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_center()
+                                    .child(s.vu_label),
+                            ),
                     ),
             )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_gpui_rgb(p.preview))
+                            .child(s.preview_monitor),
+                    )
+                    .child(
+                        compact_btn(
+                            "pvw-take-btn",
+                            if arena.take_active { "TAKE..." } else { s.trigger_btn },
+                            p.primary,
+                            p.primary_foreground,
+                            p.primary,
+                            2.0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace.start_take_transition();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(pvw_box)
     }
 
-    fn render_layer_comp_node_inspector(&self, cx: &mut Context<Self>) -> Div {
+    // -------------------------------------------------------------------------
+    // 5. BOTTOM DOCK PANE 2: INSPECTOR (LAYER | COMPOSITION | NODE GRAPH)
+    // -------------------------------------------------------------------------
+    fn render_inspector_pane(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let layer_idx = usize::from(self.selected_layer).min(VISIBLE_LAYERS - 1);
-        let strip = &arena.layer_strips[layer_idx];
-        let layer_name = s.layer_names[layer_idx];
-        let blend_label = localized_blend_label(strip.blend, s);
-        let layer_opacity = self
-            .workspace
-            .clip_matrix
-            .layer_opacity
-            .get(layer_idx)
-            .copied()
-            .unwrap_or(1.0);
-        let latest = self.telemetry.latest();
+        let view = cx.entity().clone();
 
-        let tabs = [
-            (ArenaInspectorTab::Layer, s.tab_layer),
-            (ArenaInspectorTab::Composition, s.tab_composition),
-            (ArenaInspectorTab::NodeGraph, s.tab_node_graph),
-        ];
-        let mut tab_bar = h_flex().items_center().gap(px(4.0));
-        for (tab_kind, label) in tabs {
-            let active = arena.inspector_tab == tab_kind;
-            tab_bar = tab_bar.child(
-                compact_tag(
-                    format!("insp-tab-{label}"),
-                    label,
-                    if active { p.primary } else { p.popover },
-                    if active {
-                        p.primary_foreground
-                    } else {
-                        p.secondary_foreground
-                    },
-                    if active { p.primary } else { p.border },
-                    r.badge_px,
-                )
-                .py(px(3.0))
-                .px(px(8.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.inspector_tab = tab_kind;
+        let tab_idx = match arena.inspector_tab {
+            ArenaInspectorTab::Layer => 0,
+            ArenaInspectorTab::Composition => 1,
+            ArenaInspectorTab::NodeGraph => 2,
+        };
+
+        let v_tab = view.clone();
+        let tab_bar = TabBar::new("insp-tabs")
+            .underline()
+            .xsmall()
+            .selected_index(tab_idx)
+            .on_click(move |ix, _, cx| {
+                v_tab.update(cx, |this, cx| {
+                    this.workspace.arena.inspector_tab = match *ix {
+                        0 => ArenaInspectorTab::Layer,
+                        1 => ArenaInspectorTab::Composition,
+                        _ => ArenaInspectorTab::NodeGraph,
+                    };
                     cx.notify();
-                })),
-            );
-        }
+                });
+            })
+            .child(Tab::new().label(s.tab_layer))
+            .child(Tab::new().label(s.tab_composition))
+            .child(Tab::new().label(s.tab_node_graph));
 
-        let fx_localized = [
-            (s.fx_chroma_grade, s.fx_chroma_summary),
-            (s.fx_rgb_shift, s.fx_rgb_summary),
-            (s.fx_vignette, s.fx_vignette_summary),
-        ];
-
-        let body = match arena.inspector_tab {
+        let body: AnyElement = match arena.inspector_tab {
             ArenaInspectorTab::Layer => {
+                let layer_idx = arena.selected_layer.min(3);
+                let strip = &arena.layer_strips[layer_idx];
+                let layer_op = self
+                    .workspace
+                    .clip_matrix
+                    .layer_opacity
+                    .get(layer_idx)
+                    .copied()
+                    .unwrap_or(1.0);
+                let fft_mod = (0.5 + 0.5 * (arena.beat_phase * std::f32::consts::TAU).sin()).clamp(0.0, 1.0);
+
+                // Layer Transform sliders (all real draggable!)
+                let v1 = view.clone();
+                let v1r = view.clone();
+                let v1m = view.clone();
+                let sl_op = recessed_slider(
+                    RecessedSliderSpec {
+                        elem_id: "insp-l-op",
+                        drag_id: ParamDragId::LayerOpacity(layer_idx),
+                        label: s.opacity_label.into(),
+                        value_text: SharedString::from(format!("{:.0}%", layer_op * 100.0)),
+                        norm: layer_op,
+                        fill_color: p.primary,
+                        danger_mode: false,
+                        mod_source: strip.mod_opacity,
+                        mod_level: fft_mod,
+                        track_height_px: 10.0,
+                        label_width_px: 76.0,
+                        value_width_px: 52.0,
+                        show_mod_badge: true,
+                    },
+                    p,
+                    s,
+                    move |val, _, cx| {
+                        v1.update(cx, |this, cx| {
+                            let _ = this.workspace.clip_matrix.set_layer_opacity(layer_idx as u16, val);
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        v1r.update(cx, |this, cx| {
+                            let _ = this.workspace.clip_matrix.set_layer_opacity(layer_idx as u16, 1.0);
+                            cx.notify();
+                        });
+                    },
+                    Some(Box::new(move |_, cx| {
+                        v1m.update(cx, |this, cx| {
+                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_opacity;
+                            *m = m.cycle();
+                            cx.notify();
+                        });
+                    })),
+                );
+
+                let v2 = view.clone();
+                let v2r = view.clone();
+                let sl_px = recessed_slider(
+                    RecessedSliderSpec {
+                        elem_id: "insp-l-px",
+                        drag_id: ParamDragId::LayerPosX(layer_idx),
+                        label: s.position_x_label.into(),
+                        value_text: SharedString::from(format!("{:+.2}", strip.pos_x)),
+                        norm: (strip.pos_x + 0.5).clamp(0.0, 1.0),
+                        fill_color: p.preview,
+                        danger_mode: false,
+                        mod_source: crate::workspace::ModSource::None,
+                        mod_level: 0.0,
+                        track_height_px: 10.0,
+                        label_width_px: 76.0,
+                        value_width_px: 52.0,
+                        show_mod_badge: false,
+                    },
+                    p,
+                    s,
+                    move |val, _, cx| {
+                        v2.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].pos_x = val - 0.5;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        v2r.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].pos_x = 0.0;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+
+                let v3 = view.clone();
+                let v3r = view.clone();
+                let v3m = view.clone();
+                let sl_sc = recessed_slider(
+                    RecessedSliderSpec {
+                        elem_id: "insp-l-sc",
+                        drag_id: ParamDragId::LayerScale(layer_idx),
+                        label: s.scale_label.into(),
+                        value_text: SharedString::from(format!("{:.2}×", strip.scale)),
+                        norm: ((strip.scale - 0.25) / 2.25).clamp(0.0, 1.0),
+                        fill_color: p.preview,
+                        danger_mode: false,
+                        mod_source: strip.mod_scale,
+                        mod_level: fft_mod,
+                        track_height_px: 10.0,
+                        label_width_px: 76.0,
+                        value_width_px: 52.0,
+                        show_mod_badge: true,
+                    },
+                    p,
+                    s,
+                    move |val, _, cx| {
+                        v3.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].scale = 0.25 + val * 2.25;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        v3r.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].scale = 1.0;
+                            cx.notify();
+                        });
+                    },
+                    Some(Box::new(move |_, cx| {
+                        v3m.update(cx, |this, cx| {
+                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_scale;
+                            *m = m.cycle();
+                            cx.notify();
+                        });
+                    })),
+                );
+
+                let v4 = view.clone();
+                let v4r = view.clone();
+                let v4m = view.clone();
+                let sl_rot = recessed_slider(
+                    RecessedSliderSpec {
+                        elem_id: "insp-l-rot",
+                        drag_id: ParamDragId::LayerRotZ(layer_idx),
+                        label: s.rotation_z_label.into(),
+                        value_text: SharedString::from(format!("{:+.0}°", strip.rotation_deg)),
+                        norm: ((strip.rotation_deg + 180.0) / 360.0).clamp(0.0, 1.0),
+                        fill_color: p.preview,
+                        danger_mode: false,
+                        mod_source: strip.mod_rotation,
+                        mod_level: fft_mod,
+                        track_height_px: 10.0,
+                        label_width_px: 76.0,
+                        value_width_px: 52.0,
+                        show_mod_badge: true,
+                    },
+                    p,
+                    s,
+                    move |val, _, cx| {
+                        v4.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].rotation_deg =
+                                (val - 0.5) * 360.0;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        v4r.update(cx, |this, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].rotation_deg = 0.0;
+                            cx.notify();
+                        });
+                    },
+                    Some(Box::new(move |_, cx| {
+                        v4m.update(cx, |this, cx| {
+                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_rotation;
+                            *m = m.cycle();
+                            cx.notify();
+                        });
+                    })),
+                );
+
                 let mut fx_list = v_flex().w_full().gap(px(4.0));
-                for (fx_idx, (fx_name, fx_summary)) in fx_localized.iter().enumerate() {
-                    let bypassed = arena
-                        .effects_stack
-                        .get(fx_idx)
-                        .map(|f| f.bypassed)
-                        .unwrap_or(false);
+                for (fx_idx, fx) in arena.effects_stack.iter().enumerate() {
+                    let active = !fx.bypassed;
+                    let vf_mix = view.clone();
+                    let vf_mix_r = view.clone();
+                    let mix_slider = recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: &format!("fx-mix-{fx_idx}"),
+                            drag_id: ParamDragId::EffectOpacity(fx_idx),
+                            label: s.fx_opacity_label.into(),
+                            value_text: SharedString::from(format!("{:.0}%", fx.opacity * 100.0)),
+                            norm: fx.opacity,
+                            fill_color: if active { p.signal_ok } else { p.border },
+                            danger_mode: false,
+                            mod_source: fx.mod_source,
+                            mod_level: fft_mod,
+                            track_height_px: 8.0,
+                            label_width_px: 44.0,
+                            value_width_px: 40.0,
+                            show_mod_badge: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vf_mix.update(cx, |this, cx| {
+                                if let Some(slot) = this.workspace.arena.effects_stack.get_mut(fx_idx) {
+                                    slot.opacity = val;
+                                }
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vf_mix_r.update(cx, |this, cx| {
+                                if let Some(slot) = this.workspace.arena.effects_stack.get_mut(fx_idx) {
+                                    slot.opacity = 0.85;
+                                }
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    );
+
                     fx_list = fx_list.child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .justify_between()
-                            .items_center()
                             .bg(to_gpui_rgb(p.background))
                             .border_1()
                             .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.badge_px))
-                            .px(px(7.0))
-                            .py(px(3.0))
+                            .rounded(px(2.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .gap(px(2.0))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .justify_between()
                                     .items_center()
-                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.foreground))
-                                            .child(*fx_name),
+                                            .text_color(to_gpui_rgb(if active {
+                                                p.foreground
+                                            } else {
+                                                p.muted_foreground
+                                            }))
+                                            .child(fx.name),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(*fx_summary),
+                                        compact_btn(
+                                            format!("fx-tog-{fx_idx}"),
+                                            if active { s.fx_active_label } else { s.fx_bypassed_label },
+                                            if active { p.signal_ok } else { p.card },
+                                            if active {
+                                                p.signal_ok_foreground
+                                            } else {
+                                                p.muted_foreground
+                                            },
+                                            if active { p.signal_ok } else { p.border },
+                                            2.0,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(slot) =
+                                                this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                            {
+                                                slot.bypassed = !slot.bypassed;
+                                            }
+                                            cx.notify();
+                                        })),
                                     ),
                             )
-                            .child(
-                                compact_tag(
-                                    format!("fx-bypass-{fx_idx}"),
-                                    if bypassed {
-                                        s.fx_bypass_short
-                                    } else {
-                                        s.fx_active_short
-                                    },
-                                    if bypassed { p.popover } else { p.signal_ok },
-                                    if bypassed {
-                                        p.muted_foreground
-                                    } else {
-                                        p.signal_ok_foreground
-                                    },
-                                    if bypassed { p.border } else { p.signal_ok },
-                                    3.0,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(slot) =
-                                        this.workspace.arena.effects_stack.get_mut(fx_idx)
-                                    {
-                                        slot.bypassed = !slot.bypassed;
-                                    }
-                                    cx.notify();
-                                })),
-                            ),
+                            .child(mix_slider),
                     );
                 }
 
                 v_flex()
+                    .id("insp-layer-scroll")
                     .w_full()
                     .flex_1()
+                    .min_h_0()
                     .gap(px(6.0))
+                    .overflow_y_scrollbar()
                     .child(
-                        v_flex()
+                        h_flex()
                             .w_full()
-                            .bg(to_gpui_rgb(p.popover))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.control_px))
-                            .p(px(7.0))
-                            .gap(px(4.0))
+                            .justify_between()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child(s.dashboard_macros),
+                                    .child(s.video_transform),
                             )
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(4.0))
-                                    .child(pill(s.macro_pills[0], p.card, p.primary, Some(p.border), r.badge_px))
-                                    .child(pill(s.macro_pills[1], p.card, p.secondary_foreground, Some(p.border), r.badge_px))
-                                    .child(pill(s.macro_pills[2], p.card, p.preview, Some(p.border), r.badge_px))
-                                    .child(pill(s.macro_pills[3], p.card, p.signal_ok, Some(p.border), r.badge_px)),
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(to_gpui_rgb(p.preview))
+                                    .child(s.layer_names[layer_idx]),
                             ),
                     )
+                    .child(sl_op)
+                    .child(sl_px)
+                    .child(sl_sc)
+                    .child(sl_rot)
                     .child(
-                        v_flex()
+                        h_flex()
                             .w_full()
-                            .bg(to_gpui_rgb(p.popover))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.control_px))
-                            .p(px(7.0))
-                            .gap(px(2.0))
+                            .justify_between()
+                            .pt(px(2.0))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(SharedString::from(format!(
-                                                "{} · {layer_name}",
-                                                s.video_transform
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.secondary_foreground))
-                                            .child("3840x2160"),
-                                    ),
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(s.effects_stack_title),
                             )
-                            .child(param_slider_row(
-                                s.opacity_label,
-                                format!("{:.0}% · {blend_label}", layer_opacity * 100.0),
-                                layer_opacity,
-                                p.primary,
-                                p,
-                            ))
-                            .child(param_slider_row(s.position_xy_label, "0.0 / 0.0 px", 0.50, p.preview, p))
-                            .child(param_slider_row(s.scale_label, "100.0%", 0.65, p.preview, p))
-                            .child(param_slider_row(s.rotation_z_label, "0.0°", 0.50, p.signal_ok, p)),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_1()
-                            .bg(to_gpui_rgb(p.popover))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.control_px))
-                            .p(px(7.0))
-                            .gap(px(4.0))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(s.effects_stack_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.signal_ok))
-                                            .child(s.effects_3_wgsl),
-                                    ),
-                            )
-                            .child(fx_list),
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(SharedString::from(format!(
+                                        "{} WGSL",
+                                        arena.effects_stack.len()
+                                    ))),
+                            ),
                     )
+                    .child(fx_list)
+                    .into_any_element()
             }
-            ArenaInspectorTab::Composition => v_flex()
-                .w_full()
-                .flex_1()
-                .bg(to_gpui_rgb(p.popover))
-                .border_1()
-                .border_color(to_gpui_rgb(p.border))
-                .rounded(px(r.control_px))
-                .p(px(10.0))
-                .gap(px(6.0))
-                .child(param_slider_row(s.comp_master_canvas, "3840x2160 @ 60", 1.0, p.primary, p))
-                .child(param_slider_row(
-                    s.comp_master_opacity,
-                    format!("{:.0}%", arena.master_opacity * 100.0),
-                    arena.master_opacity,
-                    p.primary,
+            ArenaInspectorTab::Composition => {
+                let v_m = view.clone();
+                let v_mr = view.clone();
+                let sl_master = recessed_slider(
+                    RecessedSliderSpec {
+                        elem_id: "comp-tab-m",
+                        drag_id: ParamDragId::MasterOpacity,
+                        label: s.comp_master_opacity.into(),
+                        value_text: SharedString::from(format!(
+                            "{:.0}%",
+                            arena.master_opacity * 100.0
+                        )),
+                        norm: arena.master_opacity,
+                        fill_color: p.primary,
+                        danger_mode: arena.master_opacity < 0.995,
+                        mod_source: crate::workspace::ModSource::None,
+                        mod_level: 0.0,
+                        track_height_px: 11.0,
+                        label_width_px: 120.0,
+                        value_width_px: 52.0,
+                        show_mod_badge: false,
+                    },
                     p,
-                ))
-                .child(param_slider_row(
-                    s.comp_audio_pll,
-                    format!("{:.2} BPM", arena.bpm),
-                    0.72,
-                    p.preview,
-                    p,
-                ))
-                .child(param_slider_row(
-                    s.comp_vram_budget,
-                    format!("{}/{} MB", latest.vram_used_mb, latest.vram_limit_mb),
-                    latest.vram_ratio(),
-                    p.signal_ok,
-                    p,
-                ))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .pt(px(6.0))
-                        .child(pill(s.comp_tier0_pill, p.card, p.signal_ok, Some(p.border), r.badge_px))
-                        .child(pill(s.comp_preflight_pill, p.signal_ok, p.signal_ok_foreground, None, r.badge_px)),
-                ),
-            ArenaInspectorTab::NodeGraph => {
-                let accents = [p.primary, p.primary, p.preview, p.signal_ok];
-                let mut chain = h_flex().w_full().gap(px(4.0)).items_center();
-                for (i, &col) in accents.iter().enumerate() {
-                    if i > 0 {
-                        chain = chain.child(
-                            div()
-                                .text_xs()
-                                .text_color(to_gpui_rgb(p.muted_foreground))
-                                .child("->"),
-                        );
-                    }
-                    chain = chain.child(
-                        v_flex()
-                            .flex_1()
-                            .bg(to_gpui_rgb(p.background))
-                            .border_1()
-                            .border_color(to_gpui_rgb(col))
-                            .rounded(px(r.badge_px))
-                            .p(px(6.0))
-                            .gap(px(2.0))
-                            .overflow_hidden()
+                    s,
+                    move |val, _, cx| {
+                        v_m.update(cx, |this, cx| {
+                            this.workspace.arena.master_opacity = val;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        v_mr.update(cx, |this, cx| {
+                            this.workspace.arena.master_opacity = 1.0;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+
+                let snap = self.telemetry.latest();
+                v_flex()
+                    .w_full()
+                    .flex_1()
+                    .gap(px(8.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(s.comp_master_canvas),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_gpui_rgb(p.foreground))
-                                    .truncate()
-                                    .child(s.ng_node_titles[i]),
+                                    .child("3840 × 2160 @ 60Hz"),
+                            ),
+                    )
+                    .child(sl_master)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(s.comp_vram_budget),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(to_gpui_rgb(col))
-                                    .truncate()
-                                    .child(s.ng_node_stats[i]),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgb(p.signal_ok))
+                                    .child(SharedString::from(format!(
+                                        "{} / {} MB",
+                                        snap.vram_used_mb, snap.vram_limit_mb
+                                    ))),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .child(micro_badge(
+                                s.comp_tier0_pill,
+                                p.background,
+                                p.signal_ok,
+                                Some(p.border),
+                                2.0,
+                            ))
+                            .child(micro_badge(
+                                s.comp_preflight_pill,
+                                p.background,
+                                p.signal_ok,
+                                Some(p.border),
+                                2.0,
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ArenaInspectorTab::NodeGraph => {
+                let mut node_chips = h_flex().w_full().gap(px(4.0)).flex_wrap();
+                for n in &self.workspace.node_graph.nodes {
+                    let nid = n.id;
+                    let sel = self.workspace.node_graph.selected_node == Some(nid);
+                    node_chips = node_chips.child(
+                        compact_btn(
+                            format!("ng-sel-{nid}"),
+                            n.title.clone(),
+                            if sel { p.preview } else { p.background },
+                            if sel { p.preview_foreground } else { p.secondary_foreground },
+                            if sel { p.preview } else { p.border },
+                            2.0,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.node_graph.selected_node = Some(nid);
+                            cx.notify();
+                        })),
                     );
                 }
 
                 v_flex()
                     .w_full()
                     .flex_1()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .p(px(8.0))
+                    .min_h_0()
                     .gap(px(6.0))
                     .child(
                         h_flex()
                             .w_full()
                             .justify_between()
-                            .child(pill(s.ng_pull_eval, p.card, p.signal_ok, Some(p.border), r.badge_px))
-                            .child(pill(s.ng_lazy_skipped, p.card, p.muted_foreground, Some(p.border), r.badge_px)),
-                    )
-                    .child(chain)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_1()
-                            .bg(to_gpui_rgb(p.background))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(r.badge_px))
-                            .p(px(6.0))
-                            .gap(px(2.0))
-                            .child(div().text_xs().text_color(to_gpui_rgb(p.primary)).child(s.ng_shader_comment))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(to_gpui_rgb(p.secondary_foreground))
-                                    .child("let pulse = sin(u_clock.bpm_phase * 6.2831);"),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgb(p.signal_ok))
+                                    .child(s.ng_pull_eval),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(to_gpui_rgb(p.signal_ok))
-                                    .child("return vec4<f32>(uv, 0.25 + pulse * 0.1, 1.0);"),
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(s.ng_lazy_skipped),
                             ),
                     )
+                    .child(
+                        node_graph_canvas(&self.workspace.node_graph, arena.beat_phase, p)
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(140.0)),
+                    )
+                    .child(node_chips)
+                    .into_any_element()
             }
         };
 
         v_flex()
-            .flex_1()
-            .h_full()
+            .size_full()
             .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(8.0))
+            .p(px(6.0))
             .gap(px(6.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(tab_bar)
-                    .child(pill(
-                        layer_name,
-                        p.popover,
-                        p.secondary_foreground,
-                        Some(p.border),
-                        r.badge_px,
-                    )),
-            )
+            .child(tab_bar)
             .child(body)
     }
 
-    fn render_clip_transport_inspector(&self, cx: &mut Context<Self>) -> Div {
+    // -------------------------------------------------------------------------
+    // 6. BOTTOM DOCK PANE 3: CLIP TRANSPORT, PLAYHEAD, CUES & BEATLOOPR
+    // -------------------------------------------------------------------------
+    fn render_clip_transport_pane(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let sample = self.active_sample_or_default(self.program_clip);
+        let view = cx.entity().clone();
 
-        let cur_sec = arena.clip_playhead * 16.0;
-        let timecode = format!("00:{cur_sec:05.2} / 00:16.00");
+        let clip_title: SharedString = if let Some((l, c)) = arena.selected_clip {
+            if let Some(sh) = self
+                .workspace
+                .clip_matrix
+                .slot(l, c)
+                .and_then(|sl| sl.shader_kind)
+            {
+                shader_full_title(sh, s).into()
+            } else {
+                format!("L{}-C{} ({})", l + 1, c + 1, s.no_clip_selected).into()
+            }
+        } else {
+            s.no_clip_selected.into()
+        };
 
-        let mut scrub_bar = h_flex()
-            .flex_1()
-            .h(px(14.0))
-            .bg(to_gpui_rgb(p.background))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(3.0))
-            .p(px(2.0))
-            .gap(px(2.0));
-        let active_seg = ((arena.clip_playhead * 11.0).round() as usize).min(11);
-        for seg in 0..12 {
-            let val = seg as f32 / 11.0;
-            let fill = seg <= active_seg;
-            scrub_bar = scrub_bar.child(
-                div()
-                    .id(SharedString::from(format!("clip-scrub-{seg}")))
-                    .flex_1()
-                    .h_full()
-                    .bg(to_gpui_rgb(if seg == active_seg {
-                        p.primary
-                    } else if fill {
+        let mode_buttons = h_flex()
+            .w_full()
+            .gap(px(3.0))
+            .child(
+                compact_btn(
+                    "pm-loop",
+                    s.play_mode_loop,
+                    if arena.clip_play_mode == ClipPlayMode::Loop {
                         p.preview
                     } else {
-                        p.popover
-                    }))
-                    .rounded(px(1.5))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.arena.clip_playhead = val;
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let play_modes = [
-            (ClipPlayMode::Loop, s.play_mode_loop),
-            (ClipPlayMode::Bounce, s.play_mode_bounce),
-            (ClipPlayMode::OneShot, s.play_mode_oneshot),
-            (ClipPlayMode::Pause, s.play_mode_pause),
-        ];
-        let mut modes_row = h_flex().items_center().gap(px(3.0));
-        for (mode, label) in play_modes {
-            let active = arena.clip_play_mode == mode;
-            modes_row = modes_row.child(
-                compact_tag(
-                    format!("play-mode-{label}"),
-                    label,
-                    if active { p.primary } else { p.card },
-                    if active {
+                        p.background
+                    },
+                    if arena.clip_play_mode == ClipPlayMode::Loop {
+                        p.preview_foreground
+                    } else {
+                        p.secondary_foreground
+                    },
+                    p.border,
+                    2.0,
+                )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.clip_play_mode = ClipPlayMode::Loop;
+                    this.workspace.arena.clip_playing = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                compact_btn(
+                    "pm-bounce",
+                    s.play_mode_bounce,
+                    if arena.clip_play_mode == ClipPlayMode::Bounce {
+                        p.preview
+                    } else {
+                        p.background
+                    },
+                    if arena.clip_play_mode == ClipPlayMode::Bounce {
+                        p.preview_foreground
+                    } else {
+                        p.secondary_foreground
+                    },
+                    p.border,
+                    2.0,
+                )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.clip_play_mode = ClipPlayMode::Bounce;
+                    this.workspace.arena.clip_playing = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                compact_btn(
+                    "pm-oneshot",
+                    s.play_mode_oneshot,
+                    if arena.clip_play_mode == ClipPlayMode::OneShot {
+                        p.preview
+                    } else {
+                        p.background
+                    },
+                    if arena.clip_play_mode == ClipPlayMode::OneShot {
+                        p.preview_foreground
+                    } else {
+                        p.secondary_foreground
+                    },
+                    p.border,
+                    2.0,
+                )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.clip_play_mode = ClipPlayMode::OneShot;
+                    this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
+                    this.workspace.arena.clip_playing = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                compact_btn(
+                    "pm-pause",
+                    s.play_mode_pause,
+                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
+                        p.primary
+                    } else {
+                        p.background
+                    },
+                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
                         p.primary_foreground
                     } else {
                         p.secondary_foreground
                     },
-                    if active { p.primary } else { p.border },
-                    r.badge_px,
+                    p.border,
+                    2.0,
                 )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.clip_playing = !this.workspace.arena.clip_playing;
+                    if !this.workspace.arena.clip_playing {
+                        this.workspace.arena.clip_play_mode = ClipPlayMode::Pause;
+                    } else if this.workspace.arena.clip_play_mode == ClipPlayMode::Pause {
+                        this.workspace.arena.clip_play_mode = ClipPlayMode::Loop;
+                    }
+                    cx.notify();
+                })),
+            );
+
+        // BeatLoopr 1/4, 1/2, 1, 2
+        let loopr_opts: [(u8, &str); 4] = [(1, "1/4"), (2, "1/2"), (3, "1"), (4, "2")];
+        let mut loopr_row = h_flex().w_full().items_center().gap(px(3.0)).child(
+            div()
+                .w(px(58.0))
+                .text_xs()
+                .text_color(to_gpui_rgb(p.muted_foreground))
+                .child(s.beat_loopr_label),
+        );
+        for (code, lbl) in loopr_opts {
+            let active = arena.beat_loopr == Some(code);
+            loopr_row = loopr_row.child(
+                compact_btn(
+                    format!("loopr-{code}"),
+                    lbl,
+                    if active { p.primary } else { p.background },
+                    if active { p.primary_foreground } else { p.secondary_foreground },
+                    if active { p.primary } else { p.border },
+                    2.0,
+                )
+                .flex_1()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.clip_play_mode = mode;
-                    this.workspace.arena.clip_playing = mode != ClipPlayMode::Pause;
+                    this.workspace.arena.beat_loopr = if this.workspace.arena.beat_loopr == Some(code) {
+                        None
+                    } else {
+                        Some(code)
+                    };
                     cx.notify();
                 })),
             );
         }
 
-        let mut cue_row = h_flex().items_center().gap(px(4.0));
-        for cue in 1..=6u8 {
-            let active = arena.active_cue == cue;
+        // Cue 1..6
+        let mut cue_row = h_flex().w_full().items_center().gap(px(3.0)).child(
+            div()
+                .w(px(58.0))
+                .text_xs()
+                .text_color(to_gpui_rgb(p.muted_foreground))
+                .child(s.cue_label),
+        );
+        for idx in 0..6usize {
+            let cue_pos = arena.clip_cues[idx];
+            let active = arena.active_cue as usize == idx + 1;
             cue_row = cue_row.child(
-                compact_tag(
-                    format!("cue-pt-{cue}"),
-                    format!("{cue}"),
-                    if active { p.preview } else { p.card },
+                compact_btn(
+                    format!("cue-btn-{idx}"),
+                    format!("{}", idx + 1),
+                    if active {
+                        p.preview
+                    } else if cue_pos.is_some() {
+                        p.popover
+                    } else {
+                        p.background
+                    },
                     if active {
                         p.preview_foreground
                     } else {
                         p.secondary_foreground
                     },
-                    if active { p.preview } else { p.border },
-                    r.badge_px,
+                    if cue_pos.is_some() { p.preview } else { p.border },
+                    2.0,
                 )
-                .w(px(26.0))
+                .flex_1()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.active_cue = cue;
-                    this.workspace.arena.clip_playhead = f32::from(cue - 1) / 6.0;
+                    this.workspace.arena.active_cue = (idx + 1) as u8;
+                    if let Some(pos) = this.workspace.arena.clip_cues[idx] {
+                        this.workspace.arena.clip_playhead = pos;
+                    } else {
+                        this.workspace.arena.clip_cues[idx] = Some(this.workspace.arena.clip_playhead);
+                    }
                     cx.notify();
                 })),
             );
         }
 
+        let v_sp = view.clone();
+        let v_spr = view.clone();
+        let sl_speed = recessed_slider(
+            RecessedSliderSpec {
+                elem_id: "clip-speed",
+                drag_id: ParamDragId::ClipSpeed,
+                label: s.clip_speed_label.into(),
+                value_text: SharedString::from(format!("{:.2}×", arena.clip_speed)),
+                norm: ((arena.clip_speed - 0.25) / 3.75).clamp(0.0, 1.0),
+                fill_color: p.preview,
+                danger_mode: false,
+                mod_source: crate::workspace::ModSource::None,
+                mod_level: 0.0,
+                track_height_px: 10.0,
+                label_width_px: 64.0,
+                value_width_px: 48.0,
+                show_mod_badge: false,
+            },
+            p,
+            s,
+            move |val, _, cx| {
+                v_sp.update(cx, |this, cx| {
+                    this.workspace.arena.clip_speed = 0.25 + val * 3.75;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                v_spr.update(cx, |this, cx| {
+                    this.workspace.arena.clip_speed = 1.0;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
+        let v_in = view.clone();
+        let v_inr = view.clone();
+        let sl_in = recessed_slider(
+            RecessedSliderSpec {
+                elem_id: "clip-in",
+                drag_id: ParamDragId::ClipIn,
+                label: s.clip_in_label.into(),
+                value_text: SharedString::from(format!("{:.0}%", arena.clip_in_norm * 100.0)),
+                norm: arena.clip_in_norm,
+                fill_color: p.signal_ok,
+                danger_mode: false,
+                mod_source: crate::workspace::ModSource::None,
+                mod_level: 0.0,
+                track_height_px: 9.0,
+                label_width_px: 64.0,
+                value_width_px: 48.0,
+                show_mod_badge: false,
+            },
+            p,
+            s,
+            move |val, _, cx| {
+                v_in.update(cx, |this, cx| {
+                    let hi = this.workspace.arena.clip_out_norm;
+                    this.workspace.arena.clip_in_norm = val.min(hi - 0.05).max(0.0);
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                v_inr.update(cx, |this, cx| {
+                    this.workspace.arena.clip_in_norm = 0.0;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
+        let v_out = view.clone();
+        let v_outr = view.clone();
+        let sl_out = recessed_slider(
+            RecessedSliderSpec {
+                elem_id: "clip-out",
+                drag_id: ParamDragId::ClipOut,
+                label: s.clip_out_label.into(),
+                value_text: SharedString::from(format!("{:.0}%", arena.clip_out_norm * 100.0)),
+                norm: arena.clip_out_norm,
+                fill_color: p.signal_ok,
+                danger_mode: false,
+                mod_source: crate::workspace::ModSource::None,
+                mod_level: 0.0,
+                track_height_px: 9.0,
+                label_width_px: 64.0,
+                value_width_px: 48.0,
+                show_mod_badge: false,
+            },
+            p,
+            s,
+            move |val, _, cx| {
+                v_out.update(cx, |this, cx| {
+                    let lo = this.workspace.arena.clip_in_norm;
+                    this.workspace.arena.clip_out_norm = val.max(lo + 0.05).min(1.0);
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                v_outr.update(cx, |this, cx| {
+                    this.workspace.arena.clip_out_norm = 1.0;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
         v_flex()
-            .flex_1()
-            .h_full()
+            .size_full()
             .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(8.0))
+            .p(px(6.0))
             .gap(px(6.0))
             .child(
                 h_flex()
@@ -2537,469 +2692,530 @@ impl VoidCastStudioView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(pill(s.clip_badge, p.primary, p.primary_foreground, None, r.badge_px))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .truncate()
-                                    .child(sample.full_name(s)),
-                            ),
-                    )
-                    .child(pill(
-                        format!("{} · {} MB", sample.codec(), sample.vram_mb()),
-                        p.popover,
-                        p.secondary_foreground,
-                        Some(p.border),
-                        r.badge_px,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .p(px(7.0))
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(
-                                        compact_tag("tr-start", "|<", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_playhead = 0.0;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        compact_tag("tr-rev", "<", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_playhead =
-                                                    (this.workspace.arena.clip_playhead - 0.1).max(0.0);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        compact_tag(
-                                            "tr-pause",
-                                            "||",
-                                            if !arena.clip_playing { p.primary } else { p.card },
-                                            if !arena.clip_playing {
-                                                p.primary_foreground
-                                            } else {
-                                                p.foreground
-                                            },
-                                            p.border,
-                                            3.0,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.arena.clip_playing = false;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        compact_tag(
-                                            "tr-play",
-                                            "▶",
-                                            if arena.clip_playing { p.signal_ok } else { p.card },
-                                            if arena.clip_playing {
-                                                p.signal_ok_foreground
-                                            } else {
-                                                p.foreground
-                                            },
-                                            p.border,
-                                            3.0,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.arena.clip_playing = true;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        compact_tag("tr-fwd", ">", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_playhead =
-                                                    (this.workspace.arena.clip_playhead + 0.1).min(1.0);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        compact_tag("tr-end", ">|", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_playhead = 0.99;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.secondary_foreground))
-                                    .child(timecode),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.primary))
-                                    .child("["),
-                            )
-                            .child(scrub_bar)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.primary))
-                                    .child("]"),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .p(px(7.0))
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(modes_row)
-                            .child(pill(s.bpm_sync_pill, p.card, p.preview, Some(p.border), r.badge_px)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(s.cue_label),
-                                    )
-                                    .child(cue_row),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(
-                                        compact_tag("spd-dec", "-", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_speed =
-                                                    (this.workspace.arena.clip_speed - 0.25).max(0.25);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.foreground))
-                                            .child(SharedString::from(format!("{:.2}x", arena.clip_speed))),
-                                    )
-                                    .child(
-                                        compact_tag("spd-inc", "+", p.card, p.secondary_foreground, p.border, 3.0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.arena.clip_speed =
-                                                    (this.workspace.arena.clip_speed + 0.25).min(4.0);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .p(px(7.0))
-                    .justify_center()
-                    .gap(px(2.0))
-                    .child(param_slider_row(s.position_label, "0.0, 0.0 px", 0.50, p.preview, p))
-                    .child(param_slider_row(s.scale_label, "100.0%", 0.68, p.primary, p))
-                    .child(param_slider_row(s.rotation_label, "0.0°", 0.50, p.signal_ok, p))
-                    .child(param_slider_row(s.opacity_label, "100%", 1.00, p.primary, p)),
-            )
-    }
-
-    fn render_arena_browser_pane(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let r = self.theme.radius;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-
-        let tabs = [
-            (ArenaBrowserTab::Effects, s.tab_effects),
-            (ArenaBrowserTab::Sources, s.tab_sources),
-            (ArenaBrowserTab::Files, s.tab_files),
-            (ArenaBrowserTab::Outputs, s.tab_outputs),
-        ];
-        let mut tab_bar = h_flex().w_full().gap(px(3.0));
-        for (tab, label) in tabs {
-            let active = arena.browser_tab == tab;
-            tab_bar = tab_bar.child(
-                compact_tag(
-                    format!("br-tab-{label}"),
-                    label,
-                    if active { p.primary } else { p.popover },
-                    if active {
-                        p.primary_foreground
-                    } else {
-                        p.secondary_foreground
-                    },
-                    if active { p.primary } else { p.border },
-                    r.badge_px,
-                )
-                .flex_1()
-                .py(px(3.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.browser_tab = tab;
-                    cx.notify();
-                })),
-            );
-        }
-
-        let items: Vec<(&'static str, &'static str, Color)> = match arena.browser_tab {
-            ArenaBrowserTab::Effects => s
-                .browser_effects
-                .iter()
-                .enumerate()
-                .map(|(i, (name, kind))| (*name, *kind, if i % 2 == 0 { p.primary } else { p.preview }))
-                .collect(),
-            ArenaBrowserTab::Sources => s
-                .browser_sources
-                .iter()
-                .enumerate()
-                .map(|(i, (name, kind))| (*name, *kind, if i % 2 == 0 { p.signal_ok } else { p.preview }))
-                .collect(),
-            ArenaBrowserTab::Files => STARTER_SAMPLES
-                .iter()
-                .map(|&(_, _, sample)| (sample.short_name(s), s.builtin_badge, p.primary))
-                .collect(),
-            ArenaBrowserTab::Outputs => s
-                .browser_outputs
-                .iter()
-                .enumerate()
-                .map(|(i, (name, kind))| (*name, *kind, if i < 2 { p.signal_ok } else { p.preview }))
-                .collect(),
-        };
-
-        let mut list = v_flex().w_full().flex_1().gap(px(4.0));
-        for (idx, (name, tag, accent)) in items.iter().enumerate() {
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("br-item-{idx}")))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.badge_px))
-                    .px(px(7.0))
-                    .py(px(4.0))
-                    .cursor_pointer()
-                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_xs()
+                            .font_weight(FontWeight::BOLD)
                             .text_color(to_gpui_rgb(p.foreground))
                             .truncate()
-                            .child(*name),
+                            .child(clip_title),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(*accent))
-                            .flex_shrink_0()
-                            .child(*tag),
-                    ),
-            );
-        }
+                    .child(micro_badge(
+                        s.bpm_sync_pill,
+                        p.background,
+                        p.preview,
+                        Some(p.border),
+                        2.0,
+                    )),
+            )
+            .child(clip_timeline_canvas(arena, p).w_full().h(px(26.0)))
+            .child(mode_buttons)
+            .child(cue_row)
+            .child(loopr_row)
+            .child(sl_speed)
+            .child(sl_in)
+            .child(sl_out)
+    }
 
-        if arena.browser_tab == ArenaBrowserTab::Files {
-            list = list.child(
-                div()
-                    .w_full()
-                    .bg(to_gpui_rgb(p.background))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.badge_px))
-                    .px(px(7.0))
-                    .py(px(6.0))
-                    .text_xs()
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(s.drop_import_hint),
+    // -------------------------------------------------------------------------
+    // 7. BOTTOM DOCK PANE 4: RESOURCE BROWSER & ADVANCED OUTPUT (2D SLICE CANVAS)
+    // -------------------------------------------------------------------------
+    fn render_browser_pane(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let view = cx.entity().clone();
+
+        let tab_idx = match arena.browser_tab {
+            ArenaBrowserTab::Effects => 0,
+            ArenaBrowserTab::Sources => 1,
+            ArenaBrowserTab::Files => 2,
+            ArenaBrowserTab::Outputs => 3,
+        };
+
+        let v_tab = view.clone();
+        let tab_bar = TabBar::new("browser-tabs")
+            .underline()
+            .xsmall()
+            .selected_index(tab_idx)
+            .on_click(move |ix, _, cx| {
+                v_tab.update(cx, |this, cx| {
+                    this.workspace.arena.browser_tab = match *ix {
+                        0 => ArenaBrowserTab::Effects,
+                        1 => ArenaBrowserTab::Sources,
+                        2 => ArenaBrowserTab::Files,
+                        _ => ArenaBrowserTab::Outputs,
+                    };
+                    cx.notify();
+                });
+            })
+            .child(Tab::new().label(s.tab_effects))
+            .child(Tab::new().label(s.tab_sources))
+            .child(Tab::new().label(s.tab_files))
+            .child(Tab::new().label(s.tab_outputs));
+
+        let query = self.search_input.read(cx).value().to_ascii_lowercase();
+
+        let body: AnyElement = if arena.browser_tab == ArenaBrowserTab::Outputs {
+            let slice = self.workspace.slices.first().copied().unwrap_or(crate::workspace::OutputSlice {
+                id: 0,
+                offset_x_px: 0.0,
+                offset_y_px: 0.0,
+                width_px: 3840.0,
+                height_px: 2160.0,
+            });
+            let v_eb = view.clone();
+            let v_ebr = view.clone();
+            let sl_blend = recessed_slider(
+                RecessedSliderSpec {
+                    elem_id: "adv-edge-blend",
+                    drag_id: ParamDragId::EdgeBlend,
+                    label: s.adv_edge_blend.into(),
+                    value_text: SharedString::from(format!("{:.0}%", arena.edge_blend_pct * 100.0)),
+                    norm: (arena.edge_blend_pct / 0.45).clamp(0.0, 1.0),
+                    fill_color: p.preview,
+                    danger_mode: false,
+                    mod_source: crate::workspace::ModSource::None,
+                    mod_level: 0.0,
+                    track_height_px: 9.0,
+                    label_width_px: 88.0,
+                    value_width_px: 44.0,
+                    show_mod_badge: false,
+                },
+                p,
+                s,
+                move |val, _, cx| {
+                    v_eb.update(cx, |this, cx| {
+                        this.workspace.arena.edge_blend_pct = val * 0.45;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_ebr.update(cx, |this, cx| {
+                        this.workspace.arena.edge_blend_pct = 0.18;
+                        cx.notify();
+                    });
+                },
+                None,
             );
-        }
+
+            let v_ox = view.clone();
+            let v_oxr = view.clone();
+            let sl_ox = recessed_slider(
+                RecessedSliderSpec {
+                    elem_id: "adv-offset-x",
+                    drag_id: ParamDragId::SliceOffsetX,
+                    label: s.adv_slice_offset_x.into(),
+                    value_text: SharedString::from(format!("{:+.1}px", slice.offset_x_px)),
+                    norm: ((slice.offset_x_px + 80.0) / 160.0).clamp(0.0, 1.0),
+                    fill_color: p.primary,
+                    danger_mode: false,
+                    mod_source: crate::workspace::ModSource::None,
+                    mod_level: 0.0,
+                    track_height_px: 9.0,
+                    label_width_px: 88.0,
+                    value_width_px: 52.0,
+                    show_mod_badge: false,
+                },
+                p,
+                s,
+                move |val, _, cx| {
+                    v_ox.update(cx, |this, cx| {
+                        if let Some(sl) = this.workspace.slices.first_mut() {
+                            sl.offset_x_px = (val - 0.5) * 160.0;
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_oxr.update(cx, |this, cx| {
+                        if let Some(sl) = this.workspace.slices.first_mut() {
+                            sl.offset_x_px = 0.0;
+                        }
+                        cx.notify();
+                    });
+                },
+                None,
+            );
+
+            v_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .gap(px(5.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(to_gpui_rgb(p.foreground))
+                                .child(s.adv_output_title),
+                        )
+                        .child(
+                            compact_btn(
+                                "adv-reset-warp",
+                                s.menu_new_slice,
+                                p.background,
+                                p.secondary_foreground,
+                                p.border,
+                                2.0,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.workspace.reset_slice_warp();
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(slice_mapping_canvas(slice, arena, p).w_full().flex_1().min_h(px(120.0)))
+                .child(sl_blend)
+                .child(sl_ox)
+                .into_any_element()
+        } else {
+            let mut list = v_flex()
+                .id("browser-list-scroll")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .gap(px(3.0))
+                .overflow_y_scrollbar();
+
+            match arena.browser_tab {
+                ArenaBrowserTab::Effects => {
+                    for (idx, (name, kind)) in s.browser_effects.iter().enumerate() {
+                        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        let kind_id = idx as u8;
+                        let is_enabled = arena
+                            .effects_stack
+                            .iter()
+                            .any(|fx| fx.kind_id == kind_id && !fx.bypassed);
+                        list = list.child(
+                            h_flex()
+                                .id(SharedString::from(format!("br-fx-{idx}")))
+                                .w_full()
+                                .h(px(28.0))
+                                .bg(to_gpui_rgb(if is_enabled { p.popover } else { p.background }))
+                                .border_1()
+                                .border_color(to_gpui_rgb(if is_enabled { p.signal_ok } else { p.border }))
+                                .rounded(px(2.0))
+                                .px(px(8.0))
+                                .justify_between()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.workspace.toggle_or_add_effect(kind_id, name, kind);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(to_gpui_rgb(p.foreground))
+                                        .child(*name),
+                                )
+                                .child(micro_badge(
+                                    if is_enabled { s.fx_active_label } else { *kind },
+                                    if is_enabled { p.signal_ok } else { p.card },
+                                    if is_enabled {
+                                        p.signal_ok_foreground
+                                    } else {
+                                        p.muted_foreground
+                                    },
+                                    None,
+                                    2.0,
+                                )),
+                        );
+                    }
+                }
+                ArenaBrowserTab::Sources | ArenaBrowserTab::Files => {
+                    for (idx, (name, kind)) in s.browser_sources.iter().enumerate() {
+                        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        let shader_id = match idx {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            3 => 3,
+                            4 => 4,
+                            _ => 5,
+                        };
+                        let thumb_opt = self.gpu.starter_thumbs[usize::from(shader_id)].clone();
+                        list = list.child(
+                            h_flex()
+                                .id(SharedString::from(format!("br-src-{idx}")))
+                                .w_full()
+                                .h(px(34.0))
+                                .bg(to_gpui_rgb(p.background))
+                                .border_1()
+                                .border_color(to_gpui_rgb(p.border))
+                                .rounded(px(2.0))
+                                .px(px(6.0))
+                                .gap(px(8.0))
+                                .justify_between()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mount_source_to_slot(shader_id, name);
+                                    cx.notify();
+                                }))
+                                .when_some(thumb_opt, |this, frame_img| {
+                                    this.child(
+                                        img(ImageSource::Render(frame_img))
+                                            .w(px(44.0))
+                                            .h(px(24.0))
+                                            .rounded(px(1.5))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(to_gpui_rgb(p.foreground))
+                                        .truncate()
+                                        .child(*name),
+                                )
+                                .child(micro_badge(*kind, p.card, p.preview, Some(p.border), 2.0)),
+                        );
+                    }
+                }
+                ArenaBrowserTab::Outputs => {}
+            }
+
+            v_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .gap(px(5.0))
+                .child(Input::new(&self.search_input).xsmall())
+                .child(list)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(to_gpui_rgb(p.muted_foreground))
+                        .child(s.drop_import_hint),
+                )
+                .into_any_element()
+        };
 
         v_flex()
-            .w(px(268.0))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(8.0))
-            .gap(px(6.0))
+            .p(px(6.0))
+            .gap(px(5.0))
             .child(tab_bar)
-            .child(
+            .child(body)
+    }
+
+    fn render_shortcuts_overlay(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let mut rows = v_flex().w_full().gap(px(4.0));
+        for (k, desc) in s.shortcuts_list {
+            rows = rows.child(
                 h_flex()
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .bg(to_gpui_rgb(p.background))
+                    .py(px(3.0))
+                    .border_b_1()
+                    .border_color(to_gpui_rgb(p.border))
+                    .child(micro_badge(k, p.background, p.primary, Some(p.border), 2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(to_gpui_rgb(p.foreground))
+                            .child(desc),
+                    ),
+            );
+        }
+
+        div()
+            .id("shortcuts-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace.arena.show_shortcuts = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("shortcuts-modal-card")
+                    .w(px(420.0))
+                    .bg(to_gpui_rgb(p.card))
                     .border_1()
                     .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .p(px(14.0))
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .truncate()
-                            .child(s.search_placeholder),
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(to_gpui_rgb(p.foreground))
+                                    .child(s.shortcuts_title),
+                            )
+                            .child(
+                                compact_btn(
+                                    "shortcuts-close",
+                                    s.close_label,
+                                    p.popover,
+                                    p.secondary_foreground,
+                                    p.border,
+                                    2.0,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.arena.show_shortcuts = false;
+                                    cx.notify();
+                                })),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child("Ctrl+F"),
-                    ),
+                    .child(rows),
             )
-            .child(list)
     }
 
-    fn render_authoring_workspace(&self, cx: &mut Context<Self>) -> Div {
+    // -------------------------------------------------------------------------
+    // 8. FULL AUTHORING WORKSPACE (RESIZABLE PRO-STUDIO DOCK)
+    // -------------------------------------------------------------------------
+    fn render_authoring_workspace(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
+
+        let bottom_dock = h_resizable("studio-h-split")
+            .child(
+                resizable_panel()
+                    .size(px(330.0))
+                    .size_range(px(260.0)..px(520.0))
+                    .child(self.render_monitors_pane(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(370.0))
+                    .size_range(px(290.0)..px(560.0))
+                    .child(self.render_inspector_pane(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(340.0))
+                    .size_range(px(260.0)..px(500.0))
+                    .child(self.render_clip_transport_pane(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(390.0))
+                    .size_range(px(280.0)..px(560.0))
+                    .child(self.render_browser_pane(cx)),
+            );
+
+        let main_split = v_resizable("studio-v-split")
+            .child(
+                resizable_panel()
+                    .size(px(390.0))
+                    .size_range(px(280.0)..px(560.0))
+                    .child(self.render_clip_matrix_panel(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(430.0))
+                    .size_range(px(250.0)..px(540.0))
+                    .child(bottom_dock),
+            );
+
         v_flex()
+            .id("authoring-root")
+            .relative()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(to_gpui_rgb(p.background))
             .text_color(to_gpui_rgb(p.foreground))
-            .p(px(8.0))
-            .gap(px(7.0))
-            .child(self.render_authoring_top_bar(cx))
-            .child(self.render_arena_clip_deck(cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_1()
-                    .gap(px(8.0))
-                    .child(self.render_authoring_monitors_pane(cx))
-                    .child(self.render_layer_comp_node_inspector(cx))
-                    .child(self.render_clip_transport_inspector(cx))
-                    .child(self.render_arena_browser_pane(cx)),
-            )
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_global_key(ev, window, cx);
+            }))
+            .child(self.render_top_bar(cx))
+            .child(div().flex_1().w_full().min_h_0().child(main_split))
+            .when(self.workspace.arena.show_shortcuts, |this| {
+                this.child(self.render_shortcuts_overlay(cx))
+            })
     }
 
     // -------------------------------------------------------------------------
-    // 3. ON-AIR PERFORMANCE CONSOLE (STRUCTURALLY SEPARATE SHOW-SAFE UI)
+    // 9. DEDICATED ON-AIR PERFORMANCE CONSOLE (ZERO AUTHORING CLUTTER)
     // -------------------------------------------------------------------------
-    fn render_on_air_console(&self, cx: &mut Context<Self>) -> Div {
+    fn render_on_air_console(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
-        let r = self.theme.radius;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let hotfix = &self.workspace.hotfix;
-        let pgm = self.active_sample_or_default(self.program_clip);
-        let pvw = self.active_sample_or_default(self.preview_clip);
+        let hotfix = self.workspace.hotfix;
+        let snap = self.telemetry.latest();
+        let view = cx.entity().clone();
 
-        let beat_pulse = (arena.beat_phase * std::f32::consts::TAU).sin().abs();
-        let vu_left = if arena.blackout { 0.04 } else { 0.70 + beat_pulse * 0.26 };
-        let vu_right = if arena.blackout { 0.04 } else { 0.64 + beat_pulse * 0.28 };
+        let safety_telemetry = format!(
+            "{} · {:.1} FPS · {} 丢帧 · {}",
+            self.gpu.adapter_name(),
+            snap.fps,
+            snap.dropped_frames,
+            s.on_air_lock_badge
+        );
 
-        // 1. Top Broadcast On-Air Tally Header (>=48px safe targets, ZERO authoring menus)
         let header = h_flex()
             .w_full()
-            .h(px(60.0))
+            .h(px(46.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(p.card))
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.border))
+            .px(px(12.0))
             .justify_between()
             .items_center()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.destructive))
-            .rounded(px(r.panel_px))
-            .px(px(12.0))
-            .gap(px(10.0))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
+                    .gap(px(10.0))
+                    .when_some(self.logo_image.clone(), |this, logo| {
+                        this.child(
+                            img(ImageSource::Render(logo))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(micro_badge(
+                        s.on_air_tally,
+                        p.destructive,
+                        p.destructive_foreground,
+                        None,
+                        2.0,
+                    ))
                     .child(
                         div()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .bg(to_gpui_rgb(p.background))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.border))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(ImageSource::Image(self.logo_image.clone()))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .bg(to_gpui_rgb(p.destructive))
-                            .text_color(to_gpui_rgb(p.destructive_foreground))
-                            .rounded(px(r.control_px))
-                            .px(px(10.0))
-                            .py(px(6.0))
                             .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .child(s.on_air_tally),
-                    )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.signal_ok))
+                            .child(SharedString::from(safety_telemetry)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .child(
-                        compact_tag(
+                        compact_btn(
                             "onair-hotfix-btn",
                             s.hotfix_overlay_btn,
                             if hotfix.open { p.primary } else { p.popover },
@@ -3009,66 +3225,45 @@ impl VoidCastStudioView {
                                 p.secondary_foreground
                             },
                             if hotfix.open { p.primary } else { p.border },
-                            r.control_px,
+                            3.0,
                         )
-                        .min_h(px(48.0))
+                        .min_h(px(34.0))
                         .px(px(10.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.workspace.hotfix.open {
                                 this.workspace.hotfix.open = false;
-                                this.workspace.hotfix.operator_confirmed = false;
                             } else {
                                 this.workspace.open_hotfix_overlay();
                             }
                             cx.notify();
                         })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(self.render_bpm_clock_block(cx, true))
-                    .child(pill(
-                        s.on_air_safety_telemetry,
-                        p.popover,
-                        p.signal_ok,
-                        Some(p.border),
-                        r.badge_px,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
+                    )
                     .child(
-                        compact_tag(
-                            "toggle-locale-onair",
+                        compact_btn(
+                            "onair-lang",
                             self.locale.toggle_label(),
                             p.popover,
                             p.secondary_foreground,
                             p.border,
-                            r.control_px,
+                            3.0,
                         )
-                        .min_h(px(48.0))
-                        .px(px(10.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.locale = this.locale.toggle();
-                            cx.notify();
+                        .min_h(px(34.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_locale(window, cx);
                         })),
                     )
                     .child(
-                        compact_tag(
-                            "exit-on-air-btn",
+                        compact_btn(
+                            "onair-exit",
                             s.exit_on_air,
-                            p.popover,
-                            p.foreground,
-                            p.destructive,
-                            r.control_px,
+                            p.background,
+                            p.secondary_foreground,
+                            p.border,
+                            3.0,
                         )
-                        .min_h(px(48.0))
-                        .px(px(12.0))
+                        .min_h(px(34.0))
+                        .px(px(10.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workspace.exit_on_air();
                             cx.notify();
@@ -3076,429 +3271,368 @@ impl VoidCastStudioView {
                     ),
             );
 
-        // 2. Upper Hero Monitors & Big Stage Controls
-        let program_hero = v_flex()
-            .flex_1()
-            .h_full()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(if arena.blackout {
-                p.destructive
-            } else {
-                p.primary
-            }))
-            .rounded(px(r.panel_px))
-            .p(px(10.0))
-            .gap(px(6.0))
+        let fft_l = (0.35 + 0.55 * (arena.beat_phase * std::f32::consts::TAU).cos().abs())
+            * arena.layer_strips[0].audio_level.max(0.2);
+        let fft_r = (0.30 + 0.58 * (self.elapsed_sec * 4.2).sin().abs())
+            * arena.layer_strips[1].audio_level.max(0.2);
+
+        let v_onair_xf = view.clone();
+        let v_onair_xfr = view.clone();
+        let xf_slider = recessed_slider(
+            RecessedSliderSpec {
+                elem_id: "onair-xf",
+                drag_id: ParamDragId::Crossfader,
+                label: s.master_crossfader_label.into(),
+                value_text: SharedString::from(format!("A {:.0}% B", arena.crossfader * 100.0)),
+                norm: arena.crossfader,
+                fill_color: p.primary,
+                danger_mode: false,
+                mod_source: crate::workspace::ModSource::None,
+                mod_level: 0.0,
+                track_height_px: 18.0,
+                label_width_px: 108.0,
+                value_width_px: 64.0,
+                show_mod_badge: false,
+            },
+            p,
+            s,
+            move |val, _, cx| {
+                v_onair_xf.update(cx, |this, cx| {
+                    this.workspace.arena.crossfader = val;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                v_onair_xfr.update(cx, |this, cx| {
+                    this.workspace.arena.crossfader = 0.5;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
+        let upper_hero = h_flex()
+            .w_full()
+            .h(px(310.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.border))
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(pill(s.program_hero_label, p.primary, p.primary_foreground, None, r.badge_px))
-                    .child(pill(
-                        if arena.blackout {
-                            s.blackout_active
-                        } else if arena.freeze_hold {
-                            s.freeze_active
-                        } else {
-                            s.armed_badge
-                        },
-                        if arena.blackout {
-                            p.destructive
-                        } else if arena.freeze_hold {
-                            p.primary
-                        } else {
-                            p.signal_ok
-                        },
-                        if arena.blackout {
-                            p.destructive_foreground
-                        } else if arena.freeze_hold {
-                            p.primary_foreground
-                        } else {
-                            p.signal_ok_foreground
-                        },
-                        None,
-                        r.badge_px,
-                    )),
-            )
-            .child(if arena.blackout {
+                // Left: Big Program Monitor + Stereo VU
                 v_flex()
-                    .w_full()
                     .flex_1()
-                    .bg(to_gpui_rgb(p.background))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.destructive))
-                    .rounded(px(r.control_px))
-                    .items_center()
-                    .justify_center()
+                    .h_full()
+                    .bg(to_gpui_rgb(p.card))
+                    .border_r_1()
+                    .border_color(to_gpui_rgb(p.border))
+                    .p(px(8.0))
                     .gap(px(6.0))
-                    .child(pill(
-                        s.blackout_active,
-                        p.destructive,
-                        p.destructive_foreground,
-                        None,
-                        r.badge_px,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(s.blackout_muted),
-                    )
-            } else {
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .bg(to_gpui_rgb(p.background))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if arena.freeze_hold { p.primary } else { p.border }))
-                    .rounded(px(r.control_px))
-                    .overflow_hidden()
-                    .justify_between()
-                    .child(render_procedural_artwork(pgm.artwork(), p, 198.0, arena.beat_phase))
                     .child(
                         h_flex()
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(5.0))
                             .justify_between()
-                            .items_center()
-                            .bg(to_gpui_rgb(p.popover))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .child(pgm.full_name(s)),
+                                    .text_color(to_gpui_rgb(p.primary))
+                                    .child(s.program_hero_label),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(if arena.freeze_hold {
-                                        p.primary
-                                    } else {
-                                        p.signal_ok
-                                    }))
-                                    .child(if arena.freeze_hold {
-                                        s.freeze_held
-                                    } else {
-                                        "60.0 FPS · 0.00ms STUTTER"
-                                    }),
+                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .child(SharedString::from(format!(
+                                        "{:.1} FPS · {:.1}ms",
+                                        snap.fps, self.gpu.last_render_ms
+                                    ))),
                             ),
                     )
-            });
-
-        let vu_panel = v_flex()
-            .w(px(42.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .py(px(8.0))
-            .px(px(6.0))
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(s.vu_label),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .gap(px(4.0))
-                    .child(self.render_vu_meter_column("L", vu_left, p))
-                    .child(self.render_vu_meter_column("R", vu_right, p)),
-            );
-
-        let preview_hero = v_flex()
-            .w(px(340.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.preview))
-            .rounded(px(r.panel_px))
-            .p(px(10.0))
-            .gap(px(6.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(pill(s.preview_hero_label, p.preview, p.preview_foreground, None, r.badge_px))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(pvw.short_name(s)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .bg(to_gpui_rgb(p.background))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .overflow_hidden()
-                    .justify_between()
-                    .child(render_procedural_artwork(pvw.artwork(), p, 198.0, arena.beat_phase))
                     .child(
                         h_flex()
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .justify_between()
-                            .items_center()
-                            .bg(to_gpui_rgb(p.popover))
+                            .flex_1()
+                            .min_h_0()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(to_gpui_rgb(p.secondary_foreground))
-                                    .truncate()
-                                    .child(pvw.full_name(s)),
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .bg(to_gpui_rgb(p.background))
+                                    .border_1()
+                                    .border_color(to_gpui_rgb(if arena.blackout {
+                                        p.destructive
+                                    } else {
+                                        p.primary
+                                    }))
+                                    .rounded(px(2.0))
+                                    .overflow_hidden()
+                                    .when_some(self.gpu.program_image.clone(), |this, img_arc| {
+                                        this.child(
+                                            img(ImageSource::Render(img_arc))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                    })
+                                    .when(arena.blackout, |this| {
+                                        this.child(
+                                            div().absolute().top(px(6.0)).left(px(6.0)).child(
+                                                micro_badge(
+                                                    s.blackout_active,
+                                                    p.destructive,
+                                                    p.destructive_foreground,
+                                                    None,
+                                                    2.0,
+                                                ),
+                                            ),
+                                        )
+                                    })
+                                    .when(arena.freeze_hold, |this| {
+                                        this.child(
+                                            div().absolute().top(px(6.0)).right(px(6.0)).child(
+                                                micro_badge(
+                                                    s.freeze_active,
+                                                    p.preview,
+                                                    p.preview_foreground,
+                                                    None,
+                                                    2.0,
+                                                ),
+                                            ),
+                                        )
+                                    }),
                             )
-                            .child(pill(pvw.codec(), p.card, p.preview, Some(p.border), r.badge_px)),
+                            .child(stereo_vu_canvas(fft_l, fft_r, p).w(px(28.0)).h_full()),
                     ),
-            );
-
-        let master_stage_pod = v_flex()
-            .w(px(456.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(10.0))
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                compact_tag(
-                    "onair-take-big",
-                    s.take_big_btn,
-                    p.preview,
-                    p.preview_foreground,
-                    p.preview,
-                    r.control_px,
-                )
-                .w_full()
-                .h(px(62.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    std::mem::swap(&mut this.program_clip, &mut this.preview_clip);
-                    let _ = this
-                        .workspace
-                        .clip_matrix
-                        .trigger_slot(this.program_clip.0, this.program_clip.1);
-                    cx.notify();
-                })),
             )
             .child(
-                h_flex()
-                    .w_full()
+                // Center: Preview Monitor
+                v_flex()
+                    .w(px(380.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(to_gpui_rgb(p.card))
+                    .border_r_1()
+                    .border_color(to_gpui_rgb(p.border))
+                    .p(px(8.0))
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_gpui_rgb(p.preview))
+                            .child(s.preview_hero_label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .bg(to_gpui_rgb(p.background))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.preview))
+                            .rounded(px(2.0))
+                            .overflow_hidden()
+                            .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
+                                this.child(
+                                    img(ImageSource::Render(img_arc))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                // Right: >=48px Live Show Controls
+                v_flex()
+                    .w(px(340.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(to_gpui_rgb(p.card))
+                    .p(px(8.0))
+                    .justify_between()
                     .gap(px(8.0))
                     .child(
-                        compact_tag(
-                            "onair-blackout-big",
-                            s.blackout_big_btn,
-                            if arena.blackout { p.destructive } else { p.popover },
-                            if arena.blackout {
-                                p.destructive_foreground
-                            } else {
-                                p.foreground
-                            },
-                            if arena.blackout { p.destructive } else { p.border },
-                            r.control_px,
+                        compact_btn(
+                            "onair-take",
+                            s.take_big_btn,
+                            p.primary,
+                            p.primary_foreground,
+                            p.primary,
+                            3.0,
                         )
-                        .flex_1()
-                        .h(px(58.0))
+                        .w_full()
+                        .min_h(px(56.0))
+                        .text_sm()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.blackout = !this.workspace.arena.blackout;
+                            this.workspace.start_take_transition();
                             cx.notify();
                         })),
                     )
                     .child(
-                        compact_tag(
-                            "onair-freeze-big",
-                            s.freeze_big_btn,
-                            if arena.freeze_hold { p.primary } else { p.popover },
-                            if arena.freeze_hold {
-                                p.primary_foreground
-                            } else {
-                                p.foreground
-                            },
-                            if arena.freeze_hold { p.primary } else { p.border },
-                            r.control_px,
-                        )
-                        .flex_1()
-                        .h(px(58.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.freeze_hold = !this.workspace.arena.freeze_hold;
-                            cx.notify();
-                        })),
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.0))
+                            .child(
+                                compact_btn(
+                                    "onair-blackout",
+                                    s.blackout_big_btn,
+                                    if arena.blackout { p.destructive } else { p.popover },
+                                    if arena.blackout {
+                                        p.destructive_foreground
+                                    } else {
+                                        p.foreground
+                                    },
+                                    if arena.blackout { p.destructive } else { p.border },
+                                    3.0,
+                                )
+                                .flex_1()
+                                .min_h(px(52.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.arena.blackout = !this.workspace.arena.blackout;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                compact_btn(
+                                    "onair-freeze",
+                                    s.freeze_big_btn,
+                                    if arena.freeze_hold { p.preview } else { p.popover },
+                                    if arena.freeze_hold {
+                                        p.preview_foreground
+                                    } else {
+                                        p.foreground
+                                    },
+                                    if arena.freeze_hold { p.preview } else { p.border },
+                                    3.0,
+                                )
+                                .flex_1()
+                                .min_h(px(52.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.arena.freeze_hold =
+                                        !this.workspace.arena.freeze_hold;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .bg(to_gpui_rgb(p.background))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.border))
+                            .rounded(px(3.0))
+                            .px(px(8.0))
+                            .py(px(10.0))
+                            .child(xf_slider),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(54.0))
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.render_crossfader_widget(cx, true)),
             );
 
-        let upper_hero = h_flex()
-            .w_full()
-            .h(px(300.0))
-            .gap(px(8.0))
-            .child(program_hero)
-            .child(vu_panel)
-            .child(preview_hero)
-            .child(master_stage_pod);
-
-        // 3. Lower Clean Performance Trigger Deck (Big >=48px Scene Buttons + Loaded Samples + 4 Layer Faders)
-        let mut scene_row = h_flex().w_full().gap(px(8.0));
-        for scene_idx in 0..4usize {
-            let col_u16 = scene_idx as u16;
-            let active = arena.active_column == Some(col_u16);
+        // Scene Triggers (>=48px tall, clean quiet dark chrome, active column = terracotta)
+        let mut scene_row = h_flex().w_full().gap(px(6.0));
+        for col in 0..4u16 {
+            let active = arena.active_column == Some(col);
             scene_row = scene_row.child(
-                compact_tag(
-                    format!("onair-scene-{scene_idx}"),
-                    s.scene_names[scene_idx],
+                compact_btn(
+                    format!("onair-scene-{col}"),
+                    s.scene_names[usize::from(col)],
                     if active { p.primary } else { p.popover },
-                    if active {
-                        p.primary_foreground
-                    } else {
-                        p.foreground
-                    },
+                    if active { p.primary_foreground } else { p.foreground },
                     if active { p.primary } else { p.border },
-                    r.control_px,
+                    3.0,
                 )
                 .flex_1()
-                .h(px(52.0))
+                .min_h(px(48.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.workspace.trigger_arena_column(col_u16);
-                    if starter_sample_at(0, col_u16).is_some() {
-                        this.program_clip = (0, col_u16);
-                    }
+                    let _ = this.workspace.trigger_arena_column(col);
                     cx.notify();
                 })),
             );
         }
 
-        // Loaded Starter Samples ONLY (3x2 grid of big clean performance trigger cards, ZERO empty clutter / ZERO delete buttons)
-        let mut sample_row_1 = h_flex().w_full().flex_1().gap(px(8.0));
-        let mut sample_row_2 = h_flex().w_full().flex_1().gap(px(8.0));
-        for (idx, &(layer_u16, col_u16, sample)) in STARTER_SAMPLES.iter().enumerate() {
-            let is_pgm = self.program_clip == (layer_u16, col_u16);
-            let is_pvw = self.preview_clip == (layer_u16, col_u16);
-            let border_col = if is_pgm {
-                p.primary
-            } else if is_pvw {
-                p.preview
-            } else {
-                p.border
-            };
-
-            let card = h_flex()
-                .id(SharedString::from(format!("onair-sample-{idx}")))
+        // 6 Loaded Visual Cards with REAL RTX 3050 GPU thumbnails
+        let mut row1 = h_flex().w_full().flex_1().min_h_0().gap(px(6.0));
+        let mut row2 = h_flex().w_full().flex_1().min_h_0().gap(px(6.0));
+        let starter_coords: [(u16, u16, u8); 6] = [
+            (0, 0, 0),
+            (0, 1, 4),
+            (1, 0, 1),
+            (1, 1, 3),
+            (2, 0, 2),
+            (3, 0, 5),
+        ];
+        for (idx, (l, c, sh_id)) in starter_coords.into_iter().enumerate() {
+            let active = self
+                .workspace
+                .clip_matrix
+                .slot(l, c)
+                .map(|sl| sl.active)
+                .unwrap_or(false);
+            let thumb_opt = self.gpu.starter_thumbs[usize::from(sh_id)].clone();
+            let card = v_flex()
+                .id(SharedString::from(format!("onair-vis-{idx}")))
                 .flex_1()
                 .h_full()
-                .min_h(px(62.0))
-                .bg(to_gpui_rgb(p.popover))
+                .min_h(px(64.0))
+                .bg(to_gpui_rgb(p.background))
                 .border_1()
-                .border_color(to_gpui_rgb(border_col))
-                .rounded(px(r.control_px))
-                .p(px(6.0))
-                .gap(px(8.0))
-                .items_center()
+                .border_color(to_gpui_rgb(if active { p.primary } else { p.border }))
+                .rounded(px(2.0))
+                .overflow_hidden()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.workspace.clip_matrix.trigger_slot(layer_u16, col_u16);
-                    this.preview_clip = this.program_clip;
-                    this.program_clip = (layer_u16, col_u16);
+                    let _ = this.workspace.trigger_clip_live(l, c);
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .w(px(78.0))
-                        .h(px(48.0))
-                        .rounded(px(4.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(to_gpui_rgb(p.border))
-                        .flex_shrink_0()
-                        .child(render_procedural_artwork(sample.artwork(), p, 48.0, arena.beat_phase)),
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .when_some(thumb_opt, |this, img_arc| {
+                            this.child(
+                                img(ImageSource::Render(img_arc))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        }),
                 )
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
+                    h_flex()
+                        .w_full()
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .bg(to_gpui_rgb(if active { p.popover } else { p.card }))
+                        .border_t_1()
+                        .border_color(to_gpui_rgb(p.border))
+                        .px(px(6.0))
                         .justify_between()
-                        .gap(px(4.0))
+                        .items_center()
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.foreground))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgb(if active { p.primary } else { p.foreground }))
                                 .truncate()
-                                .child(sample.short_name(s)),
+                                .child(shader_title(sh_id, s)),
                         )
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(pill(
-                                    if is_pgm {
-                                        "PGM"
-                                    } else if is_pvw {
-                                        s.preview_badge
-                                    } else {
-                                        sample.codec()
-                                    },
-                                    if is_pgm {
-                                        p.primary
-                                    } else if is_pvw {
-                                        p.preview
-                                    } else {
-                                        p.card
-                                    },
-                                    if is_pgm {
-                                        p.primary_foreground
-                                    } else if is_pvw {
-                                        p.preview_foreground
-                                    } else {
-                                        p.muted_foreground
-                                    },
-                                    None,
-                                    r.badge_px,
-                                )),
-                        ),
+                        .child(micro_badge(
+                            if active { "LIVE" } else { shader_codec(sh_id) },
+                            if active { p.primary } else { p.background },
+                            if active { p.primary_foreground } else { p.muted_foreground },
+                            None,
+                            2.0,
+                        )),
                 );
-
             if idx < 3 {
-                sample_row_1 = sample_row_1.child(card);
+                row1 = row1.child(card);
             } else {
-                sample_row_2 = sample_row_2.child(card);
+                row2 = row2.child(card);
             }
         }
 
-        // 4 Clean Large Layer Faders (Read-Only Topology, >=48px tall)
-        let mut fader_list = v_flex().w_full().flex_1().gap(px(6.0));
+        // 4 Large Read-Only Layer Faders (>=48px tall)
+        let mut fader_list = v_flex().w_full().flex_1().min_h_0().gap(px(6.0));
         for layer_idx in (0..VISIBLE_LAYERS).rev() {
             let layer_u16 = layer_idx as u16;
             let strip = &arena.layer_strips[layer_idx];
@@ -3510,53 +3644,56 @@ impl VoidCastStudioView {
                 .copied()
                 .unwrap_or(1.0);
             let op_pct = (opacity * 100.0).round() as u32;
-
-            let mut step_bar = h_flex().flex_1().h(px(16.0)).gap(px(3.0));
-            for step in 1..=5 {
-                let target_op = step as f32 * 0.2;
-                let filled = opacity >= target_op - 0.05;
-                step_bar = step_bar.child(
-                    div()
-                        .id(SharedString::from(format!("onair-lfade-{layer_idx}-{step}")))
-                        .flex_1()
-                        .h_full()
-                        .bg(to_gpui_rgb(if filled { p.primary } else { p.background }))
-                        .border_1()
-                        .border_color(to_gpui_rgb(p.border))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, target_op);
-                            cx.notify();
-                        })),
-                );
-            }
+            let v_lf = view.clone();
+            let v_lfr = view.clone();
+            let fader = compact_inline_fader(
+                CompactFaderSpec {
+                    elem_id: &format!("onair-fader-{layer_idx}"),
+                    drag_id: ParamDragId::LayerOpacity(layer_idx),
+                    norm: opacity,
+                    fill_color: p.primary,
+                    danger_mode: false,
+                },
+                p,
+                move |val, _, cx| {
+                    v_lf.update(cx, |this, cx| {
+                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, val);
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_lfr.update(cx, |this, cx| {
+                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, 1.0);
+                        cx.notify();
+                    });
+                },
+            );
 
             fader_list = fader_list.child(
                 h_flex()
                     .w_full()
                     .flex_1()
                     .min_h(px(48.0))
-                    .bg(to_gpui_rgb(p.popover))
+                    .bg(to_gpui_rgb(p.background))
                     .border_1()
                     .border_color(to_gpui_rgb(p.border))
-                    .rounded(px(r.control_px))
+                    .rounded(px(3.0))
                     .px(px(10.0))
                     .gap(px(8.0))
                     .items_center()
                     .child(
                         div()
-                            .w(px(76.0))
+                            .w(px(78.0))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(to_gpui_rgb(p.foreground))
                             .truncate()
                             .child(s.layer_names[layer_idx]),
                     )
-                    .child(step_bar)
+                    .child(fader)
                     .child(
                         div()
-                            .w(px(36.0))
+                            .w(px(38.0))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_rgb(p.secondary_foreground))
@@ -3564,17 +3701,21 @@ impl VoidCastStudioView {
                             .child(SharedString::from(format!("{op_pct}%"))),
                     )
                     .child(
-                        compact_tag(
+                        compact_btn(
                             format!("onair-lbyp-{layer_idx}"),
-                            "B",
-                            if strip.bypassed { p.destructive } else { p.card },
                             if strip.bypassed {
-                                p.destructive_foreground
+                                s.fx_bypassed_label
                             } else {
-                                p.muted_foreground
+                                s.fx_active_label
                             },
-                            p.border,
-                            r.badge_px,
+                            if strip.bypassed { p.card } else { p.signal_ok },
+                            if strip.bypassed {
+                                p.muted_foreground
+                            } else {
+                                p.signal_ok_foreground
+                            },
+                            if strip.bypassed { p.border } else { p.signal_ok },
+                            2.0,
                         )
                         .min_h(px(32.0))
                         .px(px(8.0))
@@ -3590,37 +3731,23 @@ impl VoidCastStudioView {
         let lower_deck = v_flex()
             .w_full()
             .flex_1()
+            .min_h_0()
             .bg(to_gpui_rgb(p.card))
-            .border_1()
-            .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.panel_px))
-            .p(px(10.0))
+            .p(px(8.0))
             .gap(px(8.0))
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
-                            .child(s.scene_triggers_title),
-                    )
-                    .child(pill(
-                        s.on_air_hit_target_badge,
-                        p.destructive,
-                        p.destructive_foreground,
-                        None,
-                        r.badge_px,
-                    )),
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.muted_foreground))
+                    .child(s.scene_triggers_title),
             )
             .child(scene_row)
             .child(
                 h_flex()
                     .w_full()
                     .flex_1()
+                    .min_h_0()
                     .gap(px(10.0))
                     .child(
                         v_flex()
@@ -3634,12 +3761,12 @@ impl VoidCastStudioView {
                                     .text_color(to_gpui_rgb(p.muted_foreground))
                                     .child(s.active_samples_title),
                             )
-                            .child(sample_row_1)
-                            .child(sample_row_2),
+                            .child(row1)
+                            .child(row2),
                     )
                     .child(
                         v_flex()
-                            .w(px(456.0))
+                            .w(px(450.0))
                             .h_full()
                             .flex_shrink_0()
                             .gap(px(6.0))
@@ -3657,11 +3784,11 @@ impl VoidCastStudioView {
         let lock_strip = h_flex()
             .w_full()
             .h(px(30.0))
+            .flex_shrink_0()
             .bg(to_gpui_rgb(p.card))
-            .border_1()
+            .border_t_1()
             .border_color(to_gpui_rgb(p.border))
-            .rounded(px(r.control_px))
-            .px(px(10.0))
+            .px(px(12.0))
             .justify_between()
             .items_center()
             .child(
@@ -3670,64 +3797,127 @@ impl VoidCastStudioView {
                     .text_color(to_gpui_rgb(p.muted_foreground))
                     .child(s.on_air_lock_strip),
             )
-            .child(pill(
+            .child(micro_badge(
                 s.comp_preflight_pill,
+                p.background,
                 p.signal_ok,
-                p.signal_ok_foreground,
-                None,
-                r.badge_px,
+                Some(p.border),
+                2.0,
             ));
 
         let mut root = v_flex()
+            .id("onair-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(to_gpui_rgb(p.background))
             .text_color(to_gpui_rgb(p.foreground))
-            .p(px(8.0))
-            .gap(px(7.0))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_global_key(ev, window, cx);
+            }))
             .child(header);
 
         if hotfix.open {
-            root = root.child(
-                h_flex()
-                    .w_full()
-                    .h(px(38.0))
-                    .bg(to_gpui_rgb(p.popover))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.primary))
-                    .rounded(px(r.control_px))
-                    .px(px(10.0))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.foreground))
-                            .child(s.hotfix_banner_text),
-                    )
-                    .child(
-                        compact_tag(
-                            "onair-hotfix-confirm",
-                            if hotfix.operator_confirmed {
-                                s.hotfix_confirmed_badge
-                            } else {
-                                s.hotfix_confirm_btn
-                            },
-                            if hotfix.operator_confirmed { p.signal_ok } else { p.primary },
-                            if hotfix.operator_confirmed {
-                                p.signal_ok_foreground
-                            } else {
-                                p.primary_foreground
-                            },
-                            p.primary,
-                            r.badge_px,
+            let slice = self.workspace.slices.first().copied().unwrap_or(crate::workspace::OutputSlice {
+                id: 0,
+                offset_x_px: 0.0,
+                offset_y_px: 0.0,
+                width_px: 3840.0,
+                height_px: 2160.0,
+            });
+            let mut bar = h_flex()
+                .w_full()
+                .h(px(44.0))
+                .flex_shrink_0()
+                .bg(to_gpui_rgb(p.popover))
+                .border_b_1()
+                .border_color(to_gpui_rgb(p.primary))
+                .px(px(12.0))
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(to_gpui_rgb(p.foreground))
+                        .child(s.hotfix_banner_text),
+                );
+            if hotfix.operator_confirmed {
+                bar = bar.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgb(p.signal_ok))
+                                .child(SharedString::from(format!(
+                                    "{}: dx={:+.1} dy={:+.1}px",
+                                    s.hotfix_nudge_label, slice.offset_x_px, slice.offset_y_px
+                                ))),
                         )
-                        .min_h(px(28.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.confirm_hotfix_overlay();
-                            cx.notify();
-                        })),
-                    ),
-            );
+                        .child(
+                            compact_btn("nudge-l", "◄", p.card, p.foreground, p.border, 2.0)
+                                .min_h(px(30.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.workspace.nudge_slice_mapping(0, -1.0, 0.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            compact_btn("nudge-u", "▲", p.card, p.foreground, p.border, 2.0)
+                                .min_h(px(30.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.workspace.nudge_slice_mapping(0, 0.0, -1.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            compact_btn("nudge-d", "▼", p.card, p.foreground, p.border, 2.0)
+                                .min_h(px(30.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.workspace.nudge_slice_mapping(0, 0.0, 1.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            compact_btn("nudge-r", "►", p.card, p.foreground, p.border, 2.0)
+                                .min_h(px(30.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.workspace.nudge_slice_mapping(0, 1.0, 0.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(micro_badge(
+                            s.hotfix_confirmed_badge,
+                            p.signal_ok,
+                            p.signal_ok_foreground,
+                            None,
+                            2.0,
+                        )),
+                );
+            } else {
+                bar = bar.child(
+                    compact_btn(
+                        "onair-hotfix-confirm",
+                        s.hotfix_confirm_btn,
+                        p.primary,
+                        p.primary_foreground,
+                        p.primary,
+                        3.0,
+                    )
+                    .min_h(px(32.0))
+                    .px(px(10.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.confirm_hotfix_overlay();
+                        cx.notify();
+                    })),
+                );
+            }
+            root = root.child(bar);
         }
 
         root.child(upper_hero).child(lower_deck).child(lock_strip)
@@ -3735,7 +3925,28 @@ impl VoidCastStudioView {
 }
 
 impl Render for VoidCastStudioView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.first_frame_pending {
+            self.first_frame_pending = false;
+            win_icon::apply_current_thread_window_icons();
+            self.focus_handle.focus(window);
+        }
+        if self.theme_dirty {
+            self.theme_dirty = false;
+            sync_gpui_component_theme(&self.theme, cx);
+        }
+
+        if !self.show_splash {
+            self.gpu.render_tick(
+                &self.workspace,
+                &self.telemetry,
+                self.elapsed_sec,
+                self.workspace.arena.freeze_hold,
+            );
+        }
+        // ZERO-LEAK ATLAS DISCIPLINE: drop superseded streaming RenderImages BEFORE painting new ones!
+        self.gpu.flush_dropped_images(window);
+
         if self.show_splash {
             return self.render_splash_screen(cx).into_any_element();
         }
@@ -3755,8 +3966,11 @@ pub fn launch_native_studio(
     startup: StartupMode,
     locale: Locale,
 ) {
+    let mut gpu = GpuPreviewPipeline::new();
+    gpu.render_tick(&workspace, &telemetry, 0.42, false);
     gpui::Application::new().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        sync_gpui_component_theme(&theme, cx);
         let bounds =
             WindowBounds::Windowed(gpui::Bounds::centered(None, size(px(1440.), px(860.)), cx));
         let _ = cx.open_window(
@@ -3773,11 +3987,15 @@ pub fn launch_native_studio(
                 window.activate_window();
                 let view = cx.new(|cx| {
                     VoidCastStudioView::new(
-                        theme,
-                        workspace.clone(),
-                        telemetry.clone(),
-                        startup,
-                        locale,
+                        StudioLaunchConfig {
+                            theme,
+                            workspace: workspace.clone(),
+                            telemetry: telemetry.clone(),
+                            gpu,
+                            startup,
+                            locale,
+                        },
+                        window,
                         cx,
                     )
                 });
@@ -3785,4 +4003,20 @@ pub fn launch_native_studio(
             },
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_metadata_helpers_cover_all_six_starters() {
+        let s = strings(Locale::ZhCn);
+        for id in 0..6u8 {
+            assert!(!shader_title(id, s).is_empty());
+            assert!(!shader_full_title(id, s).is_empty());
+            assert!(!shader_codec(id).is_empty());
+        }
+        assert_eq!(localized_blend_label(BlendMode::Multiply, s), s.blend_multiply);
+    }
 }

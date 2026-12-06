@@ -39,7 +39,7 @@ Live visual operators, touring VJs, and theater systems integrators have long be
 
 ## Interface Preview
 
-Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, built-in `zh-CN` / `en-US` live i18n, and built-in procedural starter samples).
+Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` + real `wgpu 31.0.1` 6-shader WGSL 4-layer GPU compositor on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, built-in `zh-CN` / `en-US` live i18n, and built-in procedural WGSL starter samples).
 
 ### Engine Boot Splash Animation
 
@@ -99,7 +99,7 @@ See [`docs/architecture/OPEN_CORE_BOUNDARY.md`](./docs/architecture/OPEN_CORE_BO
 $env:CGO_ENABLED="0"
 go build ./...
 go test -v ./...
-go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./pkg/protocol
+go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./internal/deck ./internal/mod ./pkg/protocol
 
 # 2. Rust Workspace: ABI layout, native core, presenter, and studio WCAG/On-Air tests
 cargo test --workspace

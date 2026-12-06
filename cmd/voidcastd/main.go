@@ -9,8 +9,10 @@ import (
 	"unsafe"
 
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/arena"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/deck"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/graph"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/ipc"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/mod"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/nativebridge"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/runtimecfg"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/state"
@@ -181,6 +183,54 @@ func runRedlineChecks(stdout io.Writer) (err error) {
 		return fmt.Errorf("unexpected CE caps")
 	}
 
-	_, _ = fmt.Fprintf(stdout, "redlines OK: TelemetryFrame64=64B ShmRingHeader=64B Arena=64KiB Graph=LazyPull CE=4L/2Out\n")
+	var de deck.DeckEngine
+	de.Reset()
+	if err := de.SetSlot(0, 0, 0, deck.DefaultClipSlot(1, 2.0)); err != nil {
+		return fmt.Errorf("deck set slot failed: %w", err)
+	}
+	if err := de.TriggerClip(0, 0); err != nil {
+		return fmt.Errorf("deck trigger failed: %w", err)
+	}
+	dStats := de.Step(0.5, 120.0, 0)
+	if dStats.ActiveClips != 1 {
+		return fmt.Errorf("deck active clips = %d, want 1", dStats.ActiveClips)
+	}
+	de.MasterOpacity = 0.9
+	if !de.IsMasterOpacityDanger() {
+		return fmt.Errorf("deck master opacity danger check failed")
+	}
+
+	var me mod.ModEngine
+	me.Reset()
+	if err := me.ConfigureSlot(0, mod.ParamSlot{
+		Source:   mod.ModAudioFFT,
+		RangeMin: 0.0,
+		RangeMax: 1.0,
+		FFT:      mod.AudioFFTConfig{Bank: mod.FFTLow, Gain: 1.0, Fall: 4.0},
+	}); err != nil {
+		return fmt.Errorf("mod configure slot failed: %w", err)
+	}
+	me.EvaluateAll(mod.ModFrameInput{DtSec: 0.016, FFTLow: 0.5})
+	if me.Slots[0].Value != 0.5 {
+		return fmt.Errorf("mod fft eval = %v, want 0.5", me.Slots[0].Value)
+	}
+
+	var sr mod.ShortcutRouter
+	sr.Reset()
+	midi := mod.MIDIAddr(0, 7)
+	if _, err := sr.AddBinding(mod.ShortcutBinding{
+		SlotID:       0,
+		Addr:         midi,
+		RangeMax:     1.0,
+		SoftTakeover: mod.SoftTakeoverPickup,
+	}); err != nil {
+		return fmt.Errorf("mod add binding failed: %w", err)
+	}
+	if res := sr.HandleInput(&me, midi, 0.1); res.Applied {
+		return fmt.Errorf("mod soft takeover pickup applied prematurely")
+	}
+
+	_, _ = fmt.Fprintf(stdout, "redlines OK: TelemetryFrame64=64B ShmRingHeader=64B Arena=64KiB Graph=LazyPull Deck=%dLx%dCx%dD Mod=%dSlots CE=4L/2Out\n",
+		deck.MaxLayers, deck.MaxCols, deck.MaxDecks, mod.MaxParamSlots)
 	return nil
 }

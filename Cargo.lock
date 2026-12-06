@@ -6676,7 +6676,10 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
+ "image",
+ "smallvec",
  "voidcast-abi",
+ "voidcast-native",
 ]
 
 [[package]]
