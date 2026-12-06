@@ -39,13 +39,17 @@ Live visual operators, touring VJs, and theater systems integrators have long be
 
 ## Interface Preview
 
-Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium).
+Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, built-in `zh-CN` / `en-US` live i18n, and built-in procedural starter samples).
 
-### Authoring Mode (ShadCN Dark Studio)
+### Engine Boot Splash Animation
+
+![VoidCast Studio Animated Splash Screen](./assets/screenshots/voidcast-splash.png)
+
+### Resolume Arena-Class Authoring Workspace (ShadCN Dark Studio)
 
 ![VoidCast Studio Authoring Mode](./assets/screenshots/voidcast-studio-authoring.png)
 
-### On-Air Mode (Pre-Flight Verified, Topology Locked, `>=48px` Hit Targets)
+### Dedicated On-Air Performance Console (Pre-Flight Verified, Structural Lock, `>=48px` Hit Targets)
 
 ![VoidCast Studio On-Air Locked Mode](./assets/screenshots/voidcast-studio-onair.png)
 

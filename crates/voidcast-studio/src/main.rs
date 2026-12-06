@@ -4,9 +4,11 @@
 
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
+pub mod i18n;
 pub mod preview;
 pub mod telemetry;
 pub mod theme;
+pub mod win_icon;
 pub mod workspace;
 
 use std::env;
@@ -121,6 +123,24 @@ fn parse_title_arg(args: &[String]) -> String {
     "VoidCast Studio".to_string()
 }
 
+fn parse_lang_arg(args: &[String]) -> i18n::Locale {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            if let Some(loc) = i18n::Locale::from_arg(val) {
+                return loc;
+            }
+        } else if arg == "--lang" {
+            if let Some(val) = iter.next() {
+                if let Some(loc) = i18n::Locale::from_arg(val) {
+                    return loc;
+                }
+            }
+        }
+    }
+    i18n::Locale::default()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
@@ -134,24 +154,37 @@ fn main() -> ExitCode {
     }
 
     let demo_on_air = args.iter().any(|a| a == "--demo-on-air");
+    let demo_splash = args.iter().any(|a| a == "--demo-splash");
+    let no_splash = args.iter().any(|a| a == "--no-splash");
+    let locale = parse_lang_arg(&args);
     let window_title = parse_title_arg(&args);
 
     let theme = StudioTheme::dark_studio();
     let mut ws = StudioWorkspace::new();
     let _ = ws.clip_matrix.trigger_slot(0, 0);
+    let _ = ws.clip_matrix.trigger_slot(1, 0);
+    let _ = ws.clip_matrix.trigger_slot(3, 0);
     if demo_on_air {
         let _ = ws.enter_on_air();
     }
 
     #[cfg(feature = "gpui-ui")]
     {
+        let startup = if demo_splash {
+            gpui_app::StartupMode::DemoSplash72
+        } else if no_splash || demo_on_air {
+            gpui_app::StartupMode::NoSplash
+        } else {
+            gpui_app::StartupMode::AnimatedSplash
+        };
         let bank = TelemetryBank::seeded_demo(demo_on_air);
-        gpui_app::launch_native_studio(theme, ws, bank, window_title);
+        gpui_app::launch_native_studio(theme, ws, bank, window_title, startup, locale);
         ExitCode::SUCCESS
     }
 
     #[cfg(not(feature = "gpui-ui"))]
     {
+        let _ = (demo_splash, no_splash, locale);
         println!(
             "VoidCast Studio ({:?}, title={}) core ready: {} virtualized clip slots, mode={:?}, primary={} (enable `--features gpui-ui` for native GPUI+gpui-component window)",
             theme.mode,

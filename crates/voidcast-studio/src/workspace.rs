@@ -405,6 +405,206 @@ pub struct TallyBarState {
     pub control_hit_target_px: f32,
 }
 
+/// Bottom-left Layer / Composition / Node Graph inspector tabs (Resolume Arena layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArenaInspectorTab {
+    Layer,
+    Composition,
+    NodeGraph,
+}
+
+/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `Files` | `Outputs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArenaBrowserTab {
+    Effects,
+    Sources,
+    Files,
+    Outputs,
+}
+
+/// Resolume Arena crossfader bus assignment per layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossfaderBus {
+    None,
+    A,
+    B,
+}
+
+/// Resolume Arena layer blend modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    Alpha,
+    Add,
+    Screen,
+    FiftyAdd,
+}
+
+impl BlendMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alpha => "Alpha",
+            Self::Add => "Add",
+            Self::Screen => "Screen",
+            Self::FiftyAdd => "50 Add",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Alpha => Self::Add,
+            Self::Add => Self::Screen,
+            Self::Screen => Self::FiftyAdd,
+            Self::FiftyAdd => Self::Alpha,
+        }
+    }
+}
+
+/// Clip transport playback mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipPlayMode {
+    Loop,
+    Bounce,
+    OneShot,
+    Pause,
+}
+
+impl ClipPlayMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Loop => "Loop",
+            Self::Bounce => "Bounce",
+            Self::OneShot => "One-Shot",
+            Self::Pause => "Pause",
+        }
+    }
+}
+
+/// Per-layer Resolume Arena strip state (Layers 1..=4, displayed 4 down to 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArenaLayerState {
+    pub name: &'static str,
+    pub blend: BlendMode,
+    pub bypassed: bool,
+    pub solo: bool,
+    pub bus: CrossfaderBus,
+    pub audio_level: f32,
+}
+
+/// Interactive effect slot inside the Layer Inspector Effects Stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaEffectSlot {
+    pub name: &'static str,
+    pub bypassed: bool,
+    pub param_summary: &'static str,
+}
+
+/// Resolume Arena workstation state layered cleanly over `StudioWorkspace`.
+#[derive(Debug, Clone)]
+pub struct ArenaDeckState {
+    pub active_deck: usize,
+    pub decks: Vec<&'static str>,
+    pub active_column: Option<u16>,
+    pub bpm: f32,
+    pub beat_phase: f32,
+    pub fft_sync: bool,
+    pub ltc_sync: bool,
+    pub blackout: bool,
+    pub freeze_hold: bool,
+    pub global_bypass: bool,
+    pub master_opacity: f32,
+    pub crossfader: f32,
+    pub layer_strips: [ArenaLayerState; 4],
+    pub inspector_tab: ArenaInspectorTab,
+    pub browser_tab: ArenaBrowserTab,
+    pub browser_filter: &'static str,
+    pub clip_playing: bool,
+    pub clip_play_mode: ClipPlayMode,
+    pub clip_speed: f32,
+    pub clip_playhead: f32,
+    pub active_cue: u8,
+    pub preview_playing: bool,
+    pub effects_stack: Vec<ArenaEffectSlot>,
+}
+
+impl Default for ArenaDeckState {
+    fn default() -> Self {
+        Self {
+            active_deck: 0,
+            decks: vec!["Starter Deck"],
+            active_column: Some(0),
+            bpm: 128.00,
+            beat_phase: 0.25,
+            fft_sync: true,
+            ltc_sync: false,
+            blackout: false,
+            freeze_hold: false,
+            global_bypass: false,
+            master_opacity: 1.0,
+            crossfader: 0.22,
+            layer_strips: [
+                ArenaLayerState {
+                    name: "L1 Main",
+                    blend: BlendMode::Add,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::A,
+                    audio_level: 0.85,
+                },
+                ArenaLayerState {
+                    name: "L2 Tunnel",
+                    blend: BlendMode::Screen,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::B,
+                    audio_level: 0.62,
+                },
+                ArenaLayerState {
+                    name: "L3 FX Over",
+                    blend: BlendMode::Alpha,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::None,
+                    audio_level: 0.0,
+                },
+                ArenaLayerState {
+                    name: "L4 Text",
+                    blend: BlendMode::FiftyAdd,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::None,
+                    audio_level: 0.0,
+                },
+            ],
+            inspector_tab: ArenaInspectorTab::Layer,
+            browser_tab: ArenaBrowserTab::Effects,
+            browser_filter: "",
+            clip_playing: true,
+            clip_play_mode: ClipPlayMode::Loop,
+            clip_speed: 1.00,
+            clip_playhead: 0.42,
+            active_cue: 1,
+            preview_playing: true,
+            effects_stack: vec![
+                ArenaEffectSlot {
+                    name: "Chroma Grade",
+                    bypassed: false,
+                    param_summary: "Sat 1.18 · Warm",
+                },
+                ArenaEffectSlot {
+                    name: "RGB Shift",
+                    bypassed: false,
+                    param_summary: "Offset 2.4px",
+                },
+                ArenaEffectSlot {
+                    name: "Vignette",
+                    bypassed: true,
+                    param_summary: "Radius 0.78",
+                },
+            ],
+        }
+    }
+}
+
 /// Complete Studio Workspace state combining Authoring Dock & On-Air Locked layouts.
 #[derive(Debug, Clone)]
 pub struct StudioWorkspace {
@@ -419,6 +619,7 @@ pub struct StudioWorkspace {
     pub wgsl_editor: WgslEditorState,
     pub inspector: InspectorState,
     pub slices: Vec<OutputSlice>,
+    pub arena: ArenaDeckState,
 }
 
 impl Default for StudioWorkspace {
@@ -453,6 +654,7 @@ impl StudioWorkspace {
                 width_px: 3840.0,
                 height_px: 2160.0,
             }],
+            arena: ArenaDeckState::default(),
         }
     }
 
@@ -693,6 +895,66 @@ impl StudioWorkspace {
                 .filter(|d| d.visible)
                 .all(|d| d.hit_target_px >= ON_AIR_MIN_HIT_TARGET_PX)
     }
+
+    /// Triggers all 4 visible Resolume Arena layers in `col` simultaneously.
+    pub fn trigger_arena_column(&mut self, col: u16) -> Result<(), StudioError> {
+        if col >= self.clip_matrix.columns {
+            return Err(StudioError::OutOfBounds("column"));
+        }
+        for layer in 0..4u16 {
+            self.clip_matrix.trigger_slot(layer, col)?;
+        }
+        self.arena.active_column = Some(col);
+        Ok(())
+    }
+
+    /// Ejects the active clip on a single layer (`[X]` button).
+    pub fn eject_arena_layer(&mut self, layer: u16) {
+        let l = usize::from(layer);
+        if l < self.clip_matrix.active_slot_per_layer.len() {
+            if let Some(prev_id) = self.clip_matrix.active_slot_per_layer[l].take() {
+                if let Some(slot) = self.clip_matrix.slots.get_mut(prev_id as usize) {
+                    slot.active = false;
+                }
+            }
+        }
+    }
+
+    /// Ejects all visible layers (`Composition [X]`).
+    pub fn eject_all_arena_layers(&mut self) {
+        for layer in 0..4u16 {
+            self.eject_arena_layer(layer);
+        }
+        self.arena.active_column = None;
+    }
+
+    /// Toggles A/B Crossfader Bus assignment for a layer.
+    pub fn set_layer_bus(&mut self, layer: usize, bus: CrossfaderBus) {
+        if let Some(strip) = self.arena.layer_strips.get_mut(layer) {
+            strip.bus = if strip.bus == bus {
+                CrossfaderBus::None
+            } else {
+                bus
+            };
+        }
+    }
+
+    /// Cycles a layer's blend mode (`Alpha` -> `Add` -> `Screen` -> `50 Add`).
+    pub fn cycle_layer_blend(&mut self, layer: usize) {
+        if let Some(strip) = self.arena.layer_strips.get_mut(layer) {
+            strip.blend = strip.blend.next();
+        }
+    }
+
+    /// Adjusts BPM clamped to `[40.0, 240.0]`.
+    pub fn adjust_bpm(&mut self, delta: f32) {
+        self.arena.bpm = (self.arena.bpm + delta).clamp(40.0, 240.0);
+    }
+
+    /// Scales BPM by factor (e.g. `0.5` for `÷2`, `2.0` for `×2`).
+    pub fn scale_bpm(&mut self, factor: f32) {
+        self.arena.bpm = (self.arena.bpm * factor).clamp(40.0, 240.0);
+    }
 }
 
 #[cfg(test)]
@@ -828,5 +1090,34 @@ mod tests {
         assert_eq!(ws.mode, StudioMode::Authoring);
         assert!(!ws.tally.structural_locked);
         assert!(ws.add_clip_layer().is_ok());
+    }
+
+    #[test]
+    fn arena_column_trigger_crossfader_and_bpm_controls_work() {
+        let mut ws = StudioWorkspace::new();
+        ws.trigger_arena_column(2).unwrap();
+        assert_eq!(ws.arena.active_column, Some(2));
+        for layer in 0..4 {
+            assert!(ws.clip_matrix.active_slot_per_layer[layer].is_some());
+        }
+
+        ws.set_layer_bus(0, CrossfaderBus::A);
+        assert_eq!(ws.arena.layer_strips[0].bus, CrossfaderBus::None);
+        ws.set_layer_bus(0, CrossfaderBus::B);
+        assert_eq!(ws.arena.layer_strips[0].bus, CrossfaderBus::B);
+
+        ws.cycle_layer_blend(0);
+        assert_eq!(ws.arena.layer_strips[0].blend, BlendMode::Screen);
+
+        ws.adjust_bpm(4.0);
+        assert!((ws.arena.bpm - 132.0).abs() < 0.01);
+        ws.scale_bpm(0.5);
+        assert!((ws.arena.bpm - 66.0).abs() < 0.01);
+
+        ws.eject_all_arena_layers();
+        assert_eq!(ws.arena.active_column, None);
+        for layer in 0..4 {
+            assert_eq!(ws.clip_matrix.active_slot_per_layer[layer], None);
+        }
     }
 }
