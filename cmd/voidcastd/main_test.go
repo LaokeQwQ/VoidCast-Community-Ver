@@ -22,7 +22,13 @@ func TestDaemonCLIModesAndRedlines(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "redlines OK") ||
 		!strings.Contains(out.String(), "Deck=8Lx64Cx8D") ||
-		!strings.Contains(out.String(), "Mod=256Slots") {
+		!strings.Contains(out.String(), "Mod=256Slots") ||
+		!strings.Contains(out.String(), "ProDJLink") ||
+		!strings.Contains(out.String(), "StageLinQ") ||
+		!strings.Contains(out.String(), "AbletonLinkSidecar") ||
+		!strings.Contains(out.String(), "SMPTE") ||
+		!strings.Contains(out.String(), "UserMIDILearn") ||
+		!strings.Contains(out.String(), "APC40Map") {
 		t.Fatalf("unexpected --check-redlines output: %q", out.String())
 	}
 

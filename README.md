@@ -39,17 +39,17 @@ Live visual operators, touring VJs, and theater systems integrators have long be
 
 ## Interface Preview
 
-Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` + real `wgpu 31.0.1` 6-shader WGSL 4-layer GPU compositor on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, built-in `zh-CN` / `en-US` live i18n, and built-in procedural WGSL starter samples).
+Captured directly from the live `1600×960` native GPU **`voidcast-studio`** FOH VJ cockpit (`GPUI 0.2.2` + `gpui-component 0.5.1` + real `wgpu 31.0.1` 12-shader 3D raymarched/FBM WGSL & ACES filmic 5-layer compositor on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, multi-protocol Show Sync for **Pioneer Pro DJ Link / Denon StageLinQ / Ableton Link / SMPTE LTC**, controller-agnostic **User MIDI Learn & Mapping**, built-in `zh-CN` / `en-US` live i18n, and built-in procedural WGSL starter samples).
 
 ### Engine Boot Splash Animation
 
 ![VoidCast Studio Animated Splash Screen](./assets/screenshots/voidcast-splash.png)
 
-### Resolume Arena-Class Authoring Workspace (ShadCN Dark Studio)
+### High-Density FOH VJ Authoring Cockpit (5×8 Matrix, Pro DJ Link / StageLinQ Booth, 8-Knob MIDI Dashboard)
 
 ![VoidCast Studio Authoring Mode](./assets/screenshots/voidcast-studio-authoring.png)
 
-### Dedicated On-Air Performance Console (Pre-Flight Verified, Structural Lock, `>=48px` Hit Targets)
+### Live FOH On-Air Performance Cockpit (Topology Locked, Live CDJ/StageLinQ Waveforms, T-Bar, Piano Strobe, Vertical Faders)
 
 ![VoidCast Studio On-Air Locked Mode](./assets/screenshots/voidcast-studio-onair.png)
 

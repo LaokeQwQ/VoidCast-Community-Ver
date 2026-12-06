@@ -187,6 +187,212 @@ mod imp {
         }
     }
 
+    #[cfg(feature = "gpui-ui")]
+    mod capture {
+        use super::{Bool, EnumThreadWindows, GetCurrentThreadId, Hwnd};
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+
+        const SRCCOPY: u32 = 0x00CC0020;
+        const BI_RGB: u32 = 0;
+        const DIB_RGB_COLORS: u32 = 0;
+        const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+        const PW_RENDERFULLCONTENT: u32 = 2;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+            fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+            fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+            fn PrintWindow(hwnd: Hwnd, hdc_blt: *mut c_void, n_flags: u32) -> Bool;
+            fn GetDC(hwnd: Hwnd) -> *mut c_void;
+            fn ReleaseDC(hwnd: Hwnd, hdc: *mut c_void) -> i32;
+        }
+
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmGetWindowAttribute(
+                hwnd: Hwnd,
+                dw_attribute: u32,
+                pv_attribute: *mut c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+            fn DeleteDC(hdc: *mut c_void) -> Bool;
+            fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+            fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+            fn DeleteObject(ho: *mut c_void) -> Bool;
+            fn BitBlt(
+                hdc: *mut c_void,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                hdc_src: *mut c_void,
+                x1: i32,
+                y1: i32,
+                rop: u32,
+            ) -> Bool;
+            fn GetDIBits(
+                hdc: *mut c_void,
+                hbm: *mut c_void,
+                start: u32,
+                c_lines: u32,
+                lpv_bits: *mut c_void,
+                lpbmi: *mut BitmapInfoHeader,
+                usage: u32,
+            ) -> i32;
+        }
+
+        unsafe extern "system" fn find_visible_hwnd(hwnd: Hwnd, lparam: isize) -> Bool {
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                let mut r = Rect::default();
+                if unsafe { GetWindowRect(hwnd, &mut r) } != 0
+                    && (r.right - r.left) >= 800
+                    && (r.bottom - r.top) >= 500
+                {
+                    let out = unsafe { &mut *(lparam as *mut Hwnd) };
+                    *out = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+
+        pub fn capture_current_thread_window_png(path: &str) -> Result<(), String> {
+            unsafe {
+                let mut hwnd: Hwnd = std::ptr::null_mut();
+                EnumThreadWindows(
+                    GetCurrentThreadId(),
+                    find_visible_hwnd,
+                    (&mut hwnd as *mut Hwnd) as isize,
+                );
+                if hwnd.is_null() {
+                    return Err("no visible studio HWND found (>=800x500)".to_string());
+                }
+                SetForegroundWindow(hwnd);
+
+                let mut rect = Rect::default();
+                let dwm_hr = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut rect as *mut Rect).cast(),
+                    std::mem::size_of::<Rect>() as u32,
+                );
+                if dwm_hr != 0 {
+                    GetWindowRect(hwnd, &mut rect);
+                }
+
+                let mut w_rect = Rect::default();
+                GetWindowRect(hwnd, &mut w_rect);
+                let full_w = (w_rect.right - w_rect.left).max(1);
+                let full_h = (w_rect.bottom - w_rect.top).max(1);
+                let crop_x = (rect.left - w_rect.left).max(0);
+                let crop_y = (rect.top - w_rect.top).max(0);
+                let w = (rect.right - rect.left).clamp(1, full_w);
+                let h = (rect.bottom - rect.top).clamp(1, full_h);
+
+                let screen_dc = GetDC(std::ptr::null_mut());
+                if screen_dc.is_null() {
+                    return Err("GetDC(NULL) failed".to_string());
+                }
+                let full_dc = CreateCompatibleDC(screen_dc);
+                let full_bmp = CreateCompatibleBitmap(screen_dc, full_w, full_h);
+                let old_full = SelectObject(full_dc, full_bmp);
+                let pw_ok = PrintWindow(hwnd, full_dc, PW_RENDERFULLCONTENT) != 0;
+
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                let old = SelectObject(mem_dc, bmp);
+                if pw_ok {
+                    BitBlt(mem_dc, 0, 0, w, h, full_dc, crop_x, crop_y, SRCCOPY);
+                } else {
+                    BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY);
+                }
+                SelectObject(full_dc, old_full);
+                DeleteObject(full_bmp);
+                DeleteDC(full_dc);
+                SelectObject(mem_dc, old);
+
+                let mut bmi = BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w,
+                    bi_height: -h,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                };
+                let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+                let rows = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    bgra.as_mut_ptr().cast(),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+                if rows == 0 {
+                    return Err("GetDIBits returned 0".to_string());
+                }
+
+                let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+                for px in bgra.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                let img = image::RgbImage::from_raw(w as u32, h as u32, rgb)
+                    .ok_or_else(|| "failed to build RgbImage".to_string())?;
+                if let Some(parent) = std::path::Path::new(path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                img.save(path).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub use capture::capture_current_thread_window_png;
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -204,6 +410,9 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::apply_current_thread_window_icons;
+
+#[cfg(all(target_os = "windows", feature = "gpui-ui"))]
+pub use imp::capture_current_thread_window_png;
 
 #[cfg(not(target_os = "windows"))]
 pub fn apply_current_thread_window_icons() {}

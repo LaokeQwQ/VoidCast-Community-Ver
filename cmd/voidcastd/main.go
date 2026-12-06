@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"unsafe"
@@ -16,6 +18,7 @@ import (
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/nativebridge"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/runtimecfg"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/state"
+	voidsync "github.com/LaokeQwQ/VoidCast-Community-Ver/internal/sync"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/prohook"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol"
 )
@@ -230,7 +233,132 @@ func runRedlineChecks(stdout io.Writer) (err error) {
 		return fmt.Errorf("mod soft takeover pickup applied prematurely")
 	}
 
-	_, _ = fmt.Fprintf(stdout, "redlines OK: TelemetryFrame64=64B ShmRingHeader=64B Arena=64KiB Graph=LazyPull Deck=%dLx%dCx%dD Mod=%dSlots CE=4L/2Out\n",
+	if err := runSyncAndMIDIRedlines(); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(stdout, "redlines OK: TelemetryFrame64=64B ShmRingHeader=64B Arena=64KiB Graph=LazyPull Deck=%dLx%dCx%dD Mod=%dSlots ProDJLink StageLinQ AbletonLinkSidecar SMPTE UserMIDILearn APC40Map CE=4L/2Out\n",
 		deck.MaxLayers, deck.MaxCols, deck.MaxDecks, mod.MaxParamSlots)
+	return nil
+}
+
+func runSyncAndMIDIRedlines() error {
+	var hub voidsync.ShowSyncHub
+	hub.Reset()
+
+	// 1. Pro DJ Link (UDP 50000/50001/50002)
+	var ka [54]byte
+	if _, err := voidsync.EncodeKeepAlivePacket(ka[:], 1, "CDJ-3000", [4]byte{169, 254, 0, 11}, [6]byte{0, 1, 2, 3, 4, 5}); err != nil {
+		return fmt.Errorf("prodjlink keepalive encode: %w", err)
+	}
+	if _, err := hub.ProDJLink.IngestPacket(voidsync.ProDJLinkPortKeepAlive, ka[:], 1000); err != nil {
+		return fmt.Errorf("prodjlink keepalive ingest: %w", err)
+	}
+	var beat [96]byte
+	if _, err := voidsync.EncodeBeatPacket(beat[:], 1, "CDJ-3000", 12800, voidsync.ProDJLinkPitchCenter, 2, 468, 937); err != nil {
+		return fmt.Errorf("prodjlink beat encode: %w", err)
+	}
+	if _, err := hub.ProDJLink.IngestPacket(voidsync.ProDJLinkPortBeat, beat[:], 2000); err != nil {
+		return fmt.Errorf("prodjlink beat ingest: %w", err)
+	}
+	var status [204]byte
+	flags := voidsync.StatusFlagPlaying | voidsync.StatusFlagMaster | voidsync.StatusFlagOnAir
+	if _, err := voidsync.EncodeStatusPacket(status[:], 1, "CDJ-3000", voidsync.PlayStatePlaying, flags, 0x101, 32, 12800, voidsync.ProDJLinkPitchCenter, 2, 4, 15000, 180000); err != nil {
+		return fmt.Errorf("prodjlink status encode: %w", err)
+	}
+	if _, err := hub.ProDJLink.IngestPacket(voidsync.ProDJLinkPortStatus, status[:], 3000); err != nil {
+		return fmt.Errorf("prodjlink status ingest: %w", err)
+	}
+	master, ok := hub.ProDJLink.ActiveMasterDeck()
+	if !ok || master.PlayerID != 1 || math.Abs(master.EffectiveBPM-128.0) > 0.01 {
+		return fmt.Errorf("prodjlink master check failed: ok=%v master=%+v", ok, master)
+	}
+
+	// 2. Denon StageLinQ (Discovery + StateMap + BeatInfo)
+	var disc [192]byte
+	dn, err := voidsync.EncodeStageLinQDiscovery(disc[:], [16]byte{1, 2, 3, 4}, "SC6000", "DISCOVERER_HOWDY_", "Engine OS", "4.1.0", 52100)
+	if err != nil {
+		return fmt.Errorf("stagelinq discovery encode: %w", err)
+	}
+	if _, err := hub.StageLinQ.IngestDiscovery(disc[:dn], 4000); err != nil {
+		return fmt.Errorf("stagelinq discovery ingest: %w", err)
+	}
+	var sm [256]byte
+	sn, err := voidsync.EncodeStageLinQStateMap(sm[:], 1, "/Engine/Deck1/CurrentBPM", `{"type":1,"value":130.0}`)
+	if err != nil {
+		return fmt.Errorf("stagelinq statemap encode: %w", err)
+	}
+	if _, err := hub.StageLinQ.IngestStateMap(sm[:sn], 5000); err != nil {
+		return fmt.Errorf("stagelinq statemap ingest: %w", err)
+	}
+	var slBeat [128]byte
+	bn, err := voidsync.EncodeStageLinQBeatInfo(slBeat[:], 99, []voidsync.StageLinQBeatRecord{{PlayerID: 1, BeatWithinBar: 1, BeatIndex: 16.5, TotalBeats: 400, BPM: 130.0}})
+	if err != nil {
+		return fmt.Errorf("stagelinq beat encode: %w", err)
+	}
+	if _, err := hub.StageLinQ.IngestBeatInfo(slBeat[:bn], 6000); err != nil {
+		return fmt.Errorf("stagelinq beat ingest: %w", err)
+	}
+
+	// 3. Ableton Link isolated sidecar IPC frame (Redline R12)
+	var linkFrame [voidsync.AbletonLinkSidecarFrameSize]byte
+	if err := (voidsync.AbletonLinkState{Connected: true, Enabled: true, Peers: 2, Quantum: 4.0, BPM: 126.0, Beat: 8.25, BeatPhase: 0.25}).EncodeSidecarFrame(linkFrame[:]); err != nil {
+		return fmt.Errorf("ableton link sidecar encode: %w", err)
+	}
+	if _, err := hub.UpdateAbletonLinkSidecar(linkFrame[:], 7000); err != nil {
+		return fmt.Errorf("ableton link sidecar ingest: %w", err)
+	}
+
+	// 4. SMPTE Art-Net Timecode
+	var artNet [19]byte
+	copy(artNet[0:8], "Art-Net\x00")
+	binary.LittleEndian.PutUint16(artNet[8:10], voidsync.ArtNetOpTimeCode)
+	artNet[14] = 15
+	artNet[15] = 30
+	artNet[16] = 12
+	artNet[17] = 1
+	artNet[18] = 3
+	if _, err := hub.IngestArtNetTimecode(artNet[:], 8000); err != nil {
+		return fmt.Errorf("smpte artnet ingest: %w", err)
+	}
+	snap := hub.ExportUnifiedSnapshot(9000)
+	if !snap.SMPTE.Locked || !snap.AbletonLink.Connected {
+		return fmt.Errorf("showhub unified snapshot check failed")
+	}
+
+	// 5. Controller-agnostic User MIDI Learn + optional APC40 MKII map
+	var me mod.ModEngine
+	me.Reset()
+	var learnRouter mod.ShortcutRouter
+	learnRouter.Reset()
+	umap := mod.NewBlankUserMap()
+	if err := umap.ArmLearn(mod.UserMapTarget{
+		SlotID:   0,
+		Scope:    mod.ScopeSelectedLayer,
+		Mode:     mod.ModeAbsolute,
+		MIDILED:  true,
+		RangeMax: 1.0,
+	}); err != nil {
+		return fmt.Errorf("user midi learn arm: %w", err)
+	}
+	res := umap.RouteMIDI(mod.MIDIMessage{Status: mod.MIDIStatusCC, Data1: 10, Data2: 127}, &me, &learnRouter)
+	if !res.Learned || !res.Applied {
+		return fmt.Errorf("user midi learn route failed: %+v", res)
+	}
+	var ledOut [64]mod.MIDIMessage
+	if umap.EmitLEDFeedbackBatch(&ledOut) == 0 {
+		return fmt.Errorf("user midi learn led feedback empty")
+	}
+
+	apcRouter := mod.BuildAPC40MkIIRouter()
+	var apcSurf mod.MIDIControllerSurface
+	apcSurf.Reset(mod.ProfileAPC40MkII)
+	act := apcSurf.ProcessMIDI(mod.MIDIMessage{Status: mod.MIDIStatusNoteOn, Data1: mod.APC40ClipNote(0, 0), Data2: 127}, &me, apcRouter)
+	if act.Kind != mod.ActionClipTrigger || !act.Applied {
+		return fmt.Errorf("apc40 clip trigger failed: %+v", act)
+	}
+	if apcSurf.ComputeLEDFeedbackBatch(&ledOut) == 0 {
+		return fmt.Errorf("apc40 led feedback batch empty")
+	}
 	return nil
 }

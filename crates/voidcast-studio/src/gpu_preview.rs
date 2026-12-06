@@ -4,9 +4,9 @@
 //! - Wraps `voidcast_native::renderer::OffscreenStageRenderer` (RTX 3050 DX12 on Windows,
 //!   CPU software fallback on GPU-less CI)
 //! - Streams 64px-aligned `Bgra8Unorm` frames (`256x144` thumbs, `512x288` Preview,
-//!   `768x432` Program) directly into `Arc<gpui::RenderImage>` with ZERO CPU channel swap
+//!   `768x432` Program + Splash Hero) directly into `Arc<gpui::RenderImage>` with ZERO CPU channel swap
 //! - Enforces GPUI Atlas zero-leak discipline: drains `pending_drops` via
-//!   `window.drop_image(prev)` BEFORE painting any new frame so atlas pages recycle cleanly.
+//!   `window.drop_image(prev)` BEFORE painting new frames so atlas pages recycle cleanly.
 
 use std::sync::Arc;
 
@@ -19,7 +19,9 @@ use voidcast_native::renderer::{
 };
 
 use crate::telemetry::TelemetryBank;
-use crate::workspace::{BlendMode, CrossfaderBus, ModSource, StudioWorkspace};
+use crate::workspace::{
+    BlendMode, CrossfaderBus, EffectClipKind, ModSource, StudioWorkspace,
+};
 
 pub const THUMB_WIDTH: u32 = 256;
 pub const THUMB_HEIGHT: u32 = 144;
@@ -28,17 +30,10 @@ pub const PREVIEW_HEIGHT: u32 = 288;
 pub const PROGRAM_WIDTH: u32 = 768;
 pub const PROGRAM_HEIGHT: u32 = 432;
 
-/// Maps numeric shader id `0..=5` to `StarterShader`.
+/// Maps numeric shader id `0..=11` to `StarterShader`.
 #[inline]
 pub const fn shader_from_id(id: u8) -> StarterShader {
-    match id % 6 {
-        0 => StarterShader::AudioFft,
-        1 => StarterShader::PrismBeams,
-        2 => StarterShader::GlitchWave,
-        3 => StarterShader::PulseScan,
-        4 => StarterShader::TestBars,
-        _ => StarterShader::StageGrid,
-    }
+    StarterShader::from_u32((id % 12) as u32)
 }
 
 #[inline]
@@ -99,7 +94,6 @@ pub fn load_png_as_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
         let g = px[1];
         let b = px[2];
         let a = px[3];
-        // DirectXAtlas expects premultiplied BGRA
         let af = f32::from(a) / 255.0;
         px[0] = (f32::from(b) * af).round() as u8;
         px[1] = (f32::from(g) * af).round() as u8;
@@ -111,12 +105,16 @@ pub fn load_png_as_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }
 
-/// Persistent GPU preview/compositor pipeline backing Studio monitors & starter thumbnails.
+/// Persistent GPU preview/compositor pipeline backing Studio monitors, 12 starter shaders,
+/// 5 Effect Clips, and Splash Hero showcase renders.
 pub struct GpuPreviewPipeline {
     renderer: OffscreenStageRenderer,
     pub program_image: Option<Arc<RenderImage>>,
     pub preview_image: Option<Arc<RenderImage>>,
-    pub starter_thumbs: [Option<Arc<RenderImage>>; 6],
+    pub splash_hero_image: Option<Arc<RenderImage>>,
+    pub splash_backdrop_image: Option<Arc<RenderImage>>,
+    pub starter_thumbs: [Option<Arc<RenderImage>>; 12],
+    pub fx_thumbs: [Option<Arc<RenderImage>>; 5],
     pending_drops: Vec<Arc<RenderImage>>,
     frame_counter: u64,
     pub last_render_ms: f32,
@@ -134,8 +132,11 @@ impl GpuPreviewPipeline {
             renderer: OffscreenStageRenderer::new(),
             program_image: None,
             preview_image: None,
-            starter_thumbs: [None, None, None, None, None, None],
-            pending_drops: Vec::with_capacity(16),
+            splash_hero_image: None,
+            splash_backdrop_image: None,
+            starter_thumbs: std::array::from_fn(|_| None),
+            fx_thumbs: std::array::from_fn(|_| None),
+            pending_drops: Vec::with_capacity(32),
             frame_counter: 0,
             last_render_ms: 0.0,
         }
@@ -161,6 +162,74 @@ impl GpuPreviewPipeline {
         }
     }
 
+    /// Renders the Splash Screen live `wgpu` showcase frames (`ObsidianMonolith` backdrop +
+    /// `ObsidianMonolith` × `PrismBeams` hero composite).
+    pub fn render_splash_assets(&mut self, time_sec: f32) {
+        let backdrop_frame = self.renderer.render_thumbnail(
+            StarterShader::ObsidianMonolith,
+            time_sec,
+            0.25,
+            PREVIEW_WIDTH,
+            PREVIEW_HEIGHT,
+        );
+        if let Some(new_img) = bgra_frame_to_render_image(backdrop_frame) {
+            if let Some(prev) = self.splash_backdrop_image.replace(new_img) {
+                self.pending_drops.push(prev);
+            }
+        }
+
+        let mut hero_params = StageCompositeParams {
+            time_sec,
+            beat_phase: 0.25,
+            fft_low: 0.72,
+            fft_mid: 0.56,
+            fft_high: 0.48,
+            master_opacity: 1.0,
+            crossfader: 0.5,
+            blackout: false,
+            global_bypass: false,
+            transition_mix: 0.0,
+            preview_shader: None,
+            layers: [LayerRenderInput::default(); 4],
+            fx: FxChainInput {
+                bloom_intensity: 0.85,
+                chroma_enabled: true,
+                chroma_sat: 1.15,
+                ..Default::default()
+            },
+        };
+        hero_params.layers[0] = LayerRenderInput {
+            active: true,
+            shader: StarterShader::ObsidianMonolith,
+            opacity: 1.0,
+            blend: BlendModeGpu::Alpha,
+            ..Default::default()
+        };
+        hero_params.layers[1] = LayerRenderInput {
+            active: true,
+            shader: StarterShader::PrismBeams,
+            opacity: 0.78,
+            blend: BlendModeGpu::Screen,
+            ..Default::default()
+        };
+        hero_params.layers[2] = LayerRenderInput {
+            active: true,
+            shader: StarterShader::CausticGlass,
+            opacity: 0.36,
+            blend: BlendModeGpu::Screen,
+            ..Default::default()
+        };
+
+        let hero_frame =
+            self.renderer
+                .render_composite(&hero_params, PROGRAM_WIDTH, PROGRAM_HEIGHT);
+        if let Some(new_hero) = bgra_frame_to_render_image(hero_frame) {
+            if let Some(prev) = self.splash_hero_image.replace(new_hero) {
+                self.pending_drops.push(prev);
+            }
+        }
+    }
+
     /// Builds `StageCompositeParams` directly from live `StudioWorkspace` + `TelemetryBank` state.
     pub fn build_composite_params(
         ws: &StudioWorkspace,
@@ -174,6 +243,8 @@ impl GpuPreviewPipeline {
         let fft_high = (0.25 + 0.45 * (time_sec * 5.7).cos().abs()).min(1.0);
 
         let any_solo = arena.layer_strips.iter().take(4).any(|l| l.solo);
+        let global_zoom = 0.65 + arena.knobs[5].value * 0.70;
+        let global_rot = (arena.knobs[6].value - 0.5) * 0.6;
         let mut layers = [LayerRenderInput::default(); 4];
 
         for (idx, layer_out) in layers.iter_mut().enumerate() {
@@ -202,19 +273,18 @@ impl GpuPreviewPipeline {
 
             let muted_by_solo = any_solo && !strip.solo;
             layer_out.active = active_shader.is_some() && !muted_by_solo;
-            layer_out.shader = active_shader.unwrap_or(StarterShader::AudioFft);
+            layer_out.shader = active_shader.unwrap_or(StarterShader::ObsidianMonolith);
             layer_out.opacity = (base_op + op_mod).clamp(0.0, 1.0);
             layer_out.blend = map_blend(strip.blend);
             layer_out.bus = map_bus(strip.bus);
-            layer_out.scale = (strip.scale + sc_mod).clamp(0.25, 3.0);
+            layer_out.scale = (strip.scale * global_zoom + sc_mod).clamp(0.25, 3.0);
             layer_out.offset_x = strip.pos_x;
             layer_out.offset_y = strip.pos_y;
-            layer_out.rotation_rad = strip.rotation_deg.to_radians() + rot_mod;
+            layer_out.rotation_rad = strip.rotation_deg.to_radians() + global_rot + rot_mod;
             layer_out.playhead = arena.clip_playhead;
             layer_out.bypassed = strip.bypassed;
         }
 
-        // If operator toggled "Show Test Card" from Output menu, override Layer 0 cleanly
         if arena.show_test_card {
             layers[0].active = true;
             layers[0].shader = StarterShader::TestBars;
@@ -225,8 +295,30 @@ impl GpuPreviewPipeline {
             }
         }
 
-        // Map Effects Stack into GPU FX Chain
-        let mut fx = FxChainInput::default();
+        // Map Effects Stack + 8-Knob MIDI Dashboard + L5 Effect Clips + Piano Flash Pads into FX Chain
+        let mut fx = FxChainInput {
+            bloom_intensity: (arena.knobs[0].value * 1.1).clamp(0.0, 2.5),
+            chroma_enabled: true,
+            chroma_sat: (0.4 + arena.knobs[2].value * 1.2).clamp(0.0, 2.5),
+            ..Default::default()
+        };
+
+        if arena.knobs[1].value > 0.05 {
+            fx.rgb_shift_enabled = true;
+            fx.rgb_shift_px = (arena.knobs[1].value * 6.0).clamp(0.0, 16.0);
+        }
+        if arena.knobs[3].value > 0.08 {
+            fx.kaleidoscope_segments = 4.0 + (arena.knobs[3].value * 8.0).round();
+        }
+        if arena.knobs[4].value > 0.08 {
+            fx.strobe_enabled = true;
+            fx.strobe_rate = (2.0 + arena.knobs[4].value * 14.0).clamp(1.0, 16.0);
+        }
+        if arena.knobs[7].value > 0.05 {
+            fx.vignette_enabled = true;
+            fx.vignette_radius = (1.15 - arena.knobs[7].value * 0.55).clamp(0.25, 1.3);
+        }
+
         for slot in &arena.effects_stack {
             if slot.bypassed {
                 continue;
@@ -236,32 +328,92 @@ impl GpuPreviewPipeline {
             match slot.kind_id {
                 0 => {
                     fx.chroma_enabled = true;
-                    fx.chroma_sat = (1.0 + (slot.param_value - 1.0) * weight + mod_v).clamp(0.0, 2.5);
+                    fx.chroma_sat =
+                        (fx.chroma_sat + (slot.param_value - 1.0) * weight + mod_v).clamp(0.0, 2.5);
                 }
                 1 => {
                     fx.rgb_shift_enabled = true;
-                    fx.rgb_shift_px = (slot.param_value * weight + mod_v * 6.0).clamp(0.0, 16.0);
+                    fx.rgb_shift_px =
+                        (fx.rgb_shift_px + slot.param_value * weight + mod_v * 4.0).clamp(0.0, 16.0);
                 }
                 2 => {
                     fx.vignette_enabled = true;
-                    fx.vignette_radius = (slot.param_value * (1.15 - weight * 0.25)).clamp(0.2, 1.4);
+                    fx.vignette_radius =
+                        (slot.param_value * (1.15 - weight * 0.25)).clamp(0.2, 1.4);
                 }
                 3 => {
                     fx.strobe_enabled = true;
                     fx.strobe_rate = (slot.param_value * 4.0).clamp(1.0, 16.0);
                 }
                 4 => {
-                    // Laser Bloom boosts chroma saturation smoothly
-                    fx.chroma_enabled = true;
-                    fx.chroma_sat = (fx.chroma_sat + 0.45 * weight).clamp(1.0, 2.5);
+                    fx.bloom_intensity =
+                        (fx.bloom_intensity + slot.param_value * weight).clamp(0.0, 2.5);
                 }
                 5 => {
-                    // Glitch Tear amplifies RGB Shift
                     fx.rgb_shift_enabled = true;
                     fx.rgb_shift_px = (fx.rgb_shift_px + 4.5 * weight).clamp(0.0, 16.0);
                 }
+                6 => {
+                    fx.mirror_x = true;
+                }
+                7 => {
+                    fx.rgb_shift_enabled = true;
+                    fx.rgb_shift_px = (fx.rgb_shift_px + 5.5 * weight).clamp(0.0, 16.0);
+                }
                 _ => {}
             }
+        }
+
+        // Layer 5 Global Effect Clip override (when active & L5 not bypassed)
+        if !arena.layer_strips[4].bypassed {
+            let l5_op = ws.clip_matrix.layer_opacity.get(4).copied().unwrap_or(1.0);
+            if l5_op > 0.02 {
+                if let Some(fx_slot_id) = ws.clip_matrix.active_slot_per_layer.get(4).copied().flatten() {
+                    if let Some(fx_kind) = ws
+                        .clip_matrix
+                        .slots
+                        .get(fx_slot_id as usize)
+                        .and_then(|sl| sl.effect_clip)
+                    {
+                        match fx_kind {
+                            EffectClipKind::Kaleidoscope => {
+                                fx.kaleidoscope_segments = 6.0;
+                            }
+                            EffectClipKind::MirrorX => {
+                                fx.mirror_x = true;
+                            }
+                            EffectClipKind::RgbGlitch => {
+                                fx.rgb_shift_enabled = true;
+                                fx.rgb_shift_px = (fx.rgb_shift_px + 7.5 * l5_op).clamp(0.0, 16.0);
+                            }
+                            EffectClipKind::BeatStrobe => {
+                                fx.strobe_enabled = true;
+                                fx.strobe_rate = 8.0;
+                            }
+                            EffectClipKind::BloomSurge => {
+                                fx.bloom_intensity = (fx.bloom_intensity + 1.4 * l5_op).clamp(0.0, 2.5);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Momentary Piano Flash Pads
+        if arena.piano_flash.blind {
+            fx.bloom_intensity = 2.4;
+        }
+        if arena.piano_flash.strobe {
+            fx.strobe_enabled = true;
+            fx.strobe_rate = 12.0;
+        }
+        if arena.piano_flash.glitch {
+            fx.rgb_shift_enabled = true;
+            fx.rgb_shift_px = 12.0;
+        }
+        if arena.piano_flash.invert {
+            fx.chroma_enabled = true;
+            fx.chroma_sat = 0.0;
         }
 
         let _ = telemetry.latest();
@@ -289,10 +441,8 @@ impl GpuPreviewPipeline {
         }
     }
 
-    /// Renders Program, Preview, and starter thumbnails for the current frame.
-    /// At frame 0, renders ALL 6 starter thumbnails immediately so first paint is 100% populated.
-    /// Thereafter updates 2 starter thumbnails per frame round-robin for smooth 20fps animation
-    /// alongside 60fps Program & Preview monitors with minimal readback latency.
+    /// Renders Program, Preview, 12 shader thumbnails, and 5 FX clip thumbnails.
+    /// At frame 0, renders ALL 12 starter thumbnails + 5 FX thumbnails immediately so first paint is 100% populated.
     pub fn render_tick(
         &mut self,
         ws: &StudioWorkspace,
@@ -314,12 +464,11 @@ impl GpuPreviewPipeline {
             }
         }
 
-        // Render Preview Monitor using selected clip's shader (isolated from Program!)
         let pvw_shader = ws
             .arena
             .preview_shader
             .map(shader_from_id)
-            .unwrap_or(StarterShader::PulseScan);
+            .unwrap_or(StarterShader::LiquidChrome);
         let pvw_frame = self.renderer.render_thumbnail(
             pvw_shader,
             time_sec,
@@ -333,14 +482,20 @@ impl GpuPreviewPipeline {
             }
         }
 
-        // Render starter shader thumbnails (all 6 on initial boot, 1 round-robin on subsequent frames)
         if self.frame_counter == 0 {
-            for idx in 0..6u8 {
+            for idx in 0..12u8 {
                 self.update_thumb(idx, time_sec, ws.arena.beat_phase);
             }
+            for fx_idx in 0..5u8 {
+                self.update_fx_thumb(fx_idx, time_sec, ws.arena.beat_phase);
+            }
         } else {
-            let idx = (self.frame_counter % 6) as u8;
+            let idx = (self.frame_counter % 12) as u8;
             self.update_thumb(idx, time_sec, ws.arena.beat_phase);
+            if self.frame_counter.is_multiple_of(3) {
+                let fx_idx = ((self.frame_counter / 3) % 5) as u8;
+                self.update_fx_thumb(fx_idx, time_sec, ws.arena.beat_phase);
+            }
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -361,6 +516,60 @@ impl GpuPreviewPipeline {
             }
         }
     }
+
+    fn update_fx_thumb(&mut self, fx_idx: u8, time_sec: f32, beat_phase: f32) {
+        let mut p = StageCompositeParams {
+            time_sec,
+            beat_phase,
+            fft_low: 0.75,
+            fft_mid: 0.55,
+            fft_high: 0.45,
+            master_opacity: 1.0,
+            crossfader: 0.5,
+            ..Default::default()
+        };
+        let base_shader = match fx_idx {
+            0 => StarterShader::HyperTunnel,
+            1 => StarterShader::KineticRibbon,
+            2 => StarterShader::GlitchWave,
+            3 => StarterShader::LaserLattice,
+            _ => StarterShader::PrismBeams,
+        };
+        p.layers[0] = LayerRenderInput {
+            active: true,
+            shader: base_shader,
+            opacity: 1.0,
+            blend: BlendModeGpu::Alpha,
+            ..Default::default()
+        };
+        match fx_idx {
+            0 => p.fx.kaleidoscope_segments = 6.0,
+            1 => {
+                p.fx.mirror_x = true;
+                p.fx.bloom_intensity = 0.75;
+            }
+            2 => {
+                p.fx.rgb_shift_enabled = true;
+                p.fx.rgb_shift_px = 8.0;
+            }
+            3 => {
+                p.fx.strobe_enabled = true;
+                p.fx.strobe_rate = 6.0;
+                p.fx.bloom_intensity = 1.2;
+            }
+            _ => {
+                p.fx.bloom_intensity = 1.8;
+                p.fx.chroma_enabled = true;
+                p.fx.chroma_sat = 1.4;
+            }
+        }
+        let frame = self.renderer.render_composite(&p, THUMB_WIDTH, THUMB_HEIGHT);
+        if let Some(new_fx) = bgra_frame_to_render_image(frame) {
+            if let Some(prev) = self.fx_thumbs[usize::from(fx_idx)].replace(new_fx) {
+                self.pending_drops.push(prev);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -368,15 +577,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_preview_pipeline_renders_all_six_starters_and_composite() {
-        let ws = StudioWorkspace::new();
+    fn gpu_preview_pipeline_renders_all_twelve_starters_five_fx_and_composite() {
+        let mut ws = StudioWorkspace::new();
+        ws.apply_default_scene();
         let bank = TelemetryBank::seeded_demo(false);
         let mut pipe = GpuPreviewPipeline::new();
+        pipe.render_splash_assets(0.42);
         pipe.render_tick(&ws, &bank, 0.42, false);
+        assert!(pipe.splash_hero_image.is_some());
+        assert!(pipe.splash_backdrop_image.is_some());
         assert!(pipe.program_image.is_some());
         assert!(pipe.preview_image.is_some());
         for (idx, thumb) in pipe.starter_thumbs.iter().enumerate() {
             assert!(thumb.is_some(), "starter thumb {idx} should be populated");
+        }
+        for (idx, fx) in pipe.fx_thumbs.iter().enumerate() {
+            assert!(fx.is_some(), "fx thumb {idx} should be populated");
         }
     }
 }

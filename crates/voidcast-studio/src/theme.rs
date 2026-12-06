@@ -347,6 +347,107 @@ impl StudioTheme {
     }
 }
 
+impl StudioPalette {
+    /// Deep recessed obsidian well background for monitors, sliders, and meter housings.
+    #[inline]
+    pub const fn well_bg(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x0b0b0a)
+        } else {
+            Color::hex(0xf0eee6)
+        }
+    }
+
+    /// Subtle darker recessed surface (`#10100f` in dark mode).
+    #[inline]
+    pub const fn inset_bg(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x10100f)
+        } else {
+            Color::hex(0xebe9df)
+        }
+    }
+
+    /// Studio panel surface (`#1b1b19` in dark mode).
+    #[inline]
+    pub const fn panel_bg(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x1b1b19)
+        } else {
+            self.card
+        }
+    }
+
+    /// Tactile control / strip header surface (`#232320` in dark mode).
+    #[inline]
+    pub const fn control_bg(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x232320)
+        } else {
+            Color::hex(0xdfdcd0)
+        }
+    }
+
+    /// Ultra-subtle 1px hairline separator (`#272724` in dark mode).
+    #[inline]
+    pub const fn hairline(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x272724)
+        } else {
+            self.border
+        }
+    }
+
+    /// Layer 1 / Background category accent (`slate`).
+    #[inline]
+    pub const fn cat_slate(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x94a3b8)
+        } else {
+            Color::hex(0x475569)
+        }
+    }
+
+    /// Layer 2 / Light beams category accent (`cyan`).
+    #[inline]
+    pub const fn cat_cyan(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x38bdf8)
+        } else {
+            Color::hex(0x0284c7)
+        }
+    }
+
+    /// Layer 3 / Audio reactive category accent (`amber`).
+    #[inline]
+    pub const fn cat_amber(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0xf59e0b)
+        } else {
+            Color::hex(0xd97706)
+        }
+    }
+
+    /// Layer 4 / Global FX category accent (`violet`).
+    #[inline]
+    pub const fn cat_violet(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0xa78bfa)
+        } else {
+            Color::hex(0x7c3aed)
+        }
+    }
+}
+
+/// Converts a [`Color`] to GPUI [`gpui::Hsla`] with custom alpha (`0.0..=1.0`).
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub fn to_gpui_hsla_alpha(c: Color, alpha: f32) -> gpui::Hsla {
+    let mut h = to_gpui_hsla(c);
+    h.a = alpha.clamp(0.0, 1.0);
+    h
+}
+
 /// Converts a [`Color`] to GPUI [`gpui::Rgba`].
 #[cfg(feature = "gpui-ui")]
 #[inline]

@@ -14,15 +14,50 @@ use crate::i18n::Strings;
 /// Minimum interactive hit target dimension in On-Air live show mode (logical px).
 pub const ON_AIR_MIN_HIT_TARGET_PX: f32 = 48.0;
 
-/// Built-in 6 WGSL starter sample mappings `(layer, col, shader_id)`.
-pub const STARTER_SLOT_LAYOUT: [(u16, u16, u8); 6] = [
-    (0, 0, 0), // AudioFft
-    (0, 1, 4), // TestBars
-    (1, 0, 1), // PrismBeams
-    (1, 1, 3), // PulseScan
-    (2, 0, 2), // GlitchWave
-    (3, 0, 5), // StageGrid
+/// Built-in 5-layer × 8-column procedural WGSL starter & Effect Clip layout `(layer, col, shader_id, fx_kind)`.
+pub const STARTER_SLOT_LAYOUT: [(u16, u16, u8, Option<EffectClipKind>); 26] = [
+    // L1 Main Background (layer 0)
+    (0, 0, 6, None),  // ObsidianMonolith
+    (0, 1, 7, None),  // LiquidChrome
+    (0, 2, 8, None),  // HyperTunnel
+    (0, 3, 5, None),  // StageGrid
+    (0, 4, 4, None),  // TestBars
+    (0, 5, 10, None), // CausticGlass
+    // L2 Geometric Overlay (layer 1)
+    (1, 0, 10, None), // CausticGlass
+    (1, 1, 11, None), // KineticRibbon
+    (1, 2, 6, None),  // ObsidianMonolith
+    (1, 3, 7, None),  // LiquidChrome
+    (1, 4, 5, None),  // StageGrid
+    // L3 Audio Reactive (layer 2)
+    (2, 0, 0, None),  // AudioFft
+    (2, 1, 2, None),  // GlitchWave
+    (2, 2, 3, None),  // PulseScan
+    (2, 3, 11, None), // KineticRibbon
+    (2, 4, 0, None),  // AudioFft (Sub Pulse)
+    // L4 Volumetric Beams (layer 3)
+    (3, 0, 1, None), // PrismBeams
+    (3, 1, 9, None), // LaserLattice
+    (3, 2, 3, None), // PulseScan
+    (3, 3, 1, None), // PrismBeams
+    (3, 4, 9, None), // LaserLattice
+    // L5 Global Effect Clips (layer 4)
+    (4, 0, 8, Some(EffectClipKind::Kaleidoscope)),
+    (4, 1, 10, Some(EffectClipKind::MirrorX)),
+    (4, 2, 2, Some(EffectClipKind::RgbGlitch)),
+    (4, 3, 9, Some(EffectClipKind::BeatStrobe)),
+    (4, 4, 1, Some(EffectClipKind::BloomSurge)),
 ];
+
+/// Built-in Effect Clip variants on Layer 5 (`L5 全局特效`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffectClipKind {
+    Kaleidoscope = 0,
+    MirrorX = 1,
+    RgbGlitch = 2,
+    BeatStrobe = 3,
+    BloomSurge = 4,
+}
 
 /// Studio operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,8 +173,10 @@ pub struct ClipSlot {
     pub has_media: bool,
     pub active: bool,
     pub persistent: bool,
-    /// Built-in WGSL shader id (`0..=5`) when populated with a procedural generator.
+    /// Built-in WGSL shader id (`0..=11`) when populated with a procedural generator.
     pub shader_kind: Option<u8>,
+    /// Non-None when this slot acts as a Layer-5 Effect Clip.
+    pub effect_clip: Option<EffectClipKind>,
 }
 
 /// Virtualized Clip Matrix backing 500+ slots without instantiating off-screen UI elements.
@@ -163,8 +200,7 @@ impl ClipMatrixModel {
                 let id = u32::from(layer) * u32::from(columns) + u32::from(column);
                 let starter = STARTER_SLOT_LAYOUT
                     .iter()
-                    .find(|&&(l, c, _)| l == layer && c == column)
-                    .map(|&(_, _, s)| s);
+                    .find(|&&(l, c, _, _)| l == layer && c == column);
                 slots.push(ClipSlot {
                     id,
                     layer,
@@ -173,7 +209,8 @@ impl ClipMatrixModel {
                     has_media: starter.is_some(),
                     active: false,
                     persistent: false,
-                    shader_kind: starter,
+                    shader_kind: starter.map(|&(_, _, s, _)| s),
+                    effect_clip: starter.and_then(|&(_, _, _, fx)| fx),
                 });
             }
         }
@@ -458,13 +495,219 @@ pub enum ArenaInspectorTab {
     NodeGraph,
 }
 
-/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `Samples` | `Advanced Output`).
+/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `MIDI Map` | `Advanced Output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArenaBrowserTab {
     Effects,
     Sources,
-    Files,
+    MidiMap,
     Outputs,
+}
+
+/// Active Show Sync / DJ Booth protocol view in the Multi-Protocol Sync Strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShowSyncProtocol {
+    #[default]
+    ProDjLink,
+    StageLinQ,
+    AbletonLink,
+    SmpteLtc,
+}
+
+/// Clip Trigger Style (`Normal` vs `Piano` momentary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TriggerStyle {
+    #[default]
+    Normal,
+    Piano,
+}
+
+/// Beat Snap quantization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BeatSnapMode {
+    #[default]
+    OneBeat,
+    OneBar,
+}
+
+/// Autopilot progression mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AutopilotMode {
+    #[default]
+    Off,
+    Next,
+}
+
+/// Live deck status for Pioneer Pro DJ Link (CDJ-3000) & Denon StageLinQ (SC6000).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DjDeckStatus {
+    pub deck_id: u8,
+    pub player_name: &'static str,
+    pub track_title: &'static str,
+    pub artist: &'static str,
+    pub key_camelot: &'static str,
+    pub bpm: f32,
+    pub pitch_pct: f32,
+    pub on_air: bool,
+    pub is_master: bool,
+    pub sync_locked: bool,
+    pub playing: bool,
+    pub fader_level: f32,
+    pub playhead_norm: f32,
+    pub elapsed_sec: f32,
+    pub remaining_sec: f32,
+    pub bar_num: u16,
+    pub beat_in_bar: u8,
+    pub drop_bars_countdown: i16,
+    pub hot_cues: [f32; 4],
+}
+
+/// Unified Multi-Protocol Show Sync Booth state (`Pro DJ Link`, `StageLinQ`, `Ableton Link`, `SMPTE LTC`).
+#[derive(Debug, Clone)]
+pub struct ProDjLinkBoothState {
+    pub active_protocol: ShowSyncProtocol,
+    pub lock_to_master_bpm: bool,
+    pub auto_trigger_on_track: bool,
+    pub decks: [DjDeckStatus; 4],
+    pub link_peers: u8,
+    pub link_quantum: u8,
+    pub smpte_fps: f32,
+    pub smpte_frames_total: u64,
+}
+
+impl Default for ProDjLinkBoothState {
+    fn default() -> Self {
+        Self {
+            active_protocol: ShowSyncProtocol::ProDjLink,
+            lock_to_master_bpm: true,
+            auto_trigger_on_track: true,
+            decks: [
+                DjDeckStatus {
+                    deck_id: 1,
+                    player_name: "CDJ-1",
+                    track_title: "SOLARIS (Club Mix)",
+                    artist: "Sub-Zero Protocol",
+                    key_camelot: "8A",
+                    bpm: 128.00,
+                    pitch_pct: 0.0,
+                    on_air: true,
+                    is_master: true,
+                    sync_locked: true,
+                    playing: true,
+                    fader_level: 1.0,
+                    playhead_norm: 0.62,
+                    elapsed_sec: 161.0,
+                    remaining_sec: 79.0,
+                    bar_num: 62,
+                    beat_in_bar: 3,
+                    drop_bars_countdown: -2,
+                    hot_cues: [0.12, 0.34, 0.58, 0.78],
+                },
+                DjDeckStatus {
+                    deck_id: 2,
+                    player_name: "CDJ-2",
+                    track_title: "NEON MONOLITH (VIP)",
+                    artist: "Kinetix",
+                    key_camelot: "8A",
+                    bpm: 128.00,
+                    pitch_pct: 0.4,
+                    on_air: false,
+                    is_master: false,
+                    sync_locked: true,
+                    playing: false,
+                    fader_level: 0.0,
+                    playhead_norm: 0.14,
+                    elapsed_sec: 16.0,
+                    remaining_sec: 242.0,
+                    bar_num: 8,
+                    beat_in_bar: 1,
+                    drop_bars_countdown: 16,
+                    hot_cues: [0.05, 0.25, 0.50, 0.75],
+                },
+                DjDeckStatus {
+                    deck_id: 3,
+                    player_name: "CDJ-3",
+                    track_title: "USB-A STANDBY",
+                    artist: "Ready",
+                    key_camelot: "7A",
+                    bpm: 128.00,
+                    pitch_pct: 0.0,
+                    on_air: false,
+                    is_master: false,
+                    sync_locked: false,
+                    playing: false,
+                    fader_level: 0.0,
+                    playhead_norm: 0.0,
+                    elapsed_sec: 0.0,
+                    remaining_sec: 0.0,
+                    bar_num: 1,
+                    beat_in_bar: 1,
+                    drop_bars_countdown: 0,
+                    hot_cues: [0.0; 4],
+                },
+                DjDeckStatus {
+                    deck_id: 4,
+                    player_name: "CDJ-4",
+                    track_title: "LINKED · 128.0",
+                    artist: "Stage Deck",
+                    key_camelot: "9A",
+                    bpm: 128.00,
+                    pitch_pct: 0.0,
+                    on_air: false,
+                    is_master: false,
+                    sync_locked: true,
+                    playing: false,
+                    fader_level: 0.0,
+                    playhead_norm: 0.0,
+                    elapsed_sec: 0.0,
+                    remaining_sec: 0.0,
+                    bar_num: 1,
+                    beat_in_bar: 1,
+                    drop_bars_countdown: 0,
+                    hot_cues: [0.0; 4],
+                },
+            ],
+            link_peers: 3,
+            link_quantum: 4,
+            smpte_fps: 30.0,
+            smpte_frames_total: 134_898, // 01:14:56:18 @ 30fps
+        }
+    }
+}
+
+/// Rotary MIDI Dashboard knob (`D1..D8`) mapped via user MIDI Learn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MidiKnobState {
+    pub index: u8,
+    pub cc_label: &'static str,
+    pub value: f32,
+    pub default_value: f32,
+    pub mod_source: ModSource,
+}
+
+/// User-editable MIDI / OSC shortcut binding row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MidiMappingEntry {
+    pub target: &'static str,
+    pub binding: String,
+    pub mode: &'static str,
+    pub range: &'static str,
+}
+
+/// Broadcast cue row in the On-Air Cue Stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CueStackItem {
+    pub column: u16,
+    pub transition_ms: u16,
+}
+
+/// Momentary Piano Flash/Strobe pads (`BLIND`, `STROBE`, `GLITCH`, `INVERT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PianoFlashState {
+    pub blind: bool,
+    pub strobe: bool,
+    pub glitch: bool,
+    pub invert: bool,
 }
 
 /// Resolume Arena crossfader bus assignment per layer.
@@ -588,6 +831,7 @@ pub struct ArenaEffectSlot {
     pub kind_id: u8,
     pub name: &'static str,
     pub bypassed: bool,
+    pub expanded: bool,
     pub opacity: f32,
     pub param_value: f32,
     pub param_summary: &'static str,
@@ -612,16 +856,25 @@ pub struct ArenaDeckState {
     pub global_bypass: bool,
     pub show_test_card: bool,
     pub show_shortcuts: bool,
+    pub show_midi_map: bool,
+    pub midi_learn_armed: Option<String>,
     pub master_opacity: f32,
     pub crossfader: f32,
     pub take_active: bool,
     pub take_mix: f32,
-    pub layer_strips: [ArenaLayerState; 4],
+    pub layer_strips: [ArenaLayerState; 5],
+    pub knobs: [MidiKnobState; 8],
+    pub piano_flash: PianoFlashState,
+    pub pro_link: ProDjLinkBoothState,
+    pub midi_mappings: Vec<MidiMappingEntry>,
+    pub cue_stack: [CueStackItem; 6],
+    pub selected_cue: usize,
     pub inspector_tab: ArenaInspectorTab,
     pub browser_tab: ArenaBrowserTab,
     pub browser_filter: &'static str,
     pub browser_search: String,
     pub browser_category: u8,
+    pub selected_browser_idx: usize,
     pub clip_playing: bool,
     pub clip_play_mode: ClipPlayMode,
     pub clip_speed: f32,
@@ -632,6 +885,9 @@ pub struct ArenaDeckState {
     pub beat_loopr: Option<u8>,
     pub clip_cues: [Option<f32>; 6],
     pub active_cue: u8,
+    pub trigger_style: TriggerStyle,
+    pub beat_snap: BeatSnapMode,
+    pub autopilot: AutopilotMode,
     pub preview_playing: bool,
     pub effects_stack: Vec<ArenaEffectSlot>,
     pub edge_blend_pct: f32,
@@ -646,7 +902,7 @@ impl Default for ArenaDeckState {
             active_column: Some(0),
             selected_layer: 0,
             selected_clip: Some((0, 0)),
-            preview_shader: Some(3),
+            preview_shader: Some(7), // LiquidChrome
             bpm: 128.00,
             beat_phase: 0.25,
             fft_sync: true,
@@ -656,14 +912,16 @@ impl Default for ArenaDeckState {
             global_bypass: false,
             show_test_card: false,
             show_shortcuts: false,
+            show_midi_map: true,
+            midi_learn_armed: None,
             master_opacity: 1.0,
-            crossfader: 0.22,
+            crossfader: 0.50,
             take_active: false,
             take_mix: 0.0,
             layer_strips: [
                 ArenaLayerState {
                     name: "L1 Main",
-                    blend: BlendMode::Add,
+                    blend: BlendMode::Alpha,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::A,
@@ -674,49 +932,65 @@ impl Default for ArenaDeckState {
                     pos_y: 0.0,
                     rotation_deg: 0.0,
                     mod_opacity: ModSource::None,
-                    mod_scale: ModSource::Fft,
+                    mod_scale: ModSource::None,
                     mod_rotation: ModSource::None,
                 },
                 ArenaLayerState {
-                    name: "L2 Prism",
-                    blend: BlendMode::Add,
-                    bypassed: false,
-                    solo: false,
-                    bus: CrossfaderBus::B,
-                    audio_level: 0.62,
-                    auto_transition_sec: 1.2,
-                    scale: 1.04,
-                    pos_x: 0.0,
-                    pos_y: 0.0,
-                    rotation_deg: 0.0,
-                    mod_opacity: ModSource::Bpm,
-                    mod_scale: ModSource::None,
-                    mod_rotation: ModSource::Lfo,
-                },
-                ArenaLayerState {
-                    name: "L3 Glitch",
+                    name: "L2 Geo",
                     blend: BlendMode::Screen,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::None,
-                    audio_level: 0.24,
-                    auto_transition_sec: 0.0,
+                    audio_level: 0.55,
+                    auto_transition_sec: 0.8,
                     scale: 1.0,
                     pos_x: 0.0,
                     pos_y: 0.0,
                     rotation_deg: 0.0,
                     mod_opacity: ModSource::None,
                     mod_scale: ModSource::None,
-                    mod_rotation: ModSource::None,
+                    mod_rotation: ModSource::Lfo,
                 },
                 ArenaLayerState {
-                    name: "L4 Grid",
-                    blend: BlendMode::FiftyAdd,
+                    name: "L3 Audio",
+                    blend: BlendMode::Screen,
                     bypassed: false,
                     solo: false,
                     bus: CrossfaderBus::None,
-                    audio_level: 0.18,
-                    auto_transition_sec: 0.8,
+                    audio_level: 0.72,
+                    auto_transition_sec: 0.4,
+                    scale: 1.0,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::Fft,
+                    mod_scale: ModSource::Fft,
+                    mod_rotation: ModSource::None,
+                },
+                ArenaLayerState {
+                    name: "L4 Beams",
+                    blend: BlendMode::Screen,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::B,
+                    audio_level: 0.64,
+                    auto_transition_sec: 1.0,
+                    scale: 1.0,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    rotation_deg: 0.0,
+                    mod_opacity: ModSource::Bpm,
+                    mod_scale: ModSource::None,
+                    mod_rotation: ModSource::None,
+                },
+                ArenaLayerState {
+                    name: "L5 FX",
+                    blend: BlendMode::Alpha,
+                    bypassed: false,
+                    solo: false,
+                    bus: CrossfaderBus::None,
+                    audio_level: 0.0,
+                    auto_transition_sec: 0.25,
                     scale: 1.0,
                     pos_x: 0.0,
                     pos_y: 0.0,
@@ -726,48 +1000,94 @@ impl Default for ArenaDeckState {
                     mod_rotation: ModSource::None,
                 },
             ],
+            knobs: [
+                MidiKnobState { index: 0, cc_label: "CC48", value: 0.62, default_value: 0.50, mod_source: ModSource::Fft },
+                MidiKnobState { index: 1, cc_label: "CC49", value: 0.28, default_value: 0.00, mod_source: ModSource::Fft },
+                MidiKnobState { index: 2, cc_label: "CC50", value: 0.58, default_value: 0.50, mod_source: ModSource::None },
+                MidiKnobState { index: 3, cc_label: "CC51", value: 0.00, default_value: 0.00, mod_source: ModSource::None },
+                MidiKnobState { index: 4, cc_label: "CC52", value: 0.00, default_value: 0.00, mod_source: ModSource::Bpm },
+                MidiKnobState { index: 5, cc_label: "CC53", value: 0.50, default_value: 0.50, mod_source: ModSource::None },
+                MidiKnobState { index: 6, cc_label: "CC54", value: 0.50, default_value: 0.50, mod_source: ModSource::Lfo },
+                MidiKnobState { index: 7, cc_label: "CC55", value: 0.24, default_value: 0.20, mod_source: ModSource::None },
+            ],
+            piano_flash: PianoFlashState::default(),
+            pro_link: ProDjLinkBoothState::default(),
+            midi_mappings: vec![
+                MidiMappingEntry { target: "L1..L5 不透明度", binding: "CH1 CC01..05".into(), mode: "拾取 Pickup", range: "0–100%" },
+                MidiMappingEntry { target: "总输出 Master M", binding: "CH1 CC14".into(), mode: "拾取 Pickup", range: "0–100%" },
+                MidiMappingEntry { target: "A/B 交叉推子", binding: "CH1 CC15".into(), mode: "绝对值 Abs", range: "A–B" },
+                MidiMappingEntry { target: "D1..D8 效果旋钮", binding: "CH1 CC48..55".into(), mode: "相对值 Rel", range: "0–100%" },
+                MidiMappingEntry { target: "矩阵 5×8 触发", binding: "CH1 N00..39".into(), mode: "常规 Normal", range: "LED 反馈" },
+                MidiMappingEntry { target: "白闪 / 频闪垫", binding: "CH1 N82..85".into(), mode: "点按 Piano", range: "瞬时" },
+            ],
+            cue_stack: [
+                CueStackItem { column: 0, transition_ms: 500 },
+                CueStackItem { column: 1, transition_ms: 500 },
+                CueStackItem { column: 2, transition_ms: 750 },
+                CueStackItem { column: 5, transition_ms: 500 },
+                CueStackItem { column: 3, transition_ms: 1000 },
+                CueStackItem { column: 4, transition_ms: 250 },
+            ],
+            selected_cue: 0,
             inspector_tab: ArenaInspectorTab::Layer,
             browser_tab: ArenaBrowserTab::Effects,
             browser_filter: "",
             browser_search: String::new(),
             browser_category: 0,
+            selected_browser_idx: 0,
             clip_playing: true,
             clip_play_mode: ClipPlayMode::Loop,
             clip_speed: 1.00,
-            clip_playhead: 0.42,
+            clip_playhead: 0.27,
             clip_in_norm: 0.0,
             clip_out_norm: 1.0,
             clip_reverse: false,
             beat_loopr: None,
             clip_cues: [Some(0.0), Some(0.25), Some(0.5), None, None, None],
             active_cue: 1,
+            trigger_style: TriggerStyle::Normal,
+            beat_snap: BeatSnapMode::OneBeat,
+            autopilot: AutopilotMode::Off,
             preview_playing: true,
             effects_stack: vec![
+                ArenaEffectSlot {
+                    kind_id: 1,
+                    name: "RGB Shift",
+                    bypassed: false,
+                    expanded: true,
+                    opacity: 0.65,
+                    param_value: 2.2,
+                    param_summary: "2.2 px",
+                    mod_source: ModSource::Fft,
+                },
                 ArenaEffectSlot {
                     kind_id: 0,
                     name: "Chroma Grade",
                     bypassed: false,
+                    expanded: true,
                     opacity: 0.88,
                     param_value: 1.18,
                     param_summary: "Sat 1.18",
                     mod_source: ModSource::None,
                 },
                 ArenaEffectSlot {
-                    kind_id: 1,
-                    name: "RGB Shift",
+                    kind_id: 4,
+                    name: "Stage Bloom",
                     bypassed: false,
-                    opacity: 0.65,
-                    param_value: 2.4,
-                    param_summary: "2.4 px",
+                    expanded: true,
+                    opacity: 0.72,
+                    param_value: 0.62,
+                    param_summary: "0.62",
                     mod_source: ModSource::Fft,
                 },
                 ArenaEffectSlot {
                     kind_id: 2,
                     name: "Vignette",
                     bypassed: true,
-                    opacity: 0.72,
-                    param_value: 0.78,
-                    param_summary: "R 0.78",
+                    expanded: false,
+                    opacity: 0.60,
+                    param_value: 0.82,
+                    param_summary: "R 0.82",
                     mod_source: ModSource::None,
                 },
             ],
@@ -998,6 +1318,7 @@ impl StudioWorkspace {
                 active: false,
                 persistent: false,
                 shader_kind: None,
+                effect_clip: None,
             });
         }
         self.clip_matrix.layers = new_layers;
@@ -1119,10 +1440,11 @@ impl StudioWorkspace {
             .slot_mut(layer, column)
             .ok_or(StudioError::OutOfBounds("clip_slot"))?;
         slot.has_media = true;
-        slot.shader_kind = Some(shader_id % 6);
+        slot.shader_kind = Some(shader_id % 12);
+        slot.effect_clip = None;
         slot.label = label.to_string();
         self.arena.selected_clip = Some((layer, column));
-        self.arena.preview_shader = Some(shader_id % 6);
+        self.arena.preview_shader = Some(shader_id % 12);
         Ok(())
     }
 
@@ -1139,6 +1461,7 @@ impl StudioWorkspace {
         slot.active = false;
         slot.persistent = false;
         slot.shader_kind = None;
+        slot.effect_clip = None;
         slot.label = format!("L{}-C{}", layer + 1, column + 1);
         if was_active {
             let l = usize::from(layer);
@@ -1174,6 +1497,7 @@ impl StudioWorkspace {
                 kind_id,
                 name,
                 bypassed: false,
+                expanded: true,
                 opacity: 0.85,
                 param_value: 1.0,
                 param_summary: summary,
@@ -1182,7 +1506,7 @@ impl StudioWorkspace {
         }
     }
 
-    /// Triggers all 4 visible Resolume Arena layers in `col` simultaneously.
+    /// Triggers all visible layers (L1..L4) in `col` simultaneously (leaving L5 Effect Clips undisturbed unless on col).
     pub fn trigger_arena_column(&mut self, col: u16) -> Result<(), StudioError> {
         if col >= self.clip_matrix.columns {
             return Err(StudioError::OutOfBounds("column"));
@@ -1208,7 +1532,7 @@ impl StudioWorkspace {
 
     /// Ejects all visible layers (`Composition [X]`).
     pub fn eject_all_arena_layers(&mut self) {
-        for layer in 0..4u16 {
+        for layer in 0..5u16 {
             self.eject_arena_layer(layer);
         }
         self.arena.active_column = None;
@@ -1253,7 +1577,28 @@ impl StudioWorkspace {
         let dt = dt_sec.max(0.0);
         // Advance beat phase (0..1 per beat)
         let beats_per_sec = self.arena.bpm / 60.0;
-        self.arena.beat_phase = (self.arena.beat_phase + dt * beats_per_sec).fract();
+        let prev_phase = self.arena.beat_phase;
+        self.arena.beat_phase = (prev_phase + dt * beats_per_sec).fract();
+
+        // Advance Pro DJ Link / StageLinQ deck playheads & SMPTE frame counter
+        let deck0 = &mut self.arena.pro_link.decks[0];
+        if deck0.playing {
+            deck0.playhead_norm = (deck0.playhead_norm + dt * 0.004).fract();
+            deck0.elapsed_sec += dt;
+            deck0.remaining_sec = (deck0.remaining_sec - dt).max(0.0);
+            if self.arena.beat_phase < prev_phase {
+                deck0.beat_in_bar = (deck0.beat_in_bar % 4) + 1;
+                if deck0.beat_in_bar == 1 {
+                    deck0.bar_num = deck0.bar_num.saturating_add(1);
+                }
+            }
+        }
+        let fps = self.arena.pro_link.smpte_fps.max(24.0);
+        self.arena.pro_link.smpte_frames_total = self
+            .arena
+            .pro_link
+            .smpte_frames_total
+            .wrapping_add(((dt * fps).round() as u64).max(1));
 
         // Advance 500ms Smoothstep TAKE transition
         if self.arena.take_active {
@@ -1358,13 +1703,27 @@ impl StudioWorkspace {
         Ok(())
     }
 
+    /// Configures Default Active Scene 1 (Museum/Concert-grade 4-layer GPU composite, L5 FX ready).
+    pub fn apply_default_scene(&mut self) {
+        let _ = self.clip_matrix.trigger_slot(0, 0); // ObsidianMonolith
+        let _ = self.clip_matrix.trigger_slot(1, 0); // CausticGlass
+        let _ = self.clip_matrix.trigger_slot(2, 0); // AudioFft
+        let _ = self.clip_matrix.trigger_slot(3, 0); // PrismBeams
+        let _ = self.clip_matrix.set_layer_opacity(0, 1.00);
+        let _ = self.clip_matrix.set_layer_opacity(1, 0.55);
+        let _ = self.clip_matrix.set_layer_opacity(2, 0.48);
+        let _ = self.clip_matrix.set_layer_opacity(3, 0.72);
+        let _ = self.clip_matrix.set_layer_opacity(4, 1.00);
+        self.arena.active_column = Some(0);
+        self.arena.selected_clip = Some((0, 0));
+        self.arena.preview_shader = Some(7); // LiquidChrome
+    }
+
     /// Resets the entire composition to default starter state (blocked in On-Air).
     pub fn reset_composition(&mut self) -> Result<(), StudioError> {
         self.require_authoring("reset_composition")?;
         *self = Self::new();
-        let _ = self.clip_matrix.trigger_slot(0, 0);
-        let _ = self.clip_matrix.trigger_slot(1, 0);
-        let _ = self.clip_matrix.trigger_slot(3, 0);
+        self.apply_default_scene();
         Ok(())
     }
 }
@@ -1383,9 +1742,9 @@ mod tests {
         );
         assert_eq!(ws.clip_matrix.total_slots(), 512);
 
-        // Only the 6 built-in starter samples are populated initially
+        // Only the 26 built-in starter & FX samples are populated initially
         let populated = ws.clip_matrix.slots.iter().filter(|s| s.has_media).count();
-        assert_eq!(populated, 6);
+        assert_eq!(populated, 26);
 
         // Virtualized viewport returns only requested visible columns
         let window = ws.clip_matrix.visible_window(10, 8);
@@ -1523,7 +1882,7 @@ mod tests {
         assert_eq!(ws.arena.layer_strips[0].bus, CrossfaderBus::B);
 
         ws.cycle_layer_blend(0);
-        assert_eq!(ws.arena.layer_strips[0].blend, BlendMode::Screen);
+        assert_eq!(ws.arena.layer_strips[0].blend, BlendMode::Add);
 
         ws.adjust_bpm(4.0);
         assert!((ws.arena.bpm - 132.0).abs() < 0.01);
@@ -1543,10 +1902,10 @@ mod tests {
         ws.trigger_clip_live(0, 0).unwrap();
         assert_eq!(ws.clip_matrix.active_slot_per_layer[0], Some(0));
 
-        // Selecting clip (1, 1) for preview MUST NOT alter active Program on layer 1
-        ws.select_clip_for_preview(1, 1).unwrap();
-        assert_eq!(ws.clip_matrix.active_slot_per_layer[1], None);
-        assert_eq!(ws.arena.selected_clip, Some((1, 1)));
+        // Selecting clip (2, 2) for preview MUST NOT alter active Program on layer 2
+        ws.select_clip_for_preview(2, 2).unwrap();
+        assert_eq!(ws.clip_matrix.active_slot_per_layer[2], None);
+        assert_eq!(ws.arena.selected_clip, Some((2, 2)));
         assert_eq!(ws.arena.preview_shader, Some(3));
 
         // Bounce reverses at range_out
@@ -1570,16 +1929,29 @@ mod tests {
         assert!((ws.arena.clip_playhead - 0.33).abs() < 1e-6);
 
         // Assign & clear empty slot
-        ws.assign_slot_shader(0, 4, 2, "Custom Glitch").unwrap();
-        assert!(ws.clip_matrix.slot(0, 4).unwrap().has_media);
-        ws.toggle_slot_persistent(0, 4).unwrap();
-        assert!(ws.clip_matrix.slot(0, 4).unwrap().persistent);
-        ws.clear_slot(0, 4).unwrap();
-        assert!(!ws.clip_matrix.slot(0, 4).unwrap().has_media);
+        ws.assign_slot_shader(0, 6, 2, "Custom Glitch").unwrap();
+        assert!(ws.clip_matrix.slot(0, 6).unwrap().has_media);
+        ws.toggle_slot_persistent(0, 6).unwrap();
+        assert!(ws.clip_matrix.slot(0, 6).unwrap().persistent);
+        ws.clear_slot(0, 6).unwrap();
+        assert!(!ws.clip_matrix.slot(0, 6).unwrap().has_media);
 
         // Effects toggle
-        let initial_bypassed = ws.arena.effects_stack[0].bypassed;
+        let initial_bypassed = ws
+            .arena
+            .effects_stack
+            .iter()
+            .find(|f| f.kind_id == 0)
+            .unwrap()
+            .bypassed;
         ws.toggle_or_add_effect(0, "Chroma Grade", "Sat");
-        assert_ne!(ws.arena.effects_stack[0].bypassed, initial_bypassed);
+        let after_bypassed = ws
+            .arena
+            .effects_stack
+            .iter()
+            .find(|f| f.kind_id == 0)
+            .unwrap()
+            .bypassed;
+        assert_ne!(after_bypassed, initial_bypassed);
     }
 }

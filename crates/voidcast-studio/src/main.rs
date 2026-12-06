@@ -145,6 +145,21 @@ fn parse_lang_arg(args: &[String]) -> i18n::Locale {
     i18n::Locale::default()
 }
 
+fn parse_capture_arg(args: &[String], flag: &str, default_path: &str) -> Option<String> {
+    for arg in args.iter().skip(1) {
+        if arg == flag {
+            return Some(default_path.to_string());
+        }
+        if let Some(val) = arg.strip_prefix(&format!("{flag}=")) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+            return Some(default_path.to_string());
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
@@ -157,17 +172,31 @@ fn main() -> ExitCode {
         };
     }
 
-    let demo_on_air = args.iter().any(|a| a == "--demo-on-air");
-    let demo_splash = args.iter().any(|a| a == "--demo-splash");
-    let no_splash = args.iter().any(|a| a == "--no-splash");
+    let cap_splash = parse_capture_arg(
+        &args,
+        "--capture-splash",
+        "assets/screenshots/voidcast-splash.png",
+    );
+    let cap_authoring = parse_capture_arg(
+        &args,
+        "--capture-authoring",
+        "assets/screenshots/voidcast-studio-authoring.png",
+    );
+    let cap_onair = parse_capture_arg(
+        &args,
+        "--capture-onair",
+        "assets/screenshots/voidcast-studio-onair.png",
+    );
+
+    let demo_on_air = args.iter().any(|a| a == "--demo-on-air") || cap_onair.is_some();
+    let demo_splash = args.iter().any(|a| a == "--demo-splash") || cap_splash.is_some();
+    let no_splash = args.iter().any(|a| a == "--no-splash") || cap_authoring.is_some();
     let locale = parse_lang_arg(&args);
     let window_title = parse_title_arg(&args);
 
     let theme = StudioTheme::dark_studio();
     let mut ws = StudioWorkspace::new();
-    let _ = ws.clip_matrix.trigger_slot(0, 0);
-    let _ = ws.clip_matrix.trigger_slot(1, 0);
-    let _ = ws.clip_matrix.trigger_slot(3, 0);
+    ws.apply_default_scene();
     if demo_on_air {
         let _ = ws.enter_on_air();
     }
@@ -181,14 +210,23 @@ fn main() -> ExitCode {
         } else {
             gpui_app::StartupMode::AnimatedSplash
         };
+        let capture_path = cap_splash.or(cap_authoring).or(cap_onair);
         let bank = TelemetryBank::seeded_demo(demo_on_air);
-        gpui_app::launch_native_studio(theme, ws, bank, window_title, startup, locale);
+        gpui_app::launch_native_studio(
+            theme,
+            ws,
+            bank,
+            window_title,
+            startup,
+            locale,
+            capture_path,
+        );
         ExitCode::SUCCESS
     }
 
     #[cfg(not(feature = "gpui-ui"))]
     {
-        let _ = (demo_splash, no_splash, locale);
+        let _ = (demo_splash, no_splash, locale, cap_splash, cap_authoring, cap_onair);
         println!(
             "VoidCast Studio ({:?}, title={}) core ready: {} virtualized clip slots, mode={:?}, primary={} (enable `--features gpui-ui` for native GPUI+gpui-component window)",
             theme.mode,

@@ -39,17 +39,17 @@ VoidCast 不把媒体解码、节点计算、控制界面和视频输出全塞�
 
 ## 实际界面演示
 
-以下截图直接采集自本机运行的原生 GPU **`voidcast-studio`** 桌面窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` + 真实 `wgpu 31.0.1` 6 组 WGSL 实时着色器与 4 轨 GPU 合成管线，DX12 后端 / NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，已嵌入 Windows EXE 资源图标与实时窗口标题栏图标，默认中文界面并支持 `中 / EN` 实时切换，预置纯程序化 WGSL 示例素材）。
+以下截图直接采集自本机运行的 `1600×960` 原生 GPU **`voidcast-studio`** FOH 现场控台窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` + 真实 `wgpu 31.0.1` 12 组 3D 光线步进 / FBM WGSL 着色器与 ACES 电影级五轨合成管线，DX12 后端 / NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，内置 **Pioneer Pro DJ Link / Denon StageLinQ / Ableton Link / SMPTE LTC** 多协议 DJ 台实时监控、通用 **用户自定义 MIDI Learn 映射**、Windows EXE/窗口图标、`zh-CN` / `en-US` 实时切换与纯程序化 WGSL 示例素材）。
 
 ### 原生 GPU 引擎启动开屏动画
 
 ![VoidCast Studio 启动开屏动画](./assets/screenshots/voidcast-splash.png)
 
-### Arena 级四轨矩阵编排工作台（ShadCN 暗黑工作台）
+### 高密度 FOH VJ 编排驾驶舱（5×8 矩阵、Pro DJ Link / StageLinQ 波形监控、8 旋钮 MIDI Dashboard）
 
 ![VoidCast Studio 编排模式](./assets/screenshots/voidcast-studio-authoring.png)
 
-### 独立极简演出控台（On-Air Mode · 起飞自检通过 · 结构只读锁定 · `>=48px` 防误触热区）
+### 现场演出控台（On-Air Mode · 拓扑只读锁定 · 实时 DJ 台监控 · T-Bar / Piano 爆闪 / 竖向通道推子）
 
 ![VoidCast Studio 演播锁定模式](./assets/screenshots/voidcast-studio-onair.png)
 
