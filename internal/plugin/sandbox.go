@@ -3,7 +3,7 @@ package plugin
 import (
 	"errors"
 
-	"github.com/LaokeQwQ/VoidCast/pkg/sdk"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/sdk"
 )
 
 var (

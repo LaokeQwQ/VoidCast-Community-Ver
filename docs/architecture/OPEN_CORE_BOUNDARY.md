@@ -1,7 +1,7 @@
 # VoidCast Open-Core Boundary Specification
 
-> **Public Repository**: `github.com/LaokeQwQ/VoidCast` (VoidCast Community Edition)  
-> **Private Repository**: `voidcast-pro` (VoidCast Pro Commercial Distribution)  
+> **Public Repository**: `github.com/LaokeQwQ/VoidCast-Community-Ver` (VoidCast Community Edition)  
+> **Private Repository**: `github.com/LaokeQwQ/VoidCast-Pro` (VoidCast Pro Commercial Distribution)  
 > **Contract Package**: [`pkg/prohook`](../../pkg/prohook/hooks.go)
 
 ---
@@ -21,7 +21,7 @@ VoidCast enforces Open-Core boundaries through **two orthogonal defenses**:
 
 ## 2. Capability Matrix (CE vs Pro)
 
-| Domain | VoidCast CE (`CEProvider`) | VoidCast Pro (`ProProvider` in private repo) | Contract Interface (`pkg/prohook`) |
+| Domain | VoidCast CE (`CEProvider`) | VoidCast Pro (`VoidCast-Pro` private repo) | Contract Interface (`pkg/prohook`) |
 | :--- | :--- | :--- | :--- |
 | **Active Layers** | Up to **4 active layers**; flat graph only (`AllowNestedSubgraphs() == false`) | Unlimited active layers + nested subgraphs | `LayerCap` |
 | **Logical Outputs** | Up to **2 logical outputs**, max **3840×2160 @ 60Hz**, SDR (`AllowHDR10() == false`) | Unlimited output matrix, 8K/ultrawide, 10-bit HDR10 LED pipeline | `OutputCap` |
@@ -39,7 +39,7 @@ VoidCast enforces Open-Core boundaries through **two orthogonal defenses**:
 All Go engine subsystems (`cmd/voidcastd`, `internal/state`, `internal/graph`) accept a `prohook.CapabilityProvider` dependency at startup:
 
 - **Community Builds**: Instantiate `prohook.NewCEProvider()`, enforcing `MaxActiveLayers() == 4`, `MaxLogicalOutputs() == 2`, `3840x2160@60Hz`, and returning `prohook.ErrProFeatureRequired` if Pro-only capabilities (such as `FFGLBridge().SpawnIsolatedPlugin`) are invoked.
-- **Commercial Pro Builds**: Link the private `voidcast-pro` implementation module during commercial CI releases, supplying `ProProvider` which implements `CapabilityProvider` and backs `ClusterSyncHook`, `MappingHook`, `LaserHook`, `FFGLBridgeHook`, and `LicenseLease`.
+- **Commercial Pro Builds**: Link the private `github.com/LaokeQwQ/VoidCast-Pro` implementation module during commercial CI releases, supplying `ProProvider` which implements `CapabilityProvider` and backs `ClusterSyncHook`, `MappingHook`, `LaserHook`, `FFGLBridgeHook`, and `LicenseLease`.
 - **Helper Guards**:
   - `prohook.CheckLayerAllocation(provider, activeLayers)` validates layer budgets consistently across CE and Pro.
   - `prohook.CheckOutputSpec(provider, outputCount, width, height, hz)` validates output matrix budgets before Pre-Flight / surface creation.

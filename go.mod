@@ -1,4 +1,4 @@
-module github.com/LaokeQwQ/VoidCast
+module github.com/LaokeQwQ/VoidCast-Community-Ver
 
 go 1.26.2
 

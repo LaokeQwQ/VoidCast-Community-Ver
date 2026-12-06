@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package voidcast.v1;
 
-option go_package = "github.com/LaokeQwQ/VoidCast/pkg/protocol/v1;voidcastv1";
+option go_package = "github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol/v1;voidcastv1";
 
 // ExternalHandleKind identifies the OS-native zero-copy GPU texture handle (Redline R5).
 enum ExternalHandleKind {

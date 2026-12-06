@@ -1,5 +1,6 @@
 # VoidCast IPC, Telemetry & Shared-Memory Protocol
 
+> **Repository**: `github.com/LaokeQwQ/VoidCast-Community-Ver`  
 > **Cross-Language Contracts**:
 > - Go: [`pkg/protocol/telemetry.go`](../../pkg/protocol/telemetry.go) & `internal/ipc`
 > - Rust: [`crates/voidcast-abi/src/lib.rs`](../../crates/voidcast-abi/src/lib.rs)

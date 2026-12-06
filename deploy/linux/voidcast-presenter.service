@@ -1,6 +1,6 @@
 [Unit]
 Description=VoidCast Tier 0 Freeze-Hold Stage Output Presenter
-Documentation=https://github.com/LaokeQwQ/VoidCast/blob/main/docs/architecture/REDLINES.md
+Documentation=https://github.com/LaokeQwQ/VoidCast-Community-Ver/blob/main/docs/architecture/REDLINES.md
 After=graphical.target
 Before=voidcastd.service
 

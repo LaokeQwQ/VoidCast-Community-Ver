@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package voidcast.v1;
 
-option go_package = "github.com/LaokeQwQ/VoidCast/pkg/protocol/v1;voidcastv1";
+option go_package = "github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol/v1;voidcastv1";
 
 // OperatingMode represents the Tier 1 engine state machine (Redline R7).
 enum OperatingMode {

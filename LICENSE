@@ -1,7 +1,7 @@
 VoidCast — Open-Core Dual-License Notice
 ========================================
 
-Copyright (c) 2026 VoidCast Contributors / LaokeQwQ (https://github.com/LaokeQwQ/VoidCast)
+Copyright (c) 2026 VoidCast Contributors / LaokeQwQ (https://github.com/LaokeQwQ/VoidCast-Community-Ver)
 
 1. OPEN-SOURCE LICENSE (VoidCast Community Edition):
    VoidCast Community Edition is licensed under the GNU Affero General Public
@@ -11,9 +11,9 @@ Copyright (c) 2026 VoidCast Contributors / LaokeQwQ (https://github.com/LaokeQwQ
 
 2. COMMERCIAL DUAL-LICENSE (VoidCast Pro):
    VoidCast Pro (which provides proprietary commercial modules via the private
-   voidcast-pro repository integrated through pkg/prohook, commercial OEM
-   embedding rights, and exemption from AGPL-3.0 copyleft obligations) is
-   available under a separate Commercial Subscription License from the VoidCast
+   https://github.com/LaokeQwQ/VoidCast-Pro repository integrated through
+   pkg/prohook, commercial OEM embedding rights, and exemption from AGPL-3.0
+   copyleft obligations) is available under a separate Commercial Subscription License from the VoidCast
    maintainers. Proprietary VoidCast Pro source code and commercial licensing
    artifacts are physically separated from this public repository.
 

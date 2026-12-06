@@ -1,7 +1,7 @@
 # VoidCast Architecture Redlines (R1–R12)
 
 > **Status**: Enforced Engineering Constitution (Phase 0 Baseline)  
-> **Scope**: All binaries, crates, packages, deployment manifests, and pull requests in `github.com/LaokeQwQ/VoidCast`
+> **Scope**: All binaries, crates, packages, deployment manifests, and pull requests in `github.com/LaokeQwQ/VoidCast-Community-Ver`
 
 Any code change, dependency addition, or architectural shortcut that violates any of the 12 non-negotiable redlines below **must be rejected** by automated CI (`ci-redlines.yml`) and architecture review.
 
@@ -132,7 +132,7 @@ Any code change, dependency addition, or architectural shortcut that violates an
 
 - **Requirement**:
   - Community `.voidpkg` plugins (`wgsl-effect`, `wasm-node`, `controller-map`, `show-template`) require SHA-256 verification, static Naga WGSL validation, and Wasmtime fuel + memory hard caps with **default zero filesystem and zero network permissions**.
-  - Legacy C++ FFGL 2.2 plugins (VoidCast Pro) run exclusively in isolated child processes over shared GPU texture handles so plugin crashes degrade gracefully to pass-through.
+  - Legacy C++ FFGL 2.2 plugins (VoidCast Pro, `github.com/LaokeQwQ/VoidCast-Pro`) run exclusively in isolated child processes over shared GPU texture handles so plugin crashes degrade gracefully to pass-through.
 - **Automated Verification**:
   - `go test ./pkg/sdk ./internal/plugin` validates permission denials, SHA-256 verification, and sandbox limits.
 
@@ -141,7 +141,7 @@ Any code change, dependency addition, or architectural shortcut that violates an
 ## R12 — Open-Core Physical Separation & Third-Party License Hygiene
 
 - **Requirement**:
-  - The public `VoidCast` repository (`AGPL-3.0 + Commercial Dual-License + .voidpkg Exception`) MUST NOT contain proprietary `voidcast-pro` business implementations; it exposes only the clean `pkg/prohook` contract with `CEProvider` defaults.
+  - The public `VoidCast-Community-Ver` repository (`AGPL-3.0 + Commercial Dual-License + .voidpkg Exception`) MUST NOT contain proprietary `VoidCast-Pro` business implementations; it exposes only the clean `pkg/prohook` contract with `CEProvider` defaults.
   - Proprietary third-party binaries (`*.dll`, `*.so`, `*.dylib`, including NDI SDK libraries) MUST NOT be committed to git. NDI is loaded dynamically at runtime via `NDI_RUNTIME_DIR_V6` / `NDI_RUNTIME_DIR_V5` with mandatory Vizrt NDI AB trademark attribution in `NOTICE`.
   - GPLv2+ Ableton Link MUST remain isolated in an optional external sidecar process (`voidcast-link-bridge`), never statically or dynamically linked into core binaries.
 - **Automated Verification**:

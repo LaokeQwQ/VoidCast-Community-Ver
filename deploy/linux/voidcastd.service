@@ -1,6 +1,6 @@
 [Unit]
 Description=VoidCast Tier 1 Headless Real-Time Visual Engine Daemon
-Documentation=https://github.com/LaokeQwQ/VoidCast/blob/main/docs/architecture/REDLINES.md
+Documentation=https://github.com/LaokeQwQ/VoidCast-Community-Ver/blob/main/docs/architecture/REDLINES.md
 After=network.target sound.target voidcast-presenter.service
 Wants=voidcast-presenter.service
 

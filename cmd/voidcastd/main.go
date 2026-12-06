@@ -8,14 +8,14 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/LaokeQwQ/VoidCast/internal/arena"
-	"github.com/LaokeQwQ/VoidCast/internal/graph"
-	"github.com/LaokeQwQ/VoidCast/internal/ipc"
-	"github.com/LaokeQwQ/VoidCast/internal/nativebridge"
-	"github.com/LaokeQwQ/VoidCast/internal/runtimecfg"
-	"github.com/LaokeQwQ/VoidCast/internal/state"
-	"github.com/LaokeQwQ/VoidCast/pkg/prohook"
-	"github.com/LaokeQwQ/VoidCast/pkg/protocol"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/arena"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/graph"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/ipc"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/nativebridge"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/runtimecfg"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/state"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/prohook"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol"
 )
 
 const daemonVersion = "0.1.0-phase0"

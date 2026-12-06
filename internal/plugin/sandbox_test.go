@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/LaokeQwQ/VoidCast/pkg/sdk"
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/sdk"
 )
 
 func TestVerifyAndPrepareEnforcesChecksumAndSandbox(t *testing.T) {
