@@ -15,4 +15,4 @@ gpui-ui = ["dep:gpui", "dep:gpui-component"]
 [dependencies]
 voidcast-abi = { path = "../voidcast-abi" }
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
-gpui-component = { version = "0.5.1", default-features = false, optional = true }
+gpui-component = { version = "0.12.0", default-features = false, optional = true }
