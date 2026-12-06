@@ -88,18 +88,34 @@ impl MsdfAtlasContract {
     }
 
     fn alloc_cell(&mut self) -> Option<AtlasSlot> {
-        if self.cursor_x + self.cell_size > self.page_size {
-            self.cursor_x = 0;
-            self.cursor_y += self.cell_size;
-        }
-        if self.cursor_y + self.cell_size > self.page_size {
-            self.cursor_y = 0;
-            self.cursor_x = 0;
-            self.cursor_page += 1;
-        }
         if self.cursor_page >= self.max_pages {
             return None;
         }
+        let cell = self.cell_size as u32;
+        let page = self.page_size as u32;
+
+        if (self.cursor_x as u32) + cell > page {
+            self.cursor_x = 0;
+            let next_y = (self.cursor_y as u32) + cell;
+            if next_y + cell > page {
+                self.cursor_y = 0;
+                self.cursor_page = self.cursor_page.saturating_add(1);
+                if self.cursor_page >= self.max_pages {
+                    return None;
+                }
+            } else {
+                self.cursor_y = next_y as u16;
+            }
+        }
+        if (self.cursor_y as u32) + cell > page {
+            self.cursor_y = 0;
+            self.cursor_x = 0;
+            self.cursor_page = self.cursor_page.saturating_add(1);
+            if self.cursor_page >= self.max_pages {
+                return None;
+            }
+        }
+
         let slot = AtlasSlot {
             page: self.cursor_page,
             x: self.cursor_x,
@@ -108,7 +124,8 @@ impl MsdfAtlasContract {
             height: self.cell_size,
             ready: false,
         };
-        self.cursor_x += self.cell_size;
+        // Guaranteed `<= page_size <= u16::MAX` from the checks above.
+        self.cursor_x = ((self.cursor_x as u32) + cell) as u16;
         Some(slot)
     }
 }
@@ -140,5 +157,21 @@ mod tests {
         assert!(ready.ready);
         assert_eq!(ready.page, 0);
         assert_eq!(ready.width, 64);
+    }
+
+    #[test]
+    fn u16_max_page_size_never_overflows_cursor() {
+        let mut atlas = MsdfAtlasContract::new(u16::MAX, 64, 1);
+        // Advance cursor right to the edge of u16::MAX without overflowing.
+        atlas.cursor_x = u16::MAX - 32;
+        atlas.cursor_y = u16::MAX - 32;
+        assert!(atlas.request_or_get(GlyphKey {
+            font_id: 1,
+            glyph_id: 1,
+            px_range_x10: 40,
+            font_size_px: 48,
+        }).is_none());
+        assert_eq!(atlas.cached_count(), 0);
+        assert_eq!(atlas.pending_len(), 0);
     }
 }

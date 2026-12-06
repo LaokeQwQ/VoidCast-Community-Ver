@@ -153,3 +153,27 @@ func BenchmarkRenderGraphEvaluateDirty(b *testing.B) {
 		}
 	}
 }
+
+func TestGraphBoundsAndKindValidation(t *testing.T) {
+	var g RenderGraph
+	g.Reset()
+	if _, err := g.AddNode(NodeKind(0)); !errors.Is(err, ErrInvalidNodeKind) {
+		t.Fatalf("expected ErrInvalidNodeKind, got %v", err)
+	}
+	a, err := g.AddNode(NodeTOP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupted input index must return ErrInvalidNode, never panic.
+	g.Nodes[a].Inputs[0] = MaxNodes + 5
+	g.Nodes[a].InputCount = 1
+	_ = g.SetOutput(a)
+	if _, err := g.Evaluate(); !errors.Is(err, ErrInvalidNode) {
+		t.Fatalf("expected ErrInvalidNode for corrupted input index, got %v", err)
+	}
+
+	var nilGraph *RenderGraph
+	if _, err := nilGraph.Evaluate(); !errors.Is(err, ErrInvalidNode) {
+		t.Fatalf("nil Evaluate = %v, want ErrInvalidNode", err)
+	}
+}

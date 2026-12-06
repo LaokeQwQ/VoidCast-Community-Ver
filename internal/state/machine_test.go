@@ -93,4 +93,12 @@ func TestPreFlightGateAndOnAirLocks(t *testing.T) {
 	if sm.Mode() != ModeAuthoring {
 		t.Fatalf("expected ModeAuthoring after ExitOnAir, got %s", sm.Mode())
 	}
+
+	// Unknown mutation kind must fail closed in both Authoring and On-Air.
+	if err := sm.AuthorizeMutation(MutationKind(0)); !errors.Is(err, ErrInvalidMutation) {
+		t.Fatalf("expected ErrInvalidMutation for zero kind, got %v", err)
+	}
+	if err := sm.AuthorizeMutation(MutationKind(255)); !errors.Is(err, ErrInvalidMutation) {
+		t.Fatalf("expected ErrInvalidMutation for unknown kind, got %v", err)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // Redline R12: ZERO NDI proprietary binaries in the VoidCast repository.
@@ -56,15 +57,16 @@ func DiscoverRuntime(lookupEnv func(string) (string, bool), goos string) (Runtim
 	names := ExpectedLibraryNames(goos)
 	for _, c := range candidates {
 		dir, ok := lookupEnv(c.envVar)
-		if !ok || dir == "" {
+		if !ok || strings.TrimSpace(dir) == "" || strings.ContainsRune(dir, 0) {
 			continue
 		}
+		cleanDir := filepath.Clean(dir)
 		for _, name := range names {
-			full := filepath.Join(dir, name)
+			full := filepath.Join(cleanDir, name)
 			if st, err := os.Stat(full); err == nil && !st.IsDir() {
 				return RuntimeInfo{
 					VersionMajor: c.major,
-					Dir:          dir,
+					Dir:          cleanDir,
 					LibraryPath:  full,
 				}, nil
 			}

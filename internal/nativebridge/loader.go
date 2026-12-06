@@ -3,6 +3,10 @@ package nativebridge
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -34,10 +38,11 @@ type Bridge struct {
 // Load dynamically loads the voidcast-native shared library at libPath,
 // verifies voidcast_abi_version() == 0x00010000, and returns a ready Bridge.
 func Load(libPath string) (*Bridge, error) {
-	if libPath == "" {
-		return nil, errors.New("nativebridge: empty library path")
+	absPath, err := validateLibraryPath(libPath)
+	if err != nil {
+		return nil, err
 	}
-	handle, fns, err := openNativeLibrary(libPath)
+	handle, fns, err := openNativeLibrary(absPath)
 	if err != nil {
 		return nil, err
 	}
@@ -54,11 +59,36 @@ func Load(libPath string) (*Bridge, error) {
 	}, nil
 }
 
+func validateLibraryPath(libPath string) (string, error) {
+	if strings.TrimSpace(libPath) == "" || strings.ContainsRune(libPath, 0) {
+		return "", errors.New("nativebridge: invalid library path")
+	}
+	// Require an explicit directory component so bare filenames cannot trigger DLL/SO search-order hijacking.
+	if !strings.ContainsAny(libPath, `/\`) {
+		return "", fmt.Errorf("nativebridge: library path %q must include a directory separator", libPath)
+	}
+	absPath, err := filepath.Abs(filepath.Clean(libPath))
+	if err != nil {
+		return "", fmt.Errorf("nativebridge: resolve path %q: %w", libPath, err)
+	}
+	st, err := os.Stat(absPath)
+	if err != nil {
+		return "", fmt.Errorf("nativebridge: stat %q: %w", absPath, err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("nativebridge: %q is not a regular file", absPath)
+	}
+	return absPath, nil
+}
+
 // ABIVersion calls voidcast_abi_version directly.
 func (b *Bridge) ABIVersion() (uint32, error) {
+	if b == nil {
+		return 0, ErrNotLoaded
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 {
+	if b.handle == 0 || b.funcs.abiVersion == nil {
 		return 0, ErrNotLoaded
 	}
 	return b.funcs.abiVersion(), nil
@@ -66,9 +96,12 @@ func (b *Bridge) ABIVersion() (uint32, error) {
 
 // Init calls voidcast_native_init() if not already initialized.
 func (b *Bridge) Init() error {
+	if b == nil {
+		return ErrNotLoaded
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 {
+	if b.handle == 0 || b.funcs.nativeInit == nil {
 		return ErrNotLoaded
 	}
 	if b.inited {
@@ -84,13 +117,17 @@ func (b *Bridge) Init() error {
 
 // ProbeGPU calls voidcast_native_probe_gpu and returns the UTF-8 JSON GPU adapter info.
 func (b *Bridge) ProbeGPU() (string, error) {
+	if b == nil {
+		return "", ErrNotLoaded
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 {
+	if b.handle == 0 || b.funcs.probeGPU == nil {
 		return "", ErrNotLoaded
 	}
 	buf := make([]byte, 4096)
 	rc := b.funcs.probeGPU(&buf[0], uintptr(len(buf)))
+	runtime.KeepAlive(buf)
 	if rc < 0 {
 		return "", fmt.Errorf("%w: voidcast_native_probe_gpu returned %d", ErrNativeCallFailed, rc)
 	}
@@ -102,9 +139,12 @@ func (b *Bridge) ProbeGPU() (string, error) {
 
 // SubmitBatch dispatches a coarse-grained batch command buffer across the purego FFI boundary.
 func (b *Bridge) SubmitBatch(cmd []byte) error {
+	if b == nil {
+		return ErrNotLoaded
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 {
+	if b.handle == 0 || b.funcs.submitBatch == nil {
 		return ErrNotLoaded
 	}
 	var ptr *byte
@@ -112,6 +152,7 @@ func (b *Bridge) SubmitBatch(cmd []byte) error {
 		ptr = &cmd[0]
 	}
 	rc := b.funcs.submitBatch(ptr, uintptr(len(cmd)))
+	runtime.KeepAlive(cmd)
 	if rc < 0 {
 		return fmt.Errorf("%w: voidcast_native_submit_batch returned %d", ErrNativeCallFailed, rc)
 	}
@@ -120,9 +161,12 @@ func (b *Bridge) SubmitBatch(cmd []byte) error {
 
 // Shutdown calls voidcast_native_shutdown().
 func (b *Bridge) Shutdown() error {
+	if b == nil {
+		return nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 {
+	if b.handle == 0 || b.funcs.shutdown == nil {
 		return nil
 	}
 	rc := b.funcs.shutdown()
@@ -144,7 +188,7 @@ func (b *Bridge) Close() error {
 		return nil
 	}
 	var firstErr error
-	if b.inited {
+	if b.inited && b.funcs.shutdown != nil {
 		if rc := b.funcs.shutdown(); rc != 0 {
 			firstErr = fmt.Errorf("%w: voidcast_native_shutdown returned %d", ErrNativeCallFailed, rc)
 		}
@@ -154,5 +198,6 @@ func (b *Bridge) Close() error {
 		firstErr = err
 	}
 	b.handle = 0
+	b.funcs = nativeFuncs{}
 	return firstErr
 }

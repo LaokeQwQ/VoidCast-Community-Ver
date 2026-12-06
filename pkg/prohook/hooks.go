@@ -157,9 +157,14 @@ func CheckOutputSpec(p CapabilityProvider, outputCount int, width, height, hz ui
 	if p == nil {
 		p = NewCEProvider()
 	}
+	if outputCount < 0 {
+		return false
+	}
+	if outputCount > 0 && (width == 0 || height == 0 || hz == 0) {
+		return false
+	}
 	oc := p.OutputCap()
-	return outputCount >= 0 &&
-		outputCount <= oc.MaxLogicalOutputs() &&
+	return outputCount <= oc.MaxLogicalOutputs() &&
 		width <= oc.MaxWidth() &&
 		height <= oc.MaxHeight() &&
 		hz <= oc.MaxRefreshHz()

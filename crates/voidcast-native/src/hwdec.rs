@@ -142,14 +142,13 @@ impl HwDecSessionPool {
             evicted = Some(victim);
         }
 
-        let id = HwDecSessionId(self.next_id);
-        self.next_id += 1;
-        self.tick += 1;
+        let id = self.alloc_session_id();
+        let tick = self.next_tick();
         self.sessions.insert(
             id,
             SessionSlot {
                 config,
-                last_used_tick: self.tick,
+                last_used_tick: tick,
                 active_decode: false,
                 frames_decoded: 0,
             },
@@ -158,8 +157,7 @@ impl HwDecSessionPool {
     }
 
     pub fn set_busy(&mut self, id: HwDecSessionId, busy: bool) -> Result<(), HwDecError> {
-        self.tick += 1;
-        let tick = self.tick;
+        let tick = self.next_tick();
         let slot = self
             .sessions
             .get_mut(&id)
@@ -176,14 +174,13 @@ impl HwDecSessionPool {
         external_handle: u64,
         fence_value: u64,
     ) -> Result<ExternalTextureDesc, HwDecError> {
-        self.tick += 1;
-        let tick = self.tick;
+        let tick = self.next_tick();
         let slot = self
             .sessions
             .get_mut(&id)
             .ok_or(HwDecError::SessionNotFound(id))?;
         slot.last_used_tick = tick;
-        slot.frames_decoded += 1;
+        slot.frames_decoded = slot.frames_decoded.saturating_add(1);
         Ok(ExternalTextureDesc {
             kind: slot.config.backend.external_handle_kind(),
             flags: 0,
@@ -202,6 +199,43 @@ impl HwDecSessionPool {
             .remove(&id)
             .map(|_| ())
             .ok_or(HwDecError::SessionNotFound(id))
+    }
+
+    fn alloc_session_id(&mut self) -> HwDecSessionId {
+        loop {
+            let mut candidate = self.next_id;
+            if candidate == 0 {
+                candidate = 1;
+            }
+            self.next_id = candidate.wrapping_add(1);
+            if self.next_id == 0 {
+                self.next_id = 1;
+            }
+            let id = HwDecSessionId(candidate);
+            if !self.sessions.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        if let Some(next) = self.tick.checked_add(1) {
+            self.tick = next;
+            return next;
+        }
+        let mut ordered: Vec<(HwDecSessionId, u64)> = self
+            .sessions
+            .iter()
+            .map(|(&id, s)| (id, s.last_used_tick))
+            .collect();
+        ordered.sort_by_key(|&(_, t)| t);
+        for (idx, (id, _)) in ordered.into_iter().enumerate() {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.last_used_tick = (idx as u64) + 1;
+            }
+        }
+        self.tick = (self.sessions.len() as u64) + 1;
+        self.tick
     }
 }
 
@@ -238,5 +272,30 @@ mod tests {
         pool.set_busy(s3, true).unwrap();
         let err = pool.open_session(cfg).unwrap_err();
         assert!(matches!(err, HwDecError::AllSessionsBusy { max_sessions: 2 }));
+    }
+
+    #[test]
+    fn id_and_tick_wraparound_never_overwrite_active_sessions() {
+        let mut pool = HwDecSessionPool::new(2);
+        let cfg = HwDecSessionConfig {
+            codec_fourcc: *b"hevc",
+            width: 1920,
+            height: 1080,
+            backend: HwDecBackend::Nvdec,
+        };
+        let (s1, _) = pool.open_session(cfg).unwrap();
+        pool.set_busy(s1, true).unwrap();
+
+        // Force next_id and tick to wrap around right onto s1 (id=1).
+        pool.next_id = u64::MAX;
+        pool.tick = u64::MAX;
+        let (s_wrap1, _) = pool.open_session(cfg).unwrap();
+        assert_eq!(s_wrap1, HwDecSessionId(u64::MAX));
+        pool.close_session(s_wrap1).unwrap();
+
+        // Next allocation wraps past 0 and skips active s1 (id=1) -> gets id=2.
+        let (s_wrap2, _) = pool.open_session(cfg).unwrap();
+        assert_eq!(s_wrap2, HwDecSessionId(2));
+        assert_eq!(pool.active_count(), 2);
     }
 }

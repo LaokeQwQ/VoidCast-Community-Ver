@@ -202,7 +202,7 @@ impl VirtualOutput {
 
     /// Processes a swapchain/surface event without ever blocking or panicking on 0x0 resize.
     pub fn handle_surface_tick(&mut self, tick: SurfaceTick) -> OutputAction {
-        self.internal_clock_ticks += 1;
+        self.internal_clock_ticks = self.internal_clock_ticks.saturating_add(1);
 
         match tick {
             SurfaceTick::Success => match self.attachment {
@@ -267,7 +267,7 @@ impl VirtualOutput {
                 OutputAction::RunOffscreenVirtual
             }
             SurfaceTick::Timeout => {
-                self.timeout_count += 1;
+                self.timeout_count = self.timeout_count.saturating_add(1);
                 OutputAction::RetryNextVsync
             }
             SurfaceTick::Outdated { width, height } => {
@@ -320,7 +320,7 @@ impl VirtualOutput {
         }
 
         self.port_name = port_name.to_string();
-        self.reattach_count += 1;
+        self.reattach_count = self.reattach_count.saturating_add(1);
         self.attachment = OutputAttachment::Attached {
             width,
             height,
@@ -466,6 +466,38 @@ mod tests {
         assert_eq!(
             select_present_mode(OutputTargetPlatform::Linux, true),
             PresentMode::Mailbox
+        );
+    }
+
+    #[test]
+    fn zero_sized_constructor_and_reattach_guard() {
+        let mut out = VirtualOutput::new(
+            "EDID-ZERO",
+            "DP-3",
+            0,
+            1080,
+            OutputTargetPlatform::Windows,
+            true,
+        );
+        assert_eq!(
+            out.attachment(),
+            OutputAttachment::OffscreenVirtual {
+                reason: OffscreenReason::ZeroSizedSurface,
+                last_width: 0,
+                last_height: 1080,
+            }
+        );
+        assert_eq!(
+            out.handle_surface_tick(SurfaceTick::Success),
+            OutputAction::RunOffscreenVirtual
+        );
+        assert_eq!(
+            out.reattach_by_edid("EDID-ZERO", "DP-3", 0, 1080).unwrap_err(),
+            OutputError::ZeroSizedReattach
+        );
+        assert_eq!(
+            out.reattach_by_edid("EDID-ZERO", "DP-3", 1920, 0).unwrap_err(),
+            OutputError::ZeroSizedReattach
         );
     }
 }

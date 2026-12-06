@@ -98,8 +98,7 @@ impl VramPool {
 
     /// Marks an existing resource as recently used and associates it with the given GPU fence.
     pub fn touch(&mut self, id: ResourceId, in_flight_fence: u64) -> Result<(), VramPoolError> {
-        self.tick_counter += 1;
-        let tick = self.tick_counter;
+        let tick = self.next_tick();
         let entry = self
             .entries
             .get_mut(&id)
@@ -138,13 +137,13 @@ impl VramPool {
         }
 
         let evicted = self.evict_for(size_bytes)?;
-        self.tick_counter += 1;
+        let tick = self.next_tick();
         self.entries.insert(
             id,
             VramEntry {
                 size_bytes,
                 pinned,
-                last_used_tick: self.tick_counter,
+                last_used_tick: tick,
                 in_flight_fence,
             },
         );
@@ -158,11 +157,51 @@ impl VramPool {
             .entries
             .remove(&id)
             .ok_or(VramPoolError::ResourceNotFound(id))?;
-        self.used_bytes -= entry.size_bytes;
+        self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
         Ok(entry.size_bytes)
     }
 
+    fn next_tick(&mut self) -> u64 {
+        if let Some(next) = self.tick_counter.checked_add(1) {
+            self.tick_counter = next;
+            return next;
+        }
+        // Renormalize existing ticks to 1..=len so LRU ordering never wraps or panics.
+        let mut ordered: Vec<(ResourceId, u64)> = self
+            .entries
+            .iter()
+            .map(|(&id, e)| (id, e.last_used_tick))
+            .collect();
+        ordered.sort_by_key(|&(_, t)| t);
+        for (idx, (id, _)) in ordered.into_iter().enumerate() {
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.last_used_tick = (idx as u64) + 1;
+            }
+        }
+        self.tick_counter = (self.entries.len() as u64) + 1;
+        self.tick_counter
+    }
+
     fn evict_for(&mut self, needed: u64) -> Result<Vec<ResourceId>, VramPoolError> {
+        // Pre-flight feasibility check: never evict existing cached entries if even
+        // reclaiming ALL eligible entries cannot satisfy `needed`.
+        if (self.used_bytes as u128) + (needed as u128) > (self.budget_bytes as u128) {
+            let reclaimable: u128 = self
+                .entries
+                .values()
+                .filter(|e| !e.pinned && e.in_flight_fence <= self.completed_fence)
+                .map(|e| e.size_bytes as u128)
+                .sum();
+            let min_used = (self.used_bytes as u128).saturating_sub(reclaimable);
+            if min_used + (needed as u128) > (self.budget_bytes as u128) {
+                return Err(VramPoolError::BudgetExceeded {
+                    requested: needed,
+                    available: self.budget_bytes.saturating_sub(self.used_bytes),
+                    budget: self.budget_bytes,
+                });
+            }
+        }
+
         let mut evicted = Vec::new();
         while self.used_bytes.saturating_add(needed) > self.budget_bytes {
             let candidate = self
@@ -175,7 +214,7 @@ impl VramPool {
             match candidate {
                 Some(victim) => {
                     if let Some(entry) = self.entries.remove(&victim) {
-                        self.used_bytes -= entry.size_bytes;
+                        self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
                         evicted.push(victim);
                     }
                 }
@@ -230,5 +269,25 @@ mod tests {
         let evicted = pool.allocate(ResourceId(3), 30, false, 6).unwrap();
         assert_eq!(evicted, vec![ResourceId(2)]);
         assert_eq!(pool.used_bytes(), 80);
+    }
+
+    #[test]
+    fn doomed_allocation_does_not_evict_cached_resources_and_tick_overflow_preserves_lru() {
+        let mut pool = VramPool::new(100);
+        pool.allocate(ResourceId(1), 40, false, 1).unwrap();
+        pool.allocate(ResourceId(2), 40, false, 1).unwrap();
+        pool.advance_completed_fence(1);
+
+        // Request exceeding total budget must fail without wiping ResourceId(1) or ResourceId(2).
+        let err = pool.allocate(ResourceId(3), 120, false, 2).unwrap_err();
+        assert!(matches!(err, VramPoolError::BudgetExceeded { .. }));
+        assert_eq!(pool.entry_count(), 2);
+        assert_eq!(pool.used_bytes(), 80);
+
+        // Simulate tick_counter near u64::MAX and verify LRU ordering still works without panic.
+        pool.tick_counter = u64::MAX;
+        pool.touch(ResourceId(1), 1).unwrap();
+        let evicted = pool.allocate(ResourceId(4), 50, false, 2).unwrap();
+        assert_eq!(evicted, vec![ResourceId(2)]);
     }
 }

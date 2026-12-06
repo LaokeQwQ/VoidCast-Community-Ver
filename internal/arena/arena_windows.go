@@ -8,6 +8,9 @@ import (
 )
 
 func allocOSMemory(size uintptr) (rawAddr uintptr, alignedAddr uintptr, rawSize uintptr, err error) {
+	if size == 0 || size > ^uintptr(0)-PageAlignment {
+		return 0, 0, 0, ErrInvalidConfig
+	}
 	// VirtualAlloc with MEM_RESERVE|MEM_COMMIT guarantees 64KiB allocation granularity on Windows.
 	addr, err := windows.VirtualAlloc(0, size, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
 	if err != nil {

@@ -2,6 +2,9 @@ package arena
 
 import (
 	"errors"
+	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -134,5 +137,103 @@ func BenchmarkSlabArenaAcquireReleaseFence(b *testing.B) {
 		}
 		a.CompleteFence(fence)
 		fence++
+	}
+}
+
+func TestSlabArenaConfigBoundsAndDoubleReleaseGuards(t *testing.T) {
+	for _, tc := range []struct {
+		count uint32
+		bytes uint64
+	}{
+		{0, 64 * 1024},
+		{MaxSlots + 1, 64 * 1024},
+		{1, 0},
+		{1, math.MaxUint64},
+		{1, math.MaxUint64 - 1024},
+		{MaxSlots, uint64(maxInt) / 2},
+	} {
+		if _, err := NewSlabArena(tc.count, tc.bytes); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("NewSlabArena(%d, %d) = %v, want ErrInvalidConfig", tc.count, tc.bytes, err)
+		}
+	}
+
+	a, err := NewSlabArena(2, 64*1024)
+	if err != nil {
+		t.Fatalf("NewSlabArena failed: %v", err)
+	}
+	defer a.Close()
+
+	id, err := a.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if err := a.Release(id); err != nil {
+		t.Fatalf("first Release failed: %v", err)
+	}
+	// Double release must fail cleanly and never underflow refCount.
+	if err := a.Release(id); !errors.Is(err, ErrSlotNotActive) {
+		t.Fatalf("second Release = %v, want ErrSlotNotActive", err)
+	}
+	if rc, err := a.RefCount(id); err != nil || rc != 0 {
+		t.Fatalf("RefCount after double release = (%d, %v), want (0, nil)", rc, err)
+	}
+	if err := a.Retain(id); !errors.Is(err, ErrSlotNotActive) {
+		t.Fatalf("Retain free slot = %v, want ErrSlotNotActive", err)
+	}
+	if _, err := a.SlotAddr(MaxSlots); !errors.Is(err, ErrInvalidSlot) {
+		t.Fatalf("out-of-bounds SlotAddr = %v, want ErrInvalidSlot", err)
+	}
+	if _, err := a.Bytes(InvalidSlot); !errors.Is(err, ErrInvalidSlot) {
+		t.Fatalf("InvalidSlot Bytes = %v, want ErrInvalidSlot", err)
+	}
+}
+
+func TestSlabArenaConcurrentDoubleReleaseAndClose(t *testing.T) {
+	a, err := NewSlabArena(4, 64*1024)
+	if err != nil {
+		t.Fatalf("NewSlabArena failed: %v", err)
+	}
+
+	id, err := a.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var okCount atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.Release(id); err == nil {
+				okCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 1 {
+		t.Fatalf("concurrent double-release succeeded %d times, want exactly 1", okCount.Load())
+	}
+	if rc, err := a.RefCount(id); err != nil || rc != 0 {
+		t.Fatalf("RefCount = (%d, %v), want (0, nil)", rc, err)
+	}
+
+	// Concurrent Close + Acquire/Bytes must not panic or race.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = a.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		if s, err := a.Acquire(); err == nil {
+			_, _ = a.Bytes(s)
+			_ = a.Release(s)
+		}
+	}()
+	wg.Wait()
+
+	if _, err := a.Acquire(); !errors.Is(err, ErrArenaClosed) {
+		t.Fatalf("Acquire after Close = %v, want ErrArenaClosed", err)
 	}
 }

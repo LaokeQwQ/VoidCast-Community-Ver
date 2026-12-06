@@ -20,6 +20,7 @@ const (
 var (
 	ErrInvalidPoolCapacity = errors.New("hwdec: pool capacity must be > 0")
 	ErrSessionClosed       = errors.New("hwdec: decoder pool is closed")
+	ErrInvalidSessionArgs  = errors.New("hwdec: clip key and dimensions must be non-empty")
 )
 
 // SessionDesc represents an open hardware decoder session metadata entry.
@@ -64,6 +65,12 @@ func NewLRUSessionPool(maxCap int, factory BackendFactory) (*LRUSessionPool, err
 // Acquire returns an existing cached session (promoting it to MRU) or opens a new one,
 // evicting the least recently used session if at capacity.
 func (p *LRUSessionPool) Acquire(clipKey string, width, height uint32) (SessionDesc, error) {
+	if p == nil {
+		return SessionDesc{}, ErrSessionClosed
+	}
+	if clipKey == "" || width == 0 || height == 0 {
+		return SessionDesc{}, ErrInvalidSessionArgs
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -85,7 +92,9 @@ func (p *LRUSessionPool) Acquire(clipKey string, width, height uint32) (SessionD
 		delete(p.items, evict.ClipKey)
 		p.evicted++
 		if p.factory != nil {
-			_ = p.factory.CloseSession(evict)
+			if err := p.factory.CloseSession(evict); err != nil {
+				return SessionDesc{}, err
+			}
 		}
 	}
 
@@ -107,6 +116,9 @@ func (p *LRUSessionPool) Acquire(clipKey string, width, height uint32) (SessionD
 
 // Len returns the current number of cached active sessions.
 func (p *LRUSessionPool) Len() int {
+	if p == nil {
+		return 0
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.ll.Len()
@@ -114,6 +126,9 @@ func (p *LRUSessionPool) Len() int {
 
 // EvictionCount returns how many sessions have been evicted by LRU policy.
 func (p *LRUSessionPool) EvictionCount() int {
+	if p == nil {
+		return 0
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.evicted
@@ -121,18 +136,24 @@ func (p *LRUSessionPool) EvictionCount() int {
 
 // Close closes all remaining active sessions cleanly.
 func (p *LRUSessionPool) Close() error {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil
 	}
 	p.closed = true
+	var errs []error
 	for elem := p.ll.Front(); elem != nil; elem = elem.Next() {
 		if p.factory != nil {
-			_ = p.factory.CloseSession(elem.Value.(SessionDesc))
+			if err := p.factory.CloseSession(elem.Value.(SessionDesc)); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	p.ll.Init()
 	clear(p.items)
-	return nil
+	return errors.Join(errs...)
 }

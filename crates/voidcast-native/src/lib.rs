@@ -165,7 +165,7 @@ pub fn probe_gpu_json() -> Option<String> {
 /// Returns the fixed C-ABI version (`0x0001_0000`).
 #[unsafe(no_mangle)]
 pub extern "C" fn voidcast_abi_version() -> u32 {
-    VOIDCAST_ABI_VERSION
+    std::panic::catch_unwind(|| VOIDCAST_ABI_VERSION).unwrap_or(0)
 }
 
 /// Initializes the native runtime and VRAM budget manager. Returns `0` on success.
@@ -187,15 +187,19 @@ pub extern "C" fn voidcast_native_init() -> i32 {
 
 /// Probes the active high-performance `wgpu` adapter and writes UTF-8 JSON into `out_buf`.
 ///
-/// Returns the number of bytes written on success, `-1` if `out_buf` is null or too small,
-/// and `-2` if no compatible GPU adapter is found.
+/// Returns the number of bytes written on success, `-1` if `out_buf` is null, zero-length, or
+/// too small for the JSON payload, `-2` if no compatible GPU adapter is found, and `-99` on
+/// an unexpected internal panic.
+///
+/// # Safety
+/// If `out_buf` is non-null and `buf_len > 0`, the caller must guarantee `out_buf` points to
+/// at least `buf_len` writable bytes for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn voidcast_native_probe_gpu(out_buf: *mut u8, buf_len: usize) -> i32 {
-    if out_buf.is_null() || buf_len == 0 {
-        return -1;
-    }
-
+pub unsafe extern "C" fn voidcast_native_probe_gpu(out_buf: *mut u8, buf_len: usize) -> i32 {
     let res = std::panic::catch_unwind(|| {
+        if out_buf.is_null() || buf_len == 0 {
+            return -1i32;
+        }
         let Some(json) = probe_gpu_json() else {
             return -2i32;
         };
@@ -204,7 +208,7 @@ pub extern "C" fn voidcast_native_probe_gpu(out_buf: *mut u8, buf_len: usize) ->
             return -1i32;
         }
         // SAFETY: caller guarantees `out_buf` points to at least `buf_len` writable bytes,
-        // and we verified `bytes.len() <= buf_len`.
+        // and we verified `bytes.len() <= buf_len`. `bytes` is freshly heap-allocated so non-overlapping.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
         }
@@ -215,14 +219,18 @@ pub extern "C" fn voidcast_native_probe_gpu(out_buf: *mut u8, buf_len: usize) ->
 
 /// Submits a coarse-grained batch command buffer across the `purego` boundary (Redline R4).
 ///
-/// Returns `0` on success, `-1` on invalid pointer, `-3` if native runtime is not initialized.
+/// Returns `0` on success, `-1` on invalid pointer or `cmd_len > isize::MAX`, `-3` if native
+/// runtime is not initialized, and `-99` on an unexpected internal panic.
+///
+/// # Safety
+/// If `cmd_len > 0`, the caller must guarantee `cmd_ptr` is non-null and points to at least
+/// `cmd_len` readable bytes for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn voidcast_native_submit_batch(cmd_ptr: *const u8, cmd_len: usize) -> i32 {
-    if cmd_len > 0 && cmd_ptr.is_null() {
-        return -1;
-    }
-
+pub unsafe extern "C" fn voidcast_native_submit_batch(cmd_ptr: *const u8, cmd_len: usize) -> i32 {
     let res = std::panic::catch_unwind(|| {
+        if (cmd_len > 0 && cmd_ptr.is_null()) || cmd_len > isize::MAX as usize {
+            return -1i32;
+        }
         let mut guard = match runtime().lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -231,13 +239,14 @@ pub extern "C" fn voidcast_native_submit_batch(cmd_ptr: *const u8, cmd_len: usiz
             return -3i32;
         }
         if cmd_len > 0 {
-            // SAFETY: caller guarantees `cmd_ptr` points to `cmd_len` readable bytes.
+            // SAFETY: caller guarantees `cmd_ptr` points to `cmd_len` readable bytes,
+            // and we verified `!cmd_ptr.is_null()` and `cmd_len <= isize::MAX as usize`.
             let slice = unsafe { core::slice::from_raw_parts(cmd_ptr, cmd_len) };
             // Touch payload length & leading byte to validate slice accessibility.
             let _ = slice[0];
         }
-        guard.submitted_batches += 1;
-        guard.submitted_bytes += cmd_len as u64;
+        guard.submitted_batches = guard.submitted_batches.saturating_add(1);
+        guard.submitted_bytes = guard.submitted_bytes.saturating_add(cmd_len as u64);
         0i32
     });
     res.unwrap_or(-99)
@@ -269,31 +278,57 @@ mod tests {
         assert_eq!(voidcast_abi_version(), 0x0001_0000);
         assert_eq!(voidcast_native_init(), 0);
 
-        // Null and undersized buffer guard
-        assert_eq!(voidcast_native_probe_gpu(core::ptr::null_mut(), 256), -1);
+        // Null and zero-length buffer guards must return -1 BEFORE probing any GPU adapter.
         let mut tiny = [0u8; 4];
-        assert_eq!(voidcast_native_probe_gpu(tiny.as_mut_ptr(), tiny.len()), -1);
+        unsafe {
+            assert_eq!(voidcast_native_probe_gpu(core::ptr::null_mut(), 256), -1);
+            assert_eq!(voidcast_native_probe_gpu(tiny.as_mut_ptr(), 0), -1);
+        }
 
-        // Real wgpu adapter probe
+        // Real wgpu adapter probe: deterministic on both GPU hosts and headless GPU-less CI.
         let mut buf = [0u8; 2048];
-        let written = voidcast_native_probe_gpu(buf.as_mut_ptr(), buf.len());
-        assert!(
-            written > 0,
-            "expected real wgpu adapter JSON, got error code {}",
-            written
-        );
-        let json = std::str::from_utf8(&buf[..written as usize]).unwrap();
-        assert!(json.contains("\"abi\":\"1.0.0\""));
-        assert!(json.contains("\"name\":"));
-        assert!(json.contains("\"backend\":"));
+        let written = unsafe { voidcast_native_probe_gpu(buf.as_mut_ptr(), buf.len()) };
+        if written > 0 {
+            let json = std::str::from_utf8(&buf[..written as usize]).unwrap();
+            assert!(json.contains("\"abi\":\"1.0.0\""));
+            assert!(json.contains("\"name\":"));
+            assert!(json.contains("\"backend\":"));
+            assert!(json.contains("\"vendor_id\":"));
+            assert!(json.contains("\"device_id\":"));
+            assert!(json.contains("\"device_type\":"));
+            // When an adapter is present, an undersized non-empty buffer must return -1.
+            assert_eq!(
+                unsafe { voidcast_native_probe_gpu(tiny.as_mut_ptr(), tiny.len()) },
+                -1
+            );
+        } else {
+            assert_eq!(
+                written, -2,
+                "without an adapter, probe must return exactly -2, got {}",
+                written
+            );
+            assert!(
+                probe_gpu_json().is_none(),
+                "probe_gpu_json() returned Some while FFI returned -2"
+            );
+        }
 
-        // Batch submission
+        // Batch submission & bounds guards
         let batch = [1u8, 2, 3, 4];
-        assert_eq!(voidcast_native_submit_batch(batch.as_ptr(), batch.len()), 0);
-        assert_eq!(voidcast_native_submit_batch(core::ptr::null(), 0), 0);
-        assert_eq!(voidcast_native_submit_batch(core::ptr::null(), 8), -1);
+        unsafe {
+            assert_eq!(voidcast_native_submit_batch(batch.as_ptr(), batch.len()), 0);
+            assert_eq!(voidcast_native_submit_batch(core::ptr::null(), 0), 0);
+            assert_eq!(voidcast_native_submit_batch(core::ptr::null(), 8), -1);
+            assert_eq!(
+                voidcast_native_submit_batch(batch.as_ptr(), (isize::MAX as usize) + 1),
+                -1
+            );
+        }
 
         assert_eq!(voidcast_native_shutdown(), 0);
-        assert_eq!(voidcast_native_submit_batch(batch.as_ptr(), batch.len()), -3);
+        assert_eq!(
+            unsafe { voidcast_native_submit_batch(batch.as_ptr(), batch.len()) },
+            -3
+        );
     }
 }

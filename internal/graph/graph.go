@@ -24,10 +24,11 @@ const (
 )
 
 var (
-	ErrGraphFull     = errors.New("graph: node capacity exceeded")
-	ErrInvalidNode   = errors.New("graph: invalid node id")
-	ErrTooManyInputs = errors.New("graph: node input limit exceeded")
-	ErrCycleDetected = errors.New("graph: cycle detected")
+	ErrGraphFull       = errors.New("graph: node capacity exceeded")
+	ErrInvalidNode     = errors.New("graph: invalid node id")
+	ErrInvalidNodeKind = errors.New("graph: invalid node kind")
+	ErrTooManyInputs   = errors.New("graph: node input limit exceeded")
+	ErrCycleDetected   = errors.New("graph: cycle detected")
 )
 
 // Node is a pointer-free (noscan) value descriptor for a single render graph node.
@@ -65,11 +66,22 @@ type RenderGraph struct {
 
 // Reset initializes a RenderGraph to an empty state without allocations.
 func (g *RenderGraph) Reset() {
+	if g == nil {
+		return
+	}
 	*g = RenderGraph{OutputNode: InvalidNode}
 }
 
 // AddNode allocates the next node slot in the fixed table and marks it dirty.
 func (g *RenderGraph) AddNode(kind NodeKind) (NodeID, error) {
+	if g == nil {
+		return InvalidNode, ErrInvalidNode
+	}
+	switch kind {
+	case NodeTOP, NodeCHOP, NodeCompute:
+	default:
+		return InvalidNode, ErrInvalidNodeKind
+	}
 	if g.NodeCount >= MaxNodes {
 		return InvalidNode, ErrGraphFull
 	}
@@ -86,6 +98,9 @@ func (g *RenderGraph) AddNode(kind NodeKind) (NodeID, error) {
 
 // Connect wires src -> dst (dst pulls from src) and marks dst dirty.
 func (g *RenderGraph) Connect(src, dst NodeID) error {
+	if g == nil {
+		return ErrInvalidNode
+	}
 	if src >= g.NodeCount || dst >= g.NodeCount || g.Nodes[src].Active == 0 || g.Nodes[dst].Active == 0 {
 		return ErrInvalidNode
 	}
@@ -109,6 +124,9 @@ func (g *RenderGraph) Connect(src, dst NodeID) error {
 
 // SetOutput designates the root sink pulled each frame.
 func (g *RenderGraph) SetOutput(id NodeID) error {
+	if g == nil {
+		return ErrInvalidNode
+	}
 	if id != InvalidNode && (id >= g.NodeCount || g.Nodes[id].Active == 0) {
 		return ErrInvalidNode
 	}
@@ -118,6 +136,9 @@ func (g *RenderGraph) SetOutput(id NodeID) error {
 
 // MarkDirty marks a node as needing re-cook on the next pull evaluation.
 func (g *RenderGraph) MarkDirty(id NodeID) error {
+	if g == nil {
+		return ErrInvalidNode
+	}
 	if id >= g.NodeCount || g.Nodes[id].Active == 0 {
 		return ErrInvalidNode
 	}
@@ -128,6 +149,14 @@ func (g *RenderGraph) MarkDirty(id NodeID) error {
 // Evaluate pulls from OutputNode using iterative post-order DFS and generation stamping.
 // Only nodes reachable from OutputNode that are dirty or have a dirty/newer upstream cook.
 func (g *RenderGraph) Evaluate() (CookStats, error) {
+	if g == nil {
+		return CookStats{}, ErrInvalidNode
+	}
+	if g.FrameGen == ^uint64(0) {
+		g.visitGen = [MaxNodes]uint64{}
+		g.inStackGen = [MaxNodes]uint64{}
+		g.FrameGen = 0
+	}
 	g.FrameGen++
 	gen := g.FrameGen
 	if g.OutputNode == InvalidNode || g.OutputNode >= g.NodeCount || g.Nodes[g.OutputNode].Active == 0 {
@@ -152,8 +181,16 @@ func (g *RenderGraph) Evaluate() (CookStats, error) {
 		if childIdx < n.InputCount {
 			g.stackChild[top] = childIdx + 1
 			inID := n.Inputs[childIdx]
+			if inID >= g.NodeCount || g.Nodes[inID].Active == 0 {
+				for i := 0; i < sp; i++ {
+					g.inStackGen[g.stackID[i]] = 0
+				}
+				return stats, ErrInvalidNode
+			}
 			if g.inStackGen[inID] == gen {
-				g.inStackGen[id] = 0
+				for i := 0; i < sp; i++ {
+					g.inStackGen[g.stackID[i]] = 0
+				}
 				return stats, ErrCycleDetected
 			}
 			if g.visitGen[inID] != gen {

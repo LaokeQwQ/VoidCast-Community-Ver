@@ -11,6 +11,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # gpui-component >= 0.6.0 (including >= 0.12.0) switched from gpui 0.2.2 to gpui-pre;
+      # gpui-pre-macros v0.3.15 requires unstable `trim_prefix_suffix` on Rust 1.95.0.
+      # Keep 0.5.x and real security updates active while preventing broken nightly PRs.
+      - dependency-name: "gpui-component"
+        versions: [">= 0.6.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

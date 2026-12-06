@@ -15,12 +15,36 @@ func openNativeLibrary(path string) (uintptr, nativeFuncs, error) {
 	}
 
 	var fns nativeFuncs
-	purego.RegisterLibFunc(&fns.abiVersion, handle, "voidcast_abi_version")
-	purego.RegisterLibFunc(&fns.nativeInit, handle, "voidcast_native_init")
-	purego.RegisterLibFunc(&fns.probeGPU, handle, "voidcast_native_probe_gpu")
-	purego.RegisterLibFunc(&fns.submitBatch, handle, "voidcast_native_submit_batch")
-	purego.RegisterLibFunc(&fns.shutdown, handle, "voidcast_native_shutdown")
+	if err := registerUnixProc(handle, "voidcast_abi_version", &fns.abiVersion); err != nil {
+		_ = purego.Dlclose(handle)
+		return 0, nativeFuncs{}, err
+	}
+	if err := registerUnixProc(handle, "voidcast_native_init", &fns.nativeInit); err != nil {
+		_ = purego.Dlclose(handle)
+		return 0, nativeFuncs{}, err
+	}
+	if err := registerUnixProc(handle, "voidcast_native_probe_gpu", &fns.probeGPU); err != nil {
+		_ = purego.Dlclose(handle)
+		return 0, nativeFuncs{}, err
+	}
+	if err := registerUnixProc(handle, "voidcast_native_submit_batch", &fns.submitBatch); err != nil {
+		_ = purego.Dlclose(handle)
+		return 0, nativeFuncs{}, err
+	}
+	if err := registerUnixProc(handle, "voidcast_native_shutdown", &fns.shutdown); err != nil {
+		_ = purego.Dlclose(handle)
+		return 0, nativeFuncs{}, err
+	}
 	return handle, fns, nil
+}
+
+func registerUnixProc(handle uintptr, symbol string, fnPtr any) error {
+	sym, err := purego.Dlsym(handle, symbol)
+	if err != nil {
+		return fmt.Errorf("nativebridge: Dlsym(%q): %w", symbol, err)
+	}
+	purego.RegisterFunc(fnPtr, sym)
+	return nil
 }
 
 func closeNativeLibrary(handle uintptr) error {

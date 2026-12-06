@@ -103,6 +103,24 @@ fn run_self_test() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_title_arg(args: &[String]) -> String {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--title=") {
+            if !val.is_empty() {
+                return val.to_string();
+            }
+        } else if arg == "--title" {
+            if let Some(val) = iter.next() {
+                if !val.is_empty() {
+                    return val.clone();
+                }
+            }
+        }
+    }
+    "VoidCast Studio".to_string()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
@@ -115,21 +133,29 @@ fn main() -> ExitCode {
         };
     }
 
+    let demo_on_air = args.iter().any(|a| a == "--demo-on-air");
+    let window_title = parse_title_arg(&args);
+
     let theme = StudioTheme::dark_studio();
-    let ws = StudioWorkspace::new();
+    let mut ws = StudioWorkspace::new();
+    let _ = ws.clip_matrix.trigger_slot(0, 0);
+    if demo_on_air {
+        let _ = ws.enter_on_air();
+    }
 
     #[cfg(feature = "gpui-ui")]
     {
-        let bank = TelemetryBank::new();
-        gpui_app::launch_native_studio(theme, ws, bank);
-        return ExitCode::SUCCESS;
+        let bank = TelemetryBank::seeded_demo(demo_on_air);
+        gpui_app::launch_native_studio(theme, ws, bank, window_title);
+        ExitCode::SUCCESS
     }
 
     #[cfg(not(feature = "gpui-ui"))]
     {
         println!(
-            "VoidCast Studio ({:?}) core ready: {} virtualized clip slots, mode={:?}, primary={} (enable `--features gpui-ui` for native GPUI+gpui-component window)",
+            "VoidCast Studio ({:?}, title={}) core ready: {} virtualized clip slots, mode={:?}, primary={} (enable `--features gpui-ui` for native GPUI+gpui-component window)",
             theme.mode,
+            window_title,
             ws.clip_matrix.total_slots(),
             ws.mode,
             theme.palette.primary,

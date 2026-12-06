@@ -97,13 +97,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func runProbeNative(libPath string, stdout io.Writer) error {
+func runProbeNative(libPath string, stdout io.Writer) (err error) {
 	bridge, err := nativebridge.Load(libPath)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = bridge.Close()
+		if closeErr := bridge.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
 	}()
 
 	abiVer, err := bridge.ABIVersion()
@@ -124,7 +126,7 @@ func runProbeNative(libPath string, stdout io.Writer) error {
 	return nil
 }
 
-func runRedlineChecks(stdout io.Writer) error {
+func runRedlineChecks(stdout io.Writer) (err error) {
 	if unsafe.Sizeof(protocol.TelemetryFrame64{}) != 64 {
 		return fmt.Errorf("TelemetryFrame64 size = %d, want 64", unsafe.Sizeof(protocol.TelemetryFrame64{}))
 	}
@@ -136,7 +138,11 @@ func runRedlineChecks(stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer a.Close()
+	defer func() {
+		if closeErr := a.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	if a.BaseAddress()%arena.PageAlignment != 0 {
 		return fmt.Errorf("arena base address not 64KiB aligned")
 	}

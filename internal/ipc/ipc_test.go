@@ -47,4 +47,15 @@ func TestControlSocketPath(t *testing.T) {
 	if !strings.HasSuffix(p, "voidcast-stage1.sock") {
 		t.Fatalf("unexpected socket path %q", p)
 	}
+	trav := ControlSocketPath("../../etc/passwd")
+	if strings.Contains(trav, "..") {
+		t.Fatalf("ControlSocketPath allowed traversal: %q", trav)
+	}
+	if !strings.HasSuffix(trav, ".sock") {
+		t.Fatalf("unexpected sanitized socket path %q", trav)
+	}
+	empty := ControlSocketPath("///")
+	if !strings.HasSuffix(empty, "voidcast-default.sock") {
+		t.Fatalf("expected fallback default socket path, got %q", empty)
+	}
 }

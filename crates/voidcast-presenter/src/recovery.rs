@@ -31,9 +31,14 @@ impl Default for RecoveryConfig {
 
 impl RecoveryConfig {
     pub fn new(watchdog_threshold: u32, crossfade_duration_ms: f32) -> Self {
+        let clamped_duration = if crossfade_duration_ms.is_nan() {
+            DEFAULT_CROSSFADE_MS
+        } else {
+            crossfade_duration_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
+        };
         Self {
             watchdog_threshold: watchdog_threshold.max(1),
-            crossfade_duration_ms: crossfade_duration_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS),
+            crossfade_duration_ms: clamped_duration,
         }
     }
 }
@@ -74,9 +79,14 @@ pub enum PresentedOutput {
 }
 
 /// Canonical cubic smoothstep curve over `[0.0, 1.0]`.
+/// Non-finite inputs are handled safely (`NaN` / `-inf` -> `0.0`, `+inf` -> `1.0`).
 #[inline]
 pub fn smoothstep(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
+    let x = if t.is_nan() {
+        0.0
+    } else {
+        t.clamp(0.0, 1.0)
+    };
     x * x * (3.0 - 2.0 * x)
 }
 
@@ -149,13 +159,22 @@ impl RecoveryStateMachine {
                 duration_ms,
                 ..
             } => {
+                if !duration_ms.is_finite() || duration_ms <= 0.0 {
+                    self.state = PresenterState::Live { frame_seq };
+                    return PresentedOutput::Live { frame_seq };
+                }
+                let safe_elapsed = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+                    elapsed_ms.min(duration_ms)
+                } else {
+                    0.0
+                };
                 self.state = PresenterState::Crossfading {
                     from_seq,
                     to_seq: frame_seq,
-                    elapsed_ms,
+                    elapsed_ms: safe_elapsed,
                     duration_ms,
                 };
-                let blend = smoothstep(elapsed_ms / duration_ms);
+                let blend = smoothstep(safe_elapsed / duration_ms);
                 PresentedOutput::Crossfade {
                     from_seq,
                     to_seq: frame_seq,
@@ -207,7 +226,11 @@ impl RecoveryStateMachine {
 
     /// Advances the recovery crossfade timer by `dt_ms` milliseconds and emits the current frame output.
     pub fn tick(&mut self, dt_ms: f32) -> PresentedOutput {
-        let step = dt_ms.max(0.0);
+        let step = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            0.0
+        };
         match self.state {
             PresenterState::Crossfading {
                 from_seq,
@@ -215,7 +238,16 @@ impl RecoveryStateMachine {
                 elapsed_ms,
                 duration_ms,
             } => {
-                let next_elapsed = (elapsed_ms + step).min(duration_ms);
+                if !duration_ms.is_finite() || duration_ms <= 0.0 {
+                    self.state = PresenterState::Live { frame_seq: to_seq };
+                    return PresentedOutput::Live { frame_seq: to_seq };
+                }
+                let safe_elapsed = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+                    elapsed_ms
+                } else {
+                    0.0
+                };
+                let next_elapsed = (safe_elapsed + step).min(duration_ms);
                 let blend = smoothstep(next_elapsed / duration_ms);
                 if next_elapsed >= duration_ms {
                     self.state = PresenterState::Live { frame_seq: to_seq };
@@ -358,5 +390,60 @@ mod tests {
         let high = RecoveryConfig::new(5, 2500.0);
         assert_eq!(high.watchdog_threshold, 5);
         assert_eq!(high.crossfade_duration_ms, 1000.0);
+
+        let nan_cfg = RecoveryConfig::new(2, f32::NAN);
+        assert_eq!(nan_cfg.watchdog_threshold, 2);
+        assert_eq!(nan_cfg.crossfade_duration_ms, DEFAULT_CROSSFADE_MS);
+
+        let inf_cfg = RecoveryConfig::new(2, f32::INFINITY);
+        assert_eq!(inf_cfg.crossfade_duration_ms, MAX_CROSSFADE_MS);
+
+        let neg_inf_cfg = RecoveryConfig::new(2, f32::NEG_INFINITY);
+        assert_eq!(neg_inf_cfg.crossfade_duration_ms, MIN_CROSSFADE_MS);
+    }
+
+    #[test]
+    fn non_finite_tick_and_zero_duration_never_stall_or_produce_nan() {
+        assert_eq!(smoothstep(f32::NAN), 0.0);
+        assert_eq!(smoothstep(f32::NEG_INFINITY), 0.0);
+        assert_eq!(smoothstep(f32::INFINITY), 1.0);
+
+        let mut sm = RecoveryStateMachine::new(RecoveryConfig::new(1, f32::NAN));
+        sm.on_frame_received(1);
+        assert!(matches!(
+            sm.on_heartbeat_miss(),
+            PresentedOutput::FreezeHold { frame_seq: 1, .. }
+        ));
+        let start = sm.on_frame_received(2);
+        assert_eq!(
+            start,
+            PresentedOutput::Crossfade {
+                from_seq: 1,
+                to_seq: 2,
+                blend: 0.0
+            }
+        );
+
+        // NaN and negative dt_ms must be ignored safely without producing NaN blend.
+        match sm.tick(f32::NAN) {
+            PresentedOutput::Crossfade { blend, .. } => assert!(blend.is_finite() && blend == 0.0),
+            other => panic!("expected finite Crossfade, got {:?}", other),
+        }
+        match sm.tick(-100.0) {
+            PresentedOutput::Crossfade { blend, .. } => assert!(blend.is_finite() && blend == 0.0),
+            other => panic!("expected finite Crossfade, got {:?}", other),
+        }
+
+        // Complete transition cleanly.
+        assert_eq!(sm.tick(500.0), PresentedOutput::Live { frame_seq: 2 });
+
+        // Force invalid internal duration_ms == 0.0 and confirm zero division is prevented.
+        sm.state = PresenterState::Crossfading {
+            from_seq: 2,
+            to_seq: 3,
+            elapsed_ms: 0.0,
+            duration_ms: 0.0,
+        };
+        assert_eq!(sm.tick(16.0), PresentedOutput::Live { frame_seq: 3 });
     }
 }

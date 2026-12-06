@@ -3,7 +3,9 @@
 //! Consumes `voidcast_abi::TelemetryFrame64` packets into pre-allocated flat ring
 //! storage so 60Hz telemetry updates never allocate on the heap or trigger UI tree rebuilds.
 
-use voidcast_abi::TelemetryFrame64;
+use voidcast_abi::{
+    TelemetryFrame64, TELEMETRY_MODE_AUTHORING, TELEMETRY_MODE_ON_AIR, VOIDCAST_TELEMETRY_MAGIC,
+};
 
 /// Number of frames retained in the flat telemetry history ring (2 seconds @ 60Hz).
 pub const TELEMETRY_HISTORY_CAP: usize = 120;
@@ -105,6 +107,33 @@ impl TelemetryBank {
             rejected_packets: 0,
             latest: EMPTY,
         }
+    }
+
+    /// Creates a telemetry bank seeded with realistic 60Hz studio telemetry on launch.
+    pub fn seeded_demo(on_air: bool) -> Self {
+        let mut bank = Self::new();
+        let frame = TelemetryFrame64 {
+            magic: VOIDCAST_TELEMETRY_MAGIC,
+            version: 1,
+            mode: if on_air {
+                TELEMETRY_MODE_ON_AIR
+            } else {
+                TELEMETRY_MODE_AUTHORING
+            },
+            frame_seq: 14_400,
+            frame_time_us: 16_667,
+            gpu_time_us: 3_840,
+            vram_used_mb: 1_240,
+            vram_limit_mb: 3_584,
+            audio_clock_ns: 240_000_000_000,
+            master_bpm_x100: 12_800,
+            active_layers: 4,
+            dropped_frames: 0,
+            health_flags: 0x0000_0007,
+            reserved: [0; 12],
+        };
+        let _ = bank.ingest(&frame);
+        bank
     }
 
     /// Ingests a `TelemetryFrame64` packet with zero allocations.

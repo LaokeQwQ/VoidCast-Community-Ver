@@ -80,6 +80,17 @@ func TestParseSectionHeaderShortAndLong(t *testing.T) {
 	if _, _, err := ParseSectionHeader([]byte{1, 0, 0}); !errors.Is(err, ErrTruncatedSection) {
 		t.Fatalf("expected ErrTruncatedSection, got %v", err)
 	}
+	if _, _, err := ParseSectionHeader([]byte{0, 0, 0, 0xAC, 1, 0, 0}); !errors.Is(err, ErrTruncatedSection) {
+		t.Fatalf("expected ErrTruncatedSection for 7-byte long header, got %v", err)
+	}
+	// Truncated 24-bit and 32-bit huge length headers must return ErrTruncatedSection, never panic.
+	if _, _, err := ParseSectionHeader([]byte{0xFF, 0xFF, 0xFF, 0xBB, 1, 2}); !errors.Is(err, ErrTruncatedSection) {
+		t.Fatalf("expected ErrTruncatedSection for truncated 24-bit payload, got %v", err)
+	}
+	hugeLong := []byte{0, 0, 0, 0xAC, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3}
+	if _, _, err := ParseSectionHeader(hugeLong); !errors.Is(err, ErrTruncatedSection) {
+		t.Fatalf("expected ErrTruncatedSection for huge 32-bit payload, got %v", err)
+	}
 	if _, _, err := ParseSectionHeader([]byte{1, 0, 0, 0xFF, 0}); !errors.Is(err, ErrUnsupportedType) {
 		t.Fatalf("expected ErrUnsupportedType, got %v", err)
 	}

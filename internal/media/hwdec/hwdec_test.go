@@ -1,6 +1,9 @@
 package hwdec
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 type mockFactory struct {
 	nextHandle uint64
@@ -53,5 +56,55 @@ func TestLRUSessionPoolEvictionAndPromotion(t *testing.T) {
 	}
 	if len(fac.closed) != 1 || fac.closed[0] != "clip-b.mp4" {
 		t.Fatalf("expected clip-b.mp4 evicted, got %v", fac.closed)
+	}
+}
+
+type failingCloseFactory struct {
+	closeErr error
+}
+
+func (f *failingCloseFactory) OpenSession(clipKey string, width, height uint32) (SessionDesc, error) {
+	return SessionDesc{ClipKey: clipKey, Width: width, Height: height, Handle: 1}, nil
+}
+
+func (f *failingCloseFactory) CloseSession(SessionDesc) error {
+	return f.closeErr
+}
+
+func TestLRUSessionPoolValidationAndCloseErrors(t *testing.T) {
+	if _, err := NewLRUSessionPool(0, nil); !errors.Is(err, ErrInvalidPoolCapacity) {
+		t.Fatalf("expected ErrInvalidPoolCapacity, got %v", err)
+	}
+
+	sentinel := errors.New("close failed")
+	pool, err := NewLRUSessionPool(1, &failingCloseFactory{closeErr: sentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Acquire("", 1920, 1080); !errors.Is(err, ErrInvalidSessionArgs) {
+		t.Fatalf("expected ErrInvalidSessionArgs for empty clipKey, got %v", err)
+	}
+	if _, err := pool.Acquire("clip.mp4", 0, 1080); !errors.Is(err, ErrInvalidSessionArgs) {
+		t.Fatalf("expected ErrInvalidSessionArgs for zero width, got %v", err)
+	}
+	if _, err := pool.Acquire("clip1.mp4", 1920, 1080); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Acquire("clip2.mp4", 1920, 1080); !errors.Is(err, sentinel) {
+		t.Fatalf("expected CloseSession error propagation on eviction, got %v", err)
+	}
+
+	pool2, err := NewLRUSessionPool(1, &failingCloseFactory{closeErr: sentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool2.Acquire("clip1.mp4", 1920, 1080); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool2.Close(); !errors.Is(err, sentinel) {
+		t.Fatalf("expected Close() to propagate CloseSession error, got %v", err)
+	}
+	if _, err := pool2.Acquire("clip2.mp4", 1920, 1080); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("expected ErrSessionClosed after Close, got %v", err)
 	}
 }

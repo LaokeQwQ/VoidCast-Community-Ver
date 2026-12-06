@@ -10,9 +10,9 @@ import (
 )
 
 func openNativeLibrary(path string) (uintptr, nativeFuncs, error) {
-	dll, err := windows.LoadLibrary(path)
+	dll, err := windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
 	if err != nil {
-		return 0, nativeFuncs{}, fmt.Errorf("nativebridge: LoadLibrary(%q): %w", path, err)
+		return 0, nativeFuncs{}, fmt.Errorf("nativebridge: LoadLibraryEx(%q): %w", path, err)
 	}
 
 	var fns nativeFuncs

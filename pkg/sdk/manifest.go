@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 )
 
@@ -88,6 +89,9 @@ func ParseManifest(data []byte) (Manifest, error) {
 // Validate checks manifest fields, kind, SHA-256 format, and enforces the
 // default zero-network and zero-filesystem permission policy.
 func (m *Manifest) Validate() error {
+	if m == nil {
+		return ErrInvalidManifest
+	}
 	if strings.TrimSpace(m.SchemaVersion) == "" ||
 		strings.TrimSpace(m.ID) == "" ||
 		strings.TrimSpace(m.Name) == "" ||
@@ -95,7 +99,10 @@ func (m *Manifest) Validate() error {
 		strings.TrimSpace(m.EntryPoint) == "" {
 		return ErrInvalidManifest
 	}
-	if strings.Contains(m.EntryPoint, "..") || strings.HasPrefix(m.EntryPoint, "/") || strings.HasPrefix(m.EntryPoint, "\\") {
+	if strings.ContainsRune(m.ID, 0) || strings.ContainsAny(m.ID, `/\`) || strings.Contains(m.ID, "..") {
+		return fmt.Errorf("%w: invalid plugin id", ErrInvalidManifest)
+	}
+	if !isSafeRelativeEntryPoint(m.EntryPoint) {
 		return fmt.Errorf("%w: entry_point must be relative without traversal", ErrInvalidManifest)
 	}
 	if !IsValidKind(m.Kind) {
@@ -110,6 +117,12 @@ func (m *Manifest) Validate() error {
 	if m.Permissions.AllowFilesystem || len(m.Permissions.AllowedPaths) > 0 {
 		return ErrFilesystemDenied
 	}
+	if m.Permissions.MaxWasmFuel > DefaultMaxWasmFuel {
+		return fmt.Errorf("%w: max_wasm_fuel exceeds ceiling %d", ErrInvalidManifest, DefaultMaxWasmFuel)
+	}
+	if m.Permissions.MaxMemoryBytes > DefaultMaxMemoryBytes {
+		return fmt.Errorf("%w: max_memory_bytes exceeds ceiling %d", ErrInvalidManifest, DefaultMaxMemoryBytes)
+	}
 	if m.Permissions.MaxWasmFuel == 0 {
 		m.Permissions.MaxWasmFuel = DefaultMaxWasmFuel
 	}
@@ -119,8 +132,33 @@ func (m *Manifest) Validate() error {
 	return nil
 }
 
+func isSafeRelativeEntryPoint(entry string) bool {
+	if strings.ContainsRune(entry, 0) ||
+		filepath.IsAbs(entry) ||
+		filepath.VolumeName(entry) != "" ||
+		hasDrivePrefix(entry) ||
+		strings.HasPrefix(entry, "/") ||
+		strings.HasPrefix(entry, `\`) {
+		return false
+	}
+	normalized := strings.ReplaceAll(entry, `\`, "/")
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDrivePrefix(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
+}
+
 // VerifyPayloadSHA256 checks payload bytes against m.SHA256 in constant time.
 func (m *Manifest) VerifyPayloadSHA256(payload []byte) error {
+	if m == nil {
+		return ErrInvalidManifest
+	}
 	if err := validateSHA256Hex(m.SHA256); err != nil {
 		return err
 	}
@@ -137,6 +175,12 @@ func (m *Manifest) VerifyPayloadSHA256(payload []byte) error {
 
 // VerifyReaderSHA256 streams an io.Reader and verifies its SHA-256 against m.SHA256.
 func (m *Manifest) VerifyReaderSHA256(r io.Reader) error {
+	if m == nil {
+		return ErrInvalidManifest
+	}
+	if r == nil {
+		return ErrInvalidManifest
+	}
 	if err := validateSHA256Hex(m.SHA256); err != nil {
 		return err
 	}

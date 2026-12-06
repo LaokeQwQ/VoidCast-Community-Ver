@@ -76,7 +76,10 @@ func NewManager() *Manager {
 
 // Apply sets GOGC and GOMEMLIMIT via runtime/debug and returns the previous values.
 func (m *Manager) Apply(p Profile) (AppliedSnapshot, error) {
-	if p.MemoryLimit <= 0 {
+	if m == nil {
+		return AppliedSnapshot{}, ErrInvalidProfile
+	}
+	if (p.Mode != ModeAuthoring && p.Mode != ModeOnAir) || p.GOGC < -1 || p.MemoryLimit <= 0 {
 		return AppliedSnapshot{}, ErrInvalidProfile
 	}
 	m.mu.Lock()
@@ -104,6 +107,9 @@ func (m *Manager) SwitchToOnAir(memLimitBytes int64) (AppliedSnapshot, error) {
 
 // Current returns the last applied Profile.
 func (m *Manager) Current() Profile {
+	if m == nil {
+		return Profile{}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.current

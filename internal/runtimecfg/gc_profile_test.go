@@ -57,4 +57,10 @@ func TestGCProfileSwitching(t *testing.T) {
 	if _, err := mgr.Apply(Profile{Mode: ModeOnAir, GOGC: -1, MemoryLimit: 0}); !errors.Is(err, ErrInvalidProfile) {
 		t.Fatalf("expected ErrInvalidProfile for zero MemoryLimit, got %v", err)
 	}
+	if _, err := mgr.Apply(Profile{Mode: ModeOnAir, GOGC: -2, MemoryLimit: 64 << 20}); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile for GOGC < -1, got %v", err)
+	}
+	if _, err := mgr.Apply(Profile{Mode: Mode(99), GOGC: 100, MemoryLimit: 64 << 20}); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile for invalid Mode, got %v", err)
+	}
 }

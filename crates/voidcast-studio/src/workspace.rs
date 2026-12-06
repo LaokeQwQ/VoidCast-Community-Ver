@@ -610,6 +610,9 @@ impl StudioWorkspace {
     pub fn add_clip_layer(&mut self) -> Result<u16, StudioError> {
         self.require_authoring("add_clip_layer")?;
         let next_layer = self.clip_matrix.layers;
+        let new_layers = next_layer
+            .checked_add(1)
+            .ok_or(StudioError::OutOfBounds("layer_limit"))?;
         for col in 0..self.clip_matrix.columns {
             let id = u32::from(next_layer) * u32::from(self.clip_matrix.columns) + u32::from(col);
             self.clip_matrix.slots.push(ClipSlot {
@@ -621,7 +624,7 @@ impl StudioWorkspace {
                 active: false,
             });
         }
-        self.clip_matrix.layers += 1;
+        self.clip_matrix.layers = new_layers;
         self.clip_matrix.active_slot_per_layer.push(None);
         self.clip_matrix.layer_opacity.push(1.0);
         Ok(self.clip_matrix.layers)
@@ -630,7 +633,8 @@ impl StudioWorkspace {
     /// Adds an output projection slice (blocked in On-Air).
     pub fn add_output_slice(&mut self, width_px: f32, height_px: f32) -> Result<u16, StudioError> {
         self.require_authoring("add_output_slice")?;
-        let id = self.slices.len() as u16;
+        let id = u16::try_from(self.slices.len())
+            .map_err(|_| StudioError::OutOfBounds("slice_limit"))?;
         self.slices.push(OutputSlice {
             id,
             offset_x_px: 0.0,

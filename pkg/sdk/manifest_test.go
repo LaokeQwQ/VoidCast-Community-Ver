@@ -84,6 +84,24 @@ func TestManifestRejectsPermissionsAndBadDigest(t *testing.T) {
 		t.Fatalf("expected ErrInvalidManifest for path traversal, got %v", err)
 	}
 
+	driveTraversal := base
+	driveTraversal.EntryPoint = "C:escape.wasm"
+	if err := driveTraversal.Validate(); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for drive-relative path, got %v", err)
+	}
+
+	excessFuel := base
+	excessFuel.Permissions.MaxWasmFuel = DefaultMaxWasmFuel + 1
+	if err := excessFuel.Validate(); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for excessive fuel, got %v", err)
+	}
+
+	excessMem := base
+	excessMem.Permissions.MaxMemoryBytes = DefaultMaxMemoryBytes + 1
+	if err := excessMem.Validate(); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for excessive memory, got %v", err)
+	}
+
 	if err := base.VerifyPayloadSHA256([]byte("tampered")); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
 	}

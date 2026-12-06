@@ -40,6 +40,9 @@ func TestCEProviderLimitsAndNoops(t *testing.T) {
 	if CheckOutputSpec(p, 1, 3840, 2160, 120) {
 		t.Fatal("CheckOutputSpec allowed 120Hz output on CE")
 	}
+	if CheckOutputSpec(p, 1, 0, 2160, 60) || CheckOutputSpec(p, 1, 3840, 0, 60) || CheckOutputSpec(p, 1, 3840, 2160, 0) {
+		t.Fatal("CheckOutputSpec allowed zero width/height/hz for active output")
+	}
 
 	if p.ClusterSync().Enabled() || p.ClusterSync().Role() != "standalone" || !p.ClusterSync().Healthy() {
 		t.Fatal("unexpected ClusterSync state on CE")

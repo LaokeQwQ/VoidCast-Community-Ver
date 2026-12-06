@@ -37,6 +37,20 @@ Live visual operators, touring VJs, and theater systems integrators have long be
 
 ---
 
+## Interface Preview
+
+Captured directly from the live native GPU **`voidcast-studio`** window (`GPUI 0.2.2` + `gpui-component 0.5.1` on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium).
+
+### Authoring Mode (ShadCN Dark Studio)
+
+![VoidCast Studio Authoring Mode](./assets/screenshots/voidcast-studio-authoring.png)
+
+### On-Air Mode (Pre-Flight Verified, Topology Locked, `>=48px` Hit Targets)
+
+![VoidCast Studio On-Air Locked Mode](./assets/screenshots/voidcast-studio-onair.png)
+
+---
+
 ## Architecture & The 12 Redlines
 
 VoidCast isolates stage presentation, engine orchestration, and UI rendering behind strict cross-process boundaries:

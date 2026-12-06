@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 )
 
@@ -105,11 +106,30 @@ func DecodeShmRingHeader(src []byte) (ShmRingHeader, error) {
 
 // ControlSocketPath returns the platform-appropriate AF_UNIX control-plane socket path.
 func ControlSocketPath(instance string) string {
-	if instance == "" {
-		instance = "default"
-	}
+	safe := sanitizeInstanceName(instance)
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" && runtime.GOOS == "linux" {
-		return filepath.Join(dir, "voidcast-"+instance+".sock")
+		return filepath.Join(dir, "voidcast-"+safe+".sock")
 	}
-	return filepath.Join(os.TempDir(), "voidcast-"+instance+".sock")
+	return filepath.Join(os.TempDir(), "voidcast-"+safe+".sock")
+}
+
+func sanitizeInstanceName(instance string) string {
+	if instance == "" {
+		return "default"
+	}
+	var b strings.Builder
+	b.Grow(len(instance))
+	for i := 0; i < len(instance); i++ {
+		c := instance[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "default"
+	}
+	return out
 }

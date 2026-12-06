@@ -102,6 +102,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95.0"
+          components: clippy
+
+      - name: Run Rust Workspace Clippy (Zero Warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust Workspace Tests (R1, R2, R5, R6, R9)
         run: cargo test --workspace

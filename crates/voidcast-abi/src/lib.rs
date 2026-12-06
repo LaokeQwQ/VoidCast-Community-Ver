@@ -168,21 +168,49 @@ impl ShmRingHeader {
             && self.slot_count > 0
     }
 
-    /// Returns the total byte size required for one frame slot.
+    /// Returns the total byte size required for one frame slot (saturating on overflow).
     #[inline]
     pub const fn slot_byte_len(&self) -> usize {
         (self.stride as usize).saturating_mul(self.height as usize)
     }
 
+    /// Checked byte size required for one frame slot, returning `None` on overflow.
+    #[inline]
+    pub const fn checked_slot_byte_len(&self) -> Option<usize> {
+        (self.stride as usize).checked_mul(self.height as usize)
+    }
+
+    /// Checked total byte size of the SHM ring (`size_of::<ShmRingHeader>() + slot_count * slot_byte_len`),
+    /// returning `None` if dimensions or slot counts overflow `usize` / `isize::MAX`.
+    #[inline]
+    pub const fn checked_ring_byte_len(&self) -> Option<usize> {
+        if !self.is_valid() {
+            return None;
+        }
+        let Some(slot_bytes) = self.checked_slot_byte_len() else {
+            return None;
+        };
+        let Some(slots_total) = (self.slot_count as usize).checked_mul(slot_bytes) else {
+            return None;
+        };
+        let Some(total) = size_of::<Self>().checked_add(slots_total) else {
+            return None;
+        };
+        if total > isize::MAX as usize {
+            return None;
+        }
+        Some(total)
+    }
+
     /// Atomically loads `write_seq` from an aligned shared-memory `ShmRingHeader` pointer.
     ///
     /// # Safety
-    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid readable memory
-    /// for the duration of the call.
+    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid readable
+    /// shared/atomic memory with no overlapping `&mut ShmRingHeader` or non-atomic writes.
     #[inline]
     pub unsafe fn atomic_load_write_seq(hdr: *const Self) -> u64 {
         unsafe {
-            let seq_ptr = core::ptr::addr_of!((*hdr).write_seq) as *mut u64;
+            let seq_ptr = core::ptr::addr_of!((*hdr).write_seq).cast_mut();
             AtomicU64::from_ptr(seq_ptr).load(Ordering::Acquire)
         }
     }
@@ -190,8 +218,8 @@ impl ShmRingHeader {
     /// Atomically stores `write_seq` into an aligned shared-memory `ShmRingHeader` pointer.
     ///
     /// # Safety
-    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid writable memory
-    /// for the duration of the call.
+    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid writable
+    /// memory with no overlapping `&ShmRingHeader` or `&mut ShmRingHeader` references.
     #[inline]
     pub unsafe fn atomic_store_write_seq(hdr: *mut Self, seq: u64) {
         unsafe {
@@ -203,12 +231,12 @@ impl ShmRingHeader {
     /// Atomically loads `active_slot` from an aligned shared-memory `ShmRingHeader` pointer.
     ///
     /// # Safety
-    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid readable memory
-    /// for the duration of the call.
+    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid readable
+    /// shared/atomic memory with no overlapping `&mut ShmRingHeader` or non-atomic writes.
     #[inline]
     pub unsafe fn atomic_load_active_slot(hdr: *const Self) -> u32 {
         unsafe {
-            let slot_ptr = core::ptr::addr_of!((*hdr).active_slot) as *mut u32;
+            let slot_ptr = core::ptr::addr_of!((*hdr).active_slot).cast_mut();
             AtomicU32::from_ptr(slot_ptr).load(Ordering::Acquire)
         }
     }
@@ -216,8 +244,8 @@ impl ShmRingHeader {
     /// Atomically stores `active_slot` into an aligned shared-memory `ShmRingHeader` pointer.
     ///
     /// # Safety
-    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid writable memory
-    /// for the duration of the call.
+    /// `hdr` must be non-null, properly aligned for `ShmRingHeader`, and point to valid writable
+    /// memory with no overlapping `&ShmRingHeader` or `&mut ShmRingHeader` references.
     #[inline]
     pub unsafe fn atomic_store_active_slot(hdr: *mut Self, slot: u32) {
         unsafe {
@@ -234,6 +262,19 @@ pub enum ExternalHandleKind {
     WinNtHandle = 1,
     LinuxDmaBufFd = 2,
     MacIoSurfaceId = 3,
+}
+
+impl ExternalHandleKind {
+    /// Safely decodes a raw `u32` discriminant without assuming validity.
+    #[inline]
+    pub const fn try_from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::WinNtHandle),
+            2 => Some(Self::LinuxDmaBufFd),
+            3 => Some(Self::MacIoSurfaceId),
+            _ => None,
+        }
+    }
 }
 
 /// Cross-process zero-copy GPU texture descriptor exchanged between `voidcast-native` and `voidcast-presenter`.
@@ -366,13 +407,30 @@ mod tests {
             ..Default::default()
         };
         assert!(hdr.is_valid());
-        assert_eq!(hdr.slot_byte_len(), 1920 * 1080 * 4);
+        assert_eq!(hdr.slot_byte_len(), 1920 * 4 * 1080);
+        assert_eq!(hdr.checked_slot_byte_len(), Some(1920 * 4 * 1080));
+        assert_eq!(hdr.checked_ring_byte_len(), Some(64 + 3 * 1920 * 4 * 1080));
 
+        // Raw pointer provenance without overlapping shared `&hdr` / `&mut hdr` references.
+        let hdr_ptr = core::ptr::addr_of_mut!(hdr);
         unsafe {
-            ShmRingHeader::atomic_store_active_slot(&mut hdr, 2);
-            ShmRingHeader::atomic_store_write_seq(&mut hdr, 99);
-            assert_eq!(ShmRingHeader::atomic_load_active_slot(&hdr), 2);
-            assert_eq!(ShmRingHeader::atomic_load_write_seq(&hdr), 99);
+            ShmRingHeader::atomic_store_active_slot(hdr_ptr, 2);
+            ShmRingHeader::atomic_store_write_seq(hdr_ptr, 99);
+            assert_eq!(ShmRingHeader::atomic_load_active_slot(hdr_ptr), 2);
+            assert_eq!(ShmRingHeader::atomic_load_write_seq(hdr_ptr), 99);
+        }
+
+        // Checked arithmetic rejects overflowing dimensions/slot counts.
+        let huge = ShmRingHeader {
+            slot_count: u32::MAX,
+            width: u32::MAX,
+            height: u32::MAX,
+            stride: u32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(huge.checked_ring_byte_len(), None);
+        if usize::BITS == 64 {
+            assert_eq!(huge.checked_slot_byte_len(), Some((u32::MAX as usize) * (u32::MAX as usize)));
         }
     }
 
@@ -382,6 +440,11 @@ mod tests {
         assert_eq!(ExternalHandleKind::WinNtHandle as u32, 1);
         assert_eq!(ExternalHandleKind::LinuxDmaBufFd as u32, 2);
         assert_eq!(ExternalHandleKind::MacIoSurfaceId as u32, 3);
+        assert_eq!(ExternalHandleKind::try_from_u32(1), Some(ExternalHandleKind::WinNtHandle));
+        assert_eq!(ExternalHandleKind::try_from_u32(2), Some(ExternalHandleKind::LinuxDmaBufFd));
+        assert_eq!(ExternalHandleKind::try_from_u32(3), Some(ExternalHandleKind::MacIoSurfaceId));
+        assert_eq!(ExternalHandleKind::try_from_u32(0), None);
+        assert_eq!(ExternalHandleKind::try_from_u32(99), None);
         assert_eq!(size_of::<ExternalTextureDesc>(), 48);
         assert_eq!(align_of::<ExternalTextureDesc>(), 8);
     }

@@ -2,8 +2,11 @@
 
 package osguard
 
+import "sync"
+
 // unixGuard applies nice/sleep-inhibit policy via OS service supervision (systemd / launchd).
 type unixGuard struct {
+	mu             sync.Mutex
 	sleepInhibited bool
 }
 
@@ -18,11 +21,12 @@ func (g *unixGuard) ApplyPriority(_ PriorityClass) error {
 }
 
 func (g *unixGuard) InhibitSleep(enable bool) error {
+	g.mu.Lock()
 	g.sleepInhibited = enable
+	g.mu.Unlock()
 	return nil
 }
 
 func (g *unixGuard) Release() error {
-	g.sleepInhibited = false
-	return nil
+	return g.InhibitSleep(false)
 }

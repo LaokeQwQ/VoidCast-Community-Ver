@@ -2,6 +2,8 @@ package arena
 
 import (
 	"errors"
+	"math"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -17,9 +19,12 @@ const (
 
 const (
 	slotFree uint32 = iota
+	slotClaiming
 	slotActive
 	slotPendingFence
 )
+
+const maxInt = int(^uint(0) >> 1)
 
 var (
 	ErrInvalidConfig  = errors.New("arena: invalid slot count or slot size")
@@ -44,6 +49,7 @@ type SlotMeta struct {
 // SlabArena manages a contiguous 64KiB-aligned off-heap OS memory block divided into fixed slots.
 // All fields are pointer-free (noscan) and zero runtime.SetFinalizer calls are ever used.
 type SlabArena struct {
+	opMu           sync.RWMutex
 	rawAddr        uintptr
 	baseAddr       uintptr
 	rawSize        uintptr
@@ -61,7 +67,16 @@ func NewSlabArena(slotCount uint32, minSlotBytes uint64) (*SlabArena, error) {
 	if slotCount == 0 || slotCount > MaxSlots || minSlotBytes == 0 {
 		return nil, ErrInvalidConfig
 	}
+	if minSlotBytes > uint64(maxInt)-uint64(PageAlignment) {
+		return nil, ErrInvalidConfig
+	}
 	alignedSlot := alignUp64(minSlotBytes, uint64(PageAlignment))
+	if alignedSlot == 0 || alignedSlot > uint64(maxInt) {
+		return nil, ErrInvalidConfig
+	}
+	if uint64(slotCount) > (uint64(maxInt)-uint64(PageAlignment))/alignedSlot {
+		return nil, ErrInvalidConfig
+	}
 	totalBytes := uintptr(uint64(slotCount) * alignedSlot)
 	raw, base, rawSz, err := allocOSMemory(totalBytes)
 	if err != nil {
@@ -85,7 +100,12 @@ func NewSlabArena(slotCount uint32, minSlotBytes uint64) (*SlabArena, error) {
 
 // Close releases the underlying OS memory slab immediately.
 func (a *SlabArena) Close() error {
-	if a == nil || !a.closed.CompareAndSwap(false, true) {
+	if a == nil {
+		return nil
+	}
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	if !a.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	err := freeOSMemory(a.rawAddr, a.rawSize)
@@ -96,17 +116,40 @@ func (a *SlabArena) Close() error {
 }
 
 // BaseAddress returns the 64KiB-aligned base virtual address of the off-heap slab.
-func (a *SlabArena) BaseAddress() uintptr { return a.baseAddr }
+func (a *SlabArena) BaseAddress() uintptr {
+	if a == nil {
+		return 0
+	}
+	a.opMu.RLock()
+	addr := a.baseAddr
+	a.opMu.RUnlock()
+	return addr
+}
 
 // SlotSize returns the aligned byte capacity of each slot.
-func (a *SlabArena) SlotSize() uint64 { return a.slotSize }
+func (a *SlabArena) SlotSize() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.slotSize
+}
 
 // SlotCount returns the configured number of slots.
-func (a *SlabArena) SlotCount() uint32 { return a.slotCount }
+func (a *SlabArena) SlotCount() uint32 {
+	if a == nil {
+		return 0
+	}
+	return a.slotCount
+}
 
 // Acquire claims a free slot with initial refcount 1 in O(slotCount) without heap allocations.
 func (a *SlabArena) Acquire() (SlotID, error) {
-	if a == nil || a.closed.Load() {
+	if a == nil {
+		return InvalidSlot, ErrArenaClosed
+	}
+	a.opMu.RLock()
+	if a.closed.Load() {
+		a.opMu.RUnlock()
 		return InvalidSlot, ErrArenaClosed
 	}
 	start := a.nextCursor.Add(1) - 1
@@ -114,30 +157,41 @@ func (a *SlabArena) Acquire() (SlotID, error) {
 	for i := uint32(0); i < n; i++ {
 		idx := (start + i) % n
 		m := &a.slots[idx]
-		if m.state.CompareAndSwap(slotFree, slotActive) {
+		if m.state.CompareAndSwap(slotFree, slotClaiming) {
 			m.fenceID.Store(0)
 			m.refCount.Store(1)
+			m.state.Store(slotActive)
+			a.opMu.RUnlock()
 			return idx, nil
 		}
 	}
+	a.opMu.RUnlock()
 	return InvalidSlot, ErrArenaFull
 }
 
 // Retain increments the atomic reference count of an active slot.
 func (a *SlabArena) Retain(id SlotID) error {
+	if a == nil {
+		return ErrArenaClosed
+	}
+	a.opMu.RLock()
 	m, err := a.slot(id)
 	if err != nil {
+		a.opMu.RUnlock()
 		return err
 	}
-	if m.state.Load() != slotActive {
-		return ErrSlotNotActive
-	}
 	for {
+		if m.state.Load() != slotActive {
+			a.opMu.RUnlock()
+			return ErrSlotNotActive
+		}
 		cur := m.refCount.Load()
-		if cur <= 0 || m.state.Load() != slotActive {
+		if cur <= 0 || cur == math.MaxInt32 {
+			a.opMu.RUnlock()
 			return ErrSlotNotActive
 		}
 		if m.refCount.CompareAndSwap(cur, cur+1) {
+			a.opMu.RUnlock()
 			return nil
 		}
 	}
@@ -148,39 +202,78 @@ func (a *SlabArena) Retain(id SlotID) error {
 // - if a fence was previously attached via ReleaseAfterFence, it waits in slotPendingFence
 //   unless that fence has already completed.
 func (a *SlabArena) Release(id SlotID) error {
+	if a == nil {
+		return ErrArenaClosed
+	}
+	a.opMu.RLock()
 	m, err := a.slot(id)
 	if err != nil {
+		a.opMu.RUnlock()
 		return err
 	}
-	if m.state.Load() != slotActive {
-		return ErrSlotNotActive
+	for {
+		if m.state.Load() != slotActive {
+			a.opMu.RUnlock()
+			return ErrSlotNotActive
+		}
+		cur := m.refCount.Load()
+		if cur <= 0 {
+			a.opMu.RUnlock()
+			return ErrSlotNotActive
+		}
+		if m.refCount.CompareAndSwap(cur, cur-1) {
+			if cur == 1 {
+				a.finalizeZeroRef(m)
+			}
+			a.opMu.RUnlock()
+			return nil
+		}
 	}
-	if m.refCount.Add(-1) == 0 {
-		a.finalizeZeroRef(m)
+}
+
+func attachMaxFence(dst *atomic.Uint64, fenceID uint64) {
+	for {
+		cur := dst.Load()
+		if fenceID <= cur || dst.CompareAndSwap(cur, fenceID) {
+			return
+		}
 	}
-	return nil
 }
 
 // ReleaseAfterFence attaches a GPU fence ID to the slot and releases one reference.
 // The slot is not eligible for reuse until CompleteFence(fenceID) marks the fence complete.
 func (a *SlabArena) ReleaseAfterFence(id SlotID, fenceID uint64) error {
+	if a == nil {
+		return ErrArenaClosed
+	}
+	a.opMu.RLock()
 	m, err := a.slot(id)
 	if err != nil {
+		a.opMu.RUnlock()
 		return err
 	}
-	if m.state.Load() != slotActive {
-		return ErrSlotNotActive
-	}
 	for {
-		cur := m.fenceID.Load()
-		if fenceID <= cur || m.fenceID.CompareAndSwap(cur, fenceID) {
-			break
+		if m.state.Load() != slotActive {
+			a.opMu.RUnlock()
+			return ErrSlotNotActive
+		}
+		cur := m.refCount.Load()
+		if cur <= 0 {
+			a.opMu.RUnlock()
+			return ErrSlotNotActive
+		}
+		if cur > 1 {
+			attachMaxFence(&m.fenceID, fenceID)
+		}
+		if m.refCount.CompareAndSwap(cur, cur-1) {
+			if cur == 1 {
+				attachMaxFence(&m.fenceID, fenceID)
+				a.finalizeZeroRef(m)
+			}
+			a.opMu.RUnlock()
+			return nil
 		}
 	}
-	if m.refCount.Add(-1) == 0 {
-		a.finalizeZeroRef(m)
-	}
-	return nil
 }
 
 func (a *SlabArena) finalizeZeroRef(m *SlotMeta) {
@@ -202,15 +295,15 @@ func (a *SlabArena) finalizeZeroRef(m *SlotMeta) {
 // CompleteFence advances the monotonic GPU fence watermark and reclaims all pending slots
 // whose fenceID <= fenceID. Returns the number of reclaimed slots.
 func (a *SlabArena) CompleteFence(fenceID uint64) int {
-	if a == nil || a.closed.Load() {
+	if a == nil {
 		return 0
 	}
-	for {
-		cur := a.completedFence.Load()
-		if fenceID <= cur || a.completedFence.CompareAndSwap(cur, fenceID) {
-			break
-		}
+	a.opMu.RLock()
+	if a.closed.Load() {
+		a.opMu.RUnlock()
+		return 0
 	}
+	attachMaxFence(&a.completedFence, fenceID)
 	reclaimed := 0
 	for i := uint32(0); i < a.slotCount; i++ {
 		m := &a.slots[i]
@@ -221,16 +314,24 @@ func (a *SlabArena) CompleteFence(fenceID uint64) int {
 			}
 		}
 	}
+	a.opMu.RUnlock()
 	return reclaimed
 }
 
 // SlotAddr returns the 64KiB-aligned off-heap virtual address for slot id.
 func (a *SlabArena) SlotAddr(id SlotID) (uintptr, error) {
+	if a == nil {
+		return 0, ErrArenaClosed
+	}
+	a.opMu.RLock()
 	m, err := a.slot(id)
 	if err != nil {
+		a.opMu.RUnlock()
 		return 0, err
 	}
-	return a.baseAddr + uintptr(m.offset), nil
+	addr := a.baseAddr + uintptr(m.offset)
+	a.opMu.RUnlock()
+	return addr, nil
 }
 
 // Bytes returns a zero-copy byte slice backed directly by the off-heap OS slab for slot id.
@@ -245,16 +346,28 @@ func (a *SlabArena) Bytes(id SlotID) ([]byte, error) {
 
 // RefCount returns the current atomic reference count for diagnostics/testing.
 func (a *SlabArena) RefCount(id SlotID) (int32, error) {
+	if a == nil {
+		return 0, ErrArenaClosed
+	}
+	a.opMu.RLock()
 	m, err := a.slot(id)
 	if err != nil {
+		a.opMu.RUnlock()
 		return 0, err
 	}
-	return m.refCount.Load(), nil
+	rc := m.refCount.Load()
+	a.opMu.RUnlock()
+	return rc, nil
 }
 
 // ActiveCount returns the number of currently active (non-free) slots.
 func (a *SlabArena) ActiveCount() uint32 {
-	if a == nil || a.closed.Load() {
+	if a == nil {
+		return 0
+	}
+	a.opMu.RLock()
+	if a.closed.Load() {
+		a.opMu.RUnlock()
 		return 0
 	}
 	var count uint32
@@ -263,6 +376,7 @@ func (a *SlabArena) ActiveCount() uint32 {
 			count++
 		}
 	}
+	a.opMu.RUnlock()
 	return count
 }
 

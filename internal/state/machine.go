@@ -34,6 +34,7 @@ var (
 	ErrOnAirLocked       = errors.New("state: structural mutation blocked while on-air")
 	ErrInvalidTransition = errors.New("state: invalid mode transition")
 	ErrHotFixRequired    = errors.New("state: hot-fix overlay with explicit confirmation required")
+	ErrInvalidMutation   = errors.New("state: unknown mutation kind")
 )
 
 // PreFlightReport holds the mandatory checks required before transitioning into On-Air mode.
@@ -98,6 +99,16 @@ func (k MutationKind) IsStructural() bool {
 	}
 }
 
+// IsLivePerformance reports whether the mutation is an explicitly permitted live show control command.
+func (k MutationKind) IsLivePerformance() bool {
+	switch k {
+	case MutationTriggerClip, MutationSetFader, MutationSetBPM, MutationHandleOSC:
+		return true
+	default:
+		return false
+	}
+}
+
 // StateMachine enforces Authoring / On-Air / HotFixOverlay transitions and edit guards.
 type StateMachine struct {
 	mu          sync.RWMutex
@@ -113,6 +124,9 @@ func NewStateMachine() *StateMachine {
 
 // Mode returns the current operational mode.
 func (s *StateMachine) Mode() Mode {
+	if s == nil {
+		return ModeAuthoring
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.mode
@@ -120,6 +134,9 @@ func (s *StateMachine) Mode() Mode {
 
 // LastPreFlight returns the most recent PreFlightReport passed to EnterOnAir.
 func (s *StateMachine) LastPreFlight() PreFlightReport {
+	if s == nil {
+		return PreFlightReport{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.lastReport
@@ -127,6 +144,9 @@ func (s *StateMachine) LastPreFlight() PreFlightReport {
 
 // EnterOnAir validates report and transitions Authoring -> OnAir.
 func (s *StateMachine) EnterOnAir(report PreFlightReport) error {
+	if s == nil {
+		return ErrInvalidTransition
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mode != ModeAuthoring {
@@ -143,6 +163,9 @@ func (s *StateMachine) EnterOnAir(report PreFlightReport) error {
 
 // ExitOnAir returns from OnAir or HotFixOverlay back to Authoring.
 func (s *StateMachine) ExitOnAir() error {
+	if s == nil {
+		return ErrInvalidTransition
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mode != ModeOnAir && s.mode != ModeHotFixOverlay {
@@ -155,6 +178,9 @@ func (s *StateMachine) ExitOnAir() error {
 
 // EnterHotFixOverlay requires OnAir mode and explicit secondary confirmation.
 func (s *StateMachine) EnterHotFixOverlay(secondaryConfirmed bool) error {
+	if s == nil {
+		return ErrInvalidTransition
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mode != ModeOnAir {
@@ -170,6 +196,9 @@ func (s *StateMachine) EnterHotFixOverlay(secondaryConfirmed bool) error {
 
 // ExitHotFixOverlay drops back from HotFixOverlay to locked OnAir mode.
 func (s *StateMachine) ExitHotFixOverlay() error {
+	if s == nil {
+		return ErrInvalidTransition
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mode != ModeHotFixOverlay {
@@ -181,15 +210,21 @@ func (s *StateMachine) ExitHotFixOverlay() error {
 }
 
 // AuthorizeMutation enforces Redline R7: structural mutations return ErrOnAirLocked in OnAir/HotFixOverlay,
-// while live clip triggers, faders, BPM, and OSC remain allowed in every mode.
+// unknown mutation kinds fail closed with ErrInvalidMutation, and only explicit live commands remain allowed.
 func (s *StateMachine) AuthorizeMutation(kind MutationKind) error {
+	if s == nil {
+		return ErrInvalidTransition
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if !kind.IsStructural() {
+	if kind.IsStructural() {
+		if s.mode == ModeOnAir || s.mode == ModeHotFixOverlay {
+			return ErrOnAirLocked
+		}
 		return nil
 	}
-	if s.mode == ModeOnAir || s.mode == ModeHotFixOverlay {
-		return ErrOnAirLocked
+	if !kind.IsLivePerformance() {
+		return fmt.Errorf("%w: %d", ErrInvalidMutation, kind)
 	}
 	return nil
 }
@@ -197,6 +232,9 @@ func (s *StateMachine) AuthorizeMutation(kind MutationKind) error {
 // AuthorizeHotFixMapping permits temporary projection mapping adjustment ONLY in HotFixOverlay
 // with secondary confirmation active.
 func (s *StateMachine) AuthorizeHotFixMapping(secondaryConfirmed bool) error {
+	if s == nil {
+		return ErrHotFixRequired
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.mode != ModeHotFixOverlay || !s.hotFixReady || !secondaryConfirmed {

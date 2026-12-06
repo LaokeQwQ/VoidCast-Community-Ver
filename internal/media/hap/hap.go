@@ -126,6 +126,7 @@ func ParseSectionHeader(frame []byte) (SectionHeader, []byte, error) {
 		}
 	}
 
+	end := uint64(hdrLen) + uint64(payloadSize)
 	hdr := SectionHeader{
 		HeaderBytes: hdrLen,
 		PayloadSize: payloadSize,
@@ -134,6 +135,6 @@ func ParseSectionHeader(frame []byte) (SectionHeader, []byte, error) {
 		Format:      fmtCode,
 		IsMulti:     isMulti,
 	}
-	payload := frame[hdrLen : hdrLen+payloadSize]
+	payload := frame[hdrLen:end]
 	return hdr, payload, nil
 }

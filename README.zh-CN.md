@@ -37,6 +37,20 @@ VoidCast 不把媒体解码、节点计算、控制界面和视频输出全塞�
 
 ---
 
+## 实际界面演示
+
+以下截图直接采集自本机运行的原生 GPU **`voidcast-studio`** 桌面窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` DX12 后端，NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium）。
+
+### 编排模式（Authoring Mode · ShadCN 暗黑工作台）
+
+![VoidCast Studio 编排模式](./assets/screenshots/voidcast-studio-authoring.png)
+
+### 演播锁定模式（On-Air Mode · 起飞自检通过 · 拓扑锁定 · `>=48px` 触控热区）
+
+![VoidCast Studio 演播锁定模式](./assets/screenshots/voidcast-studio-onair.png)
+
+---
+
 ## 三层架构与 12 条架构约束
 
 VoidCast 将舞台呈现、主引擎计算与桌面控制拆分为清晰边界：
