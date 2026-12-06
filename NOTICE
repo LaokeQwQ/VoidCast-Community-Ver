@@ -1,0 +1,38 @@
+VoidCast Third-Party Notices & Attributions
+=============================================
+
+1. NDI® Trademark & Runtime Boundary Notice (Mandatory)
+-------------------------------------------------------
+NDI® is a registered trademark of Vizrt NDI AB — https://ndi.video/
+
+VoidCast does NOT bundle, statically link, or redistribute proprietary NDI SDK
+binaries (`Processing.NDI.Lib.*.dll`, `libndi.so*`, `libndi.dylib`). When NDI
+support is enabled, VoidCast discovers and dynamically loads the user-installed
+NDI Runtime at runtime via `NDI_RUNTIME_DIR_V6` / `NDI_RUNTIME_DIR_V5` using
+permissive interface headers and zero-CGO dynamic dispatch. Users are solely
+responsible for complying with the NDI SDK / NDI Tools license terms provided by
+Vizrt NDI AB.
+
+2. Ableton Link License Isolation Notice (GPLv2+)
+-------------------------------------------------
+Ableton Link (https://github.com/Ableton/link) is licensed under the GNU General
+Public License v2.0 or later (GPLv2+) or a separate proprietary license from
+Ableton AG. To preserve strict license hygiene across VoidCast Community Edition
+(AGPL-3.0 + .voidpkg exception) and VoidCast Pro (Commercial Dual-License),
+Ableton Link source code is NEVER statically or dynamically linked into
+`voidcastd`, `voidcast-native`, `voidcast-presenter`, or `voidcast-studio`.
+Tempo/beat/phase synchronization with Ableton Link is supported exclusively via
+an optional, process-isolated sidecar binary (`voidcast-link-bridge`)
+communicating over local UDP/IPC.
+
+3. Core Open-Source Dependencies & Attributions
+-----------------------------------------------
+VoidCast builds on outstanding open-source projects, including:
+- Go 1.26 Standard Library & `golang.org/x/sys` (BSD-3-Clause)
+- `github.com/ebitengine/purego` (Apache-2.0) — zero-CGO dynamic FFI
+- `github.com/go-text/typesetting` (Unlicense OR BSD-3-Clause) — pure-Go HarfBuzz shaping
+- `wgpu` / `wgpu-hal` / `naga` (MIT OR Apache-2.0) — cross-platform GPU abstraction & WGSL validation
+- `gpui` & `gpui-component` (Apache-2.0) — native GPU UI & ShadCN-style component primitives
+- `miniaudio` (Unlicense OR MIT-0) — lock-free cross-platform audio I/O
+- `msdfgen` by Viktor Chlumský (MIT) — multi-channel signed distance field glyph generation
+- FFmpeg (`libavcodec` / hardware decode bridges) — dynamically bridged at runtime per user build configuration (LGPL-2.1+ / GPL depending on user-supplied FFmpeg build; no GPL FFmpeg binaries are committed to this repository)

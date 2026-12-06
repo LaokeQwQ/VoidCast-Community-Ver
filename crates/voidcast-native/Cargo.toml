@@ -1,0 +1,14 @@
+[package]
+name = "voidcast-native"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "VoidCast thin native cdylib: wgpu GPU probe/batch, LRU VRAM pool, FFmpeg hwdec session ABI, SPSC audio clock, and async MSDF contract"
+
+[lib]
+name = "voidcast_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+voidcast-abi = { path = "../voidcast-abi" }
+wgpu = { version = "31.0", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }

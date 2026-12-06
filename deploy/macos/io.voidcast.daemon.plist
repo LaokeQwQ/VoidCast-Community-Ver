@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.voidcast.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/voidcastd</string>
+        <string>--mode=on-air</string>
+    </array>
+
+    <key>UserName</key>
+    <string>_voidcast</string>
+    <key>GroupName</key>
+    <string>_voidcast</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>0</integer>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>Nice</key>
+    <integer>-15</integer>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GOGC</key>
+        <string>off</string>
+        <key>GOMEMLIMIT</key>
+        <string>1GiB</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Library/Application Support/VoidCast</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/VoidCast/voidcastd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/VoidCast/voidcastd.stderr.log</string>
+</dict>
+</plist>

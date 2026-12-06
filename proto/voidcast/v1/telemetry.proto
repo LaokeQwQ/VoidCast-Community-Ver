@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package voidcast.v1;
+
+option go_package = "github.com/LaokeQwQ/VoidCast/pkg/protocol/v1;voidcastv1";
+
+import "voidcast/v1/control.proto";
+
+// OutputHealth describes the live status of a physical or virtual EDID-bound output.
+message OutputHealth {
+  string output_id = 1;
+  string edid_name = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 refresh_hz = 5;
+  bool online = 6;
+  bool offscreen_fallback = 7;
+  uint64 presented_frames = 8;
+}
+
+// TelemetrySnapshot provides low-frequency structured health and capability diagnostics
+// over AF_UNIX (while 60Hz hot telemetry streams via fixed 64-byte TelemetryFrame64).
+message TelemetrySnapshot {
+  uint64 timestamp_unix_ms = 1;
+  string edition = 2;
+  OperatingMode mode = 3;
+  uint64 frame_seq = 4;
+  uint32 frame_time_us = 5;
+  uint32 gpu_time_us = 6;
+  uint32 vram_used_mb = 7;
+  uint32 vram_limit_mb = 8;
+  uint32 active_layers = 9;
+  uint32 max_layers = 10;
+  uint32 master_bpm_x100 = 11;
+  uint64 audio_clock_ns = 12;
+  bool clock_locked = 13;
+  bool presenter_linked = 14;
+  repeated OutputHealth outputs = 15;
+}
+
+// AlertSeverity classifies runtime alerts surfaced to voidcast-studio.
+enum AlertSeverity {
+  ALERT_SEVERITY_UNSPECIFIED = 0;
+  ALERT_SEVERITY_INFO = 1;
+  ALERT_SEVERITY_WARNING = 2;
+  ALERT_SEVERITY_CRITICAL = 3;
+}
+
+// EngineAlert conveys non-blocking fault notifications (e.g., plugin degraded, EDID lost).
+message EngineAlert {
+  uint64 timestamp_unix_ms = 1;
+  AlertSeverity severity = 2;
+  string code = 3;
+  string message = 4;
+}

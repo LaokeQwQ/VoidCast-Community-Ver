@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.voidcast.presenter</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/voidcast-presenter</string>
+    </array>
+
+    <key>UserName</key>
+    <string>_voidcast</string>
+    <key>GroupName</key>
+    <string>_voidcast</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>0</integer>
+
+    <!-- Redline R8: Interactive priority + internal Mach THREAD_TIME_CONSTRAINT_POLICY -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>Nice</key>
+    <integer>-20</integer>
+
+    <key>WorkingDirectory</key>
+    <string>/Library/Application Support/VoidCast</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/VoidCast/voidcast-presenter.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/VoidCast/voidcast-presenter.stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,37 @@
+[Unit]
+Description=VoidCast Tier 1 Headless Real-Time Visual Engine Daemon
+Documentation=https://github.com/LaokeQwQ/VoidCast/blob/main/docs/architecture/REDLINES.md
+After=network.target sound.target voidcast-presenter.service
+Wants=voidcast-presenter.service
+
+[Service]
+Type=simple
+User=voidcast
+Group=voidcast
+ExecStart=/usr/local/bin/voidcastd --mode=on-air
+WorkingDirectory=/var/lib/voidcast
+
+# Redline R8: Broadcast-grade scheduling, instant recovery, OOM immunity
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=50
+OOMScoreAdjust=-1000
+Restart=always
+RestartSec=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+# Redline R7: On-Air GC headroom & off-heap arena stability
+Environment=GOGC=off
+Environment=GOMEMLIMIT=1GiB
+Environment=XDG_RUNTIME_DIR=/run/voidcast
+
+# Security hardening without blocking GPU/DRM/audio device nodes
+NoNewPrivileges=yes
+PrivateTmp=yes
+RuntimeDirectory=voidcast
+RuntimeDirectoryMode=0750
+StateDirectory=voidcast
+SupplementaryGroups=video render audio
+
+[Install]
+WantedBy=multi-user.target

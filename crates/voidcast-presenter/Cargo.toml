@@ -1,0 +1,9 @@
+[package]
+name = "voidcast-presenter"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "VoidCast Tier 0 Freeze-Hold Output Keeper: deterministic LastGoodFrame latch, smoothstep crossfade recovery, and EDID swapchain hot-plug state machine"
+
+[dependencies]
+voidcast-abi = { path = "../voidcast-abi" }

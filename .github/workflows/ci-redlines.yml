@@ -1,0 +1,121 @@
+name: VoidCast Redlines CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  static-redlines:
+    name: Static Redlines (R2, R3, R4, R12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: R4 - Forbid import "C" in Go source
+        run: |
+          if grep -rnE --include="*.go" '(import[[:space:]]+"C"|^[[:space:]]*"C"[[:space:]]*$)' cmd/ pkg/ internal/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: Redline R4 violated — import \"C\" found in Go source!"
+            exit 1
+          fi
+
+      - name: R3 - Forbid runtime.SetFinalizer in core Go packages
+        run: |
+          if grep -rnE --include="*.go" 'runtime\.SetFinalizer' pkg/ internal/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: Redline R3 violated — runtime.SetFinalizer found in pkg/ or internal/!"
+            exit 1
+          fi
+
+      - name: R2 - Forbid WebView / Chromium crates in Rust workspace
+        run: |
+          FORBIDDEN='(tauri|wry|webview|webkit|electron|cef)'
+          if grep -rnE "^[[:space:]]*[a-zA-Z0-9_-]*${FORBIDDEN}[a-zA-Z0-9_-]*[[:space:]]*=" Cargo.toml crates/*/Cargo.toml 2>/dev/null; then
+            echo "ERROR: Redline R2 violated — forbidden WebView/Chromium dependency in Cargo.toml!"
+            exit 1
+          fi
+          if [ -f Cargo.lock ] && grep -nE "^name[[:space:]]*=[[:space:]]*\".*${FORBIDDEN}" Cargo.lock; then
+            echo "ERROR: Redline R2 violated — forbidden WebView/Chromium crate in Cargo.lock!"
+            exit 1
+          fi
+
+      - name: R12 - Forbid committed proprietary binaries and verify NOTICE
+        run: |
+          TRACKED_BINS=$(git ls-files '*.dll' '*.so' '*.so.*' '*.dylib' '*.lib' '*.a')
+          if [ -n "$TRACKED_BINS" ]; then
+            echo "ERROR: Redline R12 violated — binary artifacts tracked in git:"
+            echo "$TRACKED_BINS"
+            exit 1
+          fi
+          grep -q 'NDI® is a registered trademark of Vizrt NDI AB' NOTICE
+          test -f LICENSE
+          test -f LICENSE-EXCEPTION-PLUGINS.md
+          test -f docs/architecture/REDLINES.md
+          test -f docs/architecture/OPEN_CORE_BOUNDARY.md
+          test -f docs/architecture/IPC_PROTOCOL.md
+
+  go-engine:
+    name: Go Zero-CGO & 0-Alloc (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Verify CGO_ENABLED=0 Build
+        run: go build ./...
+
+      - name: Run Go Unit Tests (R4, R7, R10, R11)
+        run: go test -v ./...
+
+      - name: Enforce 0 B/op and 0 allocs/op Hot-Path Benchmarks (R3)
+        shell: bash
+        run: |
+          BENCH_OUT=$(go test -bench=. -benchmem ./internal/arena ./internal/graph ./internal/sync ./pkg/protocol)
+          echo "$BENCH_OUT"
+          if echo "$BENCH_OUT" | grep -E '^Benchmark' | grep -vE '[[:space:]]0[[:space:]]+B/op[[:space:]]+0[[:space:]]+allocs/op'; then
+            echo "ERROR: Redline R3 violated — non-zero allocation detected in hot-path benchmark!"
+            exit 1
+          fi
+
+  rust-workspace:
+    name: Rust Workspace & Native Redlines (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+
+      - name: Run Rust Workspace Tests (R1, R2, R5, R6, R9)
+        run: cargo test --workspace
+
+      - name: Build Native Core, Presenter & Studio
+        run: cargo build -p voidcast-native -p voidcast-presenter -p voidcast-studio
+
+      - name: Run Presenter & Studio Self-Tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./target/debug/voidcast-presenter.exe --self-test
+            ./target/debug/voidcast-studio.exe --self-test
+          else
+            ./target/debug/voidcast-presenter --self-test
+            ./target/debug/voidcast-studio --self-test
+          fi

@@ -1,0 +1,281 @@
+package arena
+
+import (
+	"errors"
+	"sync/atomic"
+	"unsafe"
+)
+
+const (
+	// PageAlignment is 64 KiB, matching Windows VirtualAlloc granularity and GPU staging alignment.
+	PageAlignment uintptr = 64 * 1024
+	// MaxSlots caps the fixed-size noscan slot metadata table inside SlabArena.
+	MaxSlots = 256
+	// InvalidSlot represents an unassigned or failed slot allocation.
+	InvalidSlot SlotID = ^uint32(0)
+)
+
+const (
+	slotFree uint32 = iota
+	slotActive
+	slotPendingFence
+)
+
+var (
+	ErrInvalidConfig  = errors.New("arena: invalid slot count or slot size")
+	ErrArenaClosed    = errors.New("arena: slab arena is closed")
+	ErrArenaFull      = errors.New("arena: no free off-heap slots available")
+	ErrInvalidSlot    = errors.New("arena: invalid slot id")
+	ErrSlotNotActive  = errors.New("arena: slot is not active")
+)
+
+// SlotID identifies an off-heap 64KiB-aligned slab slot without Go heap pointers.
+type SlotID = uint32
+
+// SlotMeta is a pointer-free (noscan) metadata descriptor for a single off-heap slot.
+type SlotMeta struct {
+	offset   uint64
+	capacity uint64
+	refCount atomic.Int32
+	state    atomic.Uint32
+	fenceID  atomic.Uint64
+}
+
+// SlabArena manages a contiguous 64KiB-aligned off-heap OS memory block divided into fixed slots.
+// All fields are pointer-free (noscan) and zero runtime.SetFinalizer calls are ever used.
+type SlabArena struct {
+	rawAddr        uintptr
+	baseAddr       uintptr
+	rawSize        uintptr
+	slotSize       uint64
+	slotCount      uint32
+	closed         atomic.Bool
+	nextCursor     atomic.Uint32
+	completedFence atomic.Uint64
+	slots          [MaxSlots]SlotMeta
+}
+
+// NewSlabArena allocates an OS-backed off-heap slab with slotCount slots of at least minSlotBytes,
+// each aligned to 64 KiB. Call Close() explicitly when finished.
+func NewSlabArena(slotCount uint32, minSlotBytes uint64) (*SlabArena, error) {
+	if slotCount == 0 || slotCount > MaxSlots || minSlotBytes == 0 {
+		return nil, ErrInvalidConfig
+	}
+	alignedSlot := alignUp64(minSlotBytes, uint64(PageAlignment))
+	totalBytes := uintptr(uint64(slotCount) * alignedSlot)
+	raw, base, rawSz, err := allocOSMemory(totalBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	a := &SlabArena{
+		rawAddr:   raw,
+		baseAddr:  base,
+		rawSize:   rawSz,
+		slotSize:  alignedSlot,
+		slotCount: slotCount,
+	}
+	for i := uint32(0); i < slotCount; i++ {
+		a.slots[i].offset = uint64(i) * alignedSlot
+		a.slots[i].capacity = alignedSlot
+		a.slots[i].state.Store(slotFree)
+	}
+	return a, nil
+}
+
+// Close releases the underlying OS memory slab immediately.
+func (a *SlabArena) Close() error {
+	if a == nil || !a.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	err := freeOSMemory(a.rawAddr, a.rawSize)
+	a.rawAddr = 0
+	a.baseAddr = 0
+	a.rawSize = 0
+	return err
+}
+
+// BaseAddress returns the 64KiB-aligned base virtual address of the off-heap slab.
+func (a *SlabArena) BaseAddress() uintptr { return a.baseAddr }
+
+// SlotSize returns the aligned byte capacity of each slot.
+func (a *SlabArena) SlotSize() uint64 { return a.slotSize }
+
+// SlotCount returns the configured number of slots.
+func (a *SlabArena) SlotCount() uint32 { return a.slotCount }
+
+// Acquire claims a free slot with initial refcount 1 in O(slotCount) without heap allocations.
+func (a *SlabArena) Acquire() (SlotID, error) {
+	if a == nil || a.closed.Load() {
+		return InvalidSlot, ErrArenaClosed
+	}
+	start := a.nextCursor.Add(1) - 1
+	n := a.slotCount
+	for i := uint32(0); i < n; i++ {
+		idx := (start + i) % n
+		m := &a.slots[idx]
+		if m.state.CompareAndSwap(slotFree, slotActive) {
+			m.fenceID.Store(0)
+			m.refCount.Store(1)
+			return idx, nil
+		}
+	}
+	return InvalidSlot, ErrArenaFull
+}
+
+// Retain increments the atomic reference count of an active slot.
+func (a *SlabArena) Retain(id SlotID) error {
+	m, err := a.slot(id)
+	if err != nil {
+		return err
+	}
+	if m.state.Load() != slotActive {
+		return ErrSlotNotActive
+	}
+	for {
+		cur := m.refCount.Load()
+		if cur <= 0 || m.state.Load() != slotActive {
+			return ErrSlotNotActive
+		}
+		if m.refCount.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
+	}
+}
+
+// Release decrements the atomic reference count of a slot. When the last reference drops:
+// - if no fence is attached, the slot immediately returns to slotFree;
+// - if a fence was previously attached via ReleaseAfterFence, it waits in slotPendingFence
+//   unless that fence has already completed.
+func (a *SlabArena) Release(id SlotID) error {
+	m, err := a.slot(id)
+	if err != nil {
+		return err
+	}
+	if m.state.Load() != slotActive {
+		return ErrSlotNotActive
+	}
+	if m.refCount.Add(-1) == 0 {
+		a.finalizeZeroRef(m)
+	}
+	return nil
+}
+
+// ReleaseAfterFence attaches a GPU fence ID to the slot and releases one reference.
+// The slot is not eligible for reuse until CompleteFence(fenceID) marks the fence complete.
+func (a *SlabArena) ReleaseAfterFence(id SlotID, fenceID uint64) error {
+	m, err := a.slot(id)
+	if err != nil {
+		return err
+	}
+	if m.state.Load() != slotActive {
+		return ErrSlotNotActive
+	}
+	for {
+		cur := m.fenceID.Load()
+		if fenceID <= cur || m.fenceID.CompareAndSwap(cur, fenceID) {
+			break
+		}
+	}
+	if m.refCount.Add(-1) == 0 {
+		a.finalizeZeroRef(m)
+	}
+	return nil
+}
+
+func (a *SlabArena) finalizeZeroRef(m *SlotMeta) {
+	fid := m.fenceID.Load()
+	if fid == 0 || fid <= a.completedFence.Load() {
+		m.fenceID.Store(0)
+		m.state.Store(slotFree)
+		return
+	}
+	m.state.Store(slotPendingFence)
+	// Re-check completedFence after storing slotPendingFence to avoid missing concurrent CompleteFence.
+	if m.fenceID.Load() <= a.completedFence.Load() {
+		if m.state.CompareAndSwap(slotPendingFence, slotFree) {
+			m.fenceID.Store(0)
+		}
+	}
+}
+
+// CompleteFence advances the monotonic GPU fence watermark and reclaims all pending slots
+// whose fenceID <= fenceID. Returns the number of reclaimed slots.
+func (a *SlabArena) CompleteFence(fenceID uint64) int {
+	if a == nil || a.closed.Load() {
+		return 0
+	}
+	for {
+		cur := a.completedFence.Load()
+		if fenceID <= cur || a.completedFence.CompareAndSwap(cur, fenceID) {
+			break
+		}
+	}
+	reclaimed := 0
+	for i := uint32(0); i < a.slotCount; i++ {
+		m := &a.slots[i]
+		if m.state.Load() == slotPendingFence && m.fenceID.Load() <= fenceID {
+			if m.state.CompareAndSwap(slotPendingFence, slotFree) {
+				m.fenceID.Store(0)
+				reclaimed++
+			}
+		}
+	}
+	return reclaimed
+}
+
+// SlotAddr returns the 64KiB-aligned off-heap virtual address for slot id.
+func (a *SlabArena) SlotAddr(id SlotID) (uintptr, error) {
+	m, err := a.slot(id)
+	if err != nil {
+		return 0, err
+	}
+	return a.baseAddr + uintptr(m.offset), nil
+}
+
+// Bytes returns a zero-copy byte slice backed directly by the off-heap OS slab for slot id.
+func (a *SlabArena) Bytes(id SlotID) ([]byte, error) {
+	addr, err := a.SlotAddr(id)
+	if err != nil {
+		return nil, err
+	}
+	basePtr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+	return unsafe.Slice((*byte)(basePtr), int(a.slotSize)), nil
+}
+
+// RefCount returns the current atomic reference count for diagnostics/testing.
+func (a *SlabArena) RefCount(id SlotID) (int32, error) {
+	m, err := a.slot(id)
+	if err != nil {
+		return 0, err
+	}
+	return m.refCount.Load(), nil
+}
+
+// ActiveCount returns the number of currently active (non-free) slots.
+func (a *SlabArena) ActiveCount() uint32 {
+	if a == nil || a.closed.Load() {
+		return 0
+	}
+	var count uint32
+	for i := uint32(0); i < a.slotCount; i++ {
+		if a.slots[i].state.Load() != slotFree {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *SlabArena) slot(id SlotID) (*SlotMeta, error) {
+	if a == nil || a.closed.Load() {
+		return nil, ErrArenaClosed
+	}
+	if id >= a.slotCount {
+		return nil, ErrInvalidSlot
+	}
+	return &a.slots[id], nil
+}
+
+func alignUp64(v, align uint64) uint64 {
+	return (v + align - 1) &^ (align - 1)
+}

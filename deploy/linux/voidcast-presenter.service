@@ -1,0 +1,32 @@
+[Unit]
+Description=VoidCast Tier 0 Freeze-Hold Stage Output Presenter
+Documentation=https://github.com/LaokeQwQ/VoidCast/blob/main/docs/architecture/REDLINES.md
+After=graphical.target
+Before=voidcastd.service
+
+[Service]
+Type=simple
+User=voidcast
+Group=voidcast
+ExecStart=/usr/local/bin/voidcast-presenter
+WorkingDirectory=/var/lib/voidcast
+
+# Redline R1 & R8: Highest broadcast priority, OOM immunity, 0ms restart
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=60
+OOMScoreAdjust=-1000
+Restart=always
+RestartSec=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+Environment=XDG_RUNTIME_DIR=/run/voidcast
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+RuntimeDirectory=voidcast
+RuntimeDirectoryMode=0750
+SupplementaryGroups=video render
+
+[Install]
+WantedBy=multi-user.target

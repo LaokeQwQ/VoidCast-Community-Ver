@@ -1,0 +1,138 @@
+package arena
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestSlabArenaAlignmentRefcountAndFence(t *testing.T) {
+	a, err := NewSlabArena(4, 1024)
+	if err != nil {
+		t.Fatalf("NewSlabArena failed: %v", err)
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	}()
+
+	if a.BaseAddress()%PageAlignment != 0 {
+		t.Fatalf("BaseAddress 0x%x is not 64KiB aligned", a.BaseAddress())
+	}
+	if a.SlotSize() != uint64(PageAlignment) {
+		t.Fatalf("SlotSize = %d, want %d", a.SlotSize(), PageAlignment)
+	}
+
+	s0, err := a.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire s0: %v", err)
+	}
+	addr0, err := a.SlotAddr(s0)
+	if err != nil || addr0%PageAlignment != 0 {
+		t.Fatalf("SlotAddr s0 = 0x%x (err=%v), want 64KiB aligned", addr0, err)
+	}
+
+	buf, err := a.Bytes(s0)
+	if err != nil || len(buf) != int(PageAlignment) {
+		t.Fatalf("Bytes len=%d err=%v", len(buf), err)
+	}
+	buf[0] = 0xDE
+	buf[len(buf)-1] = 0xAD
+
+	if err := a.Retain(s0); err != nil {
+		t.Fatalf("Retain s0: %v", err)
+	}
+	if rc, _ := a.RefCount(s0); rc != 2 {
+		t.Fatalf("RefCount = %d, want 2", rc)
+	}
+
+	// ReleaseAfterFence with remaining ref stays active until final Release.
+	if err := a.ReleaseAfterFence(s0, 10); err != nil {
+		t.Fatalf("ReleaseAfterFence s0: %v", err)
+	}
+	if rc, _ := a.RefCount(s0); rc != 1 {
+		t.Fatalf("RefCount = %d, want 1", rc)
+	}
+	if err := a.Release(s0); err != nil {
+		t.Fatalf("Release s0: %v", err)
+	}
+	if a.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount = %d, want 1 (waiting on fence 10)", a.ActiveCount())
+	}
+
+	// Acquire remaining 3 slots and confirm 5th fails with ErrArenaFull while s0 awaits fence.
+	for i := 0; i < 3; i++ {
+		if _, err := a.Acquire(); err != nil {
+			t.Fatalf("Acquire %d: %v", i+1, err)
+		}
+	}
+	if _, err := a.Acquire(); !errors.Is(err, ErrArenaFull) {
+		t.Fatalf("expected ErrArenaFull, got %v", err)
+	}
+
+	// Complete earlier fence 9 -> s0 remains pending.
+	if n := a.CompleteFence(9); n != 0 {
+		t.Fatalf("CompleteFence(9) reclaimed %d, want 0", n)
+	}
+	// Complete fence 10 -> s0 is reclaimed.
+	if n := a.CompleteFence(10); n != 1 {
+		t.Fatalf("CompleteFence(10) reclaimed %d, want 1", n)
+	}
+	reclaimed, err := a.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire after fence completion failed: %v", err)
+	}
+	if reclaimed != s0 {
+		t.Fatalf("reclaimed slot = %d, want %d", reclaimed, s0)
+	}
+}
+
+func TestSlabArenaZeroAllocs(t *testing.T) {
+	a, err := NewSlabArena(8, 64*1024)
+	if err != nil {
+		t.Fatalf("NewSlabArena failed: %v", err)
+	}
+	defer a.Close()
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		id, err := a.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Retain(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Release(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ReleaseAfterFence(id, 42); err != nil {
+			t.Fatal(err)
+		}
+		a.CompleteFence(42)
+	})
+	if allocs != 0 {
+		t.Fatalf("AllocsPerRun = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkSlabArenaAcquireReleaseFence(b *testing.B) {
+	a, err := NewSlabArena(16, 64*1024)
+	if err != nil {
+		b.Fatalf("NewSlabArena failed: %v", err)
+	}
+	defer a.Close()
+
+	var fence uint64 = 1
+	b.ReportAllocs()
+	for b.Loop() {
+		id, err := a.Acquire()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := a.ReleaseAfterFence(id, fence); err != nil {
+			b.Fatal(err)
+		}
+		a.CompleteFence(fence)
+		fence++
+	}
+}

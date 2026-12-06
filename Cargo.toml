@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/voidcast-abi",
+    "crates/voidcast-native",
+    "crates/voidcast-presenter",
+    "crates/voidcast-studio",
+]

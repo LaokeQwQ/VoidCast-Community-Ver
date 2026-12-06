@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package voidcast.v1;
+
+option go_package = "github.com/LaokeQwQ/VoidCast/pkg/protocol/v1;voidcastv1";
+
+// ExternalHandleKind identifies the OS-native zero-copy GPU texture handle (Redline R5).
+enum ExternalHandleKind {
+  EXTERNAL_HANDLE_KIND_UNSPECIFIED = 0;
+  EXTERNAL_HANDLE_KIND_WIN_NT_HANDLE = 1;
+  EXTERNAL_HANDLE_KIND_LINUX_DMA_BUF_FD = 2;
+  EXTERNAL_HANDLE_KIND_MAC_IO_SURFACE_ID = 3;
+}
+
+// PresenterMode reflects Tier 0 freeze-hold and crossfade recovery state (Redline R1).
+enum PresenterMode {
+  PRESENTER_MODE_UNSPECIFIED = 0;
+  PRESENTER_MODE_LIVE = 1;
+  PRESENTER_MODE_FREEZE_HOLD = 2;
+  PRESENTER_MODE_CROSSFADING = 3;
+}
+
+// TextureHandoff announces a newly produced stage texture handle from Tier 1 to Tier 0.
+message TextureHandoff {
+  uint64 frame_seq = 1;
+  ExternalHandleKind handle_kind = 2;
+  uint64 raw_handle = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 pixel_format = 6;
+  uint32 stride = 7;
+  uint64 modifier = 8;
+  uint64 fence_value = 9;
+}
+
+// HeartbeatPing is sent every frame/tick from voidcastd to voidcast-presenter.
+message HeartbeatPing {
+  uint64 frame_seq = 1;
+  uint64 monotonic_ns = 2;
+  uint32 watchdog_threshold_frames = 3;
+}
+
+// CrossfadeConfig configures the GPU recovery blend window when voidcastd restarts.
+message CrossfadeConfig {
+  uint32 duration_ms = 1;
+  bool smoothstep_curve = 2;
+}
+
+// PresenterStatus reports Tier 0 output state back to Tier 1 / Tier 2.
+message PresenterStatus {
+  PresenterMode mode = 1;
+  uint64 active_frame_seq = 2;
+  uint64 frozen_frame_seq = 3;
+  uint32 missed_frames = 4;
+  float crossfade_alpha = 5;
+  uint32 connected_edids = 6;
+}

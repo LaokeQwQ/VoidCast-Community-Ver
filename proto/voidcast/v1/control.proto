@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+package voidcast.v1;
+
+option go_package = "github.com/LaokeQwQ/VoidCast/pkg/protocol/v1;voidcastv1";
+
+// OperatingMode represents the Tier 1 engine state machine (Redline R7).
+enum OperatingMode {
+  OPERATING_MODE_UNSPECIFIED = 0;
+  OPERATING_MODE_AUTHORING = 1;
+  OPERATING_MODE_PRE_FLIGHT = 2;
+  OPERATING_MODE_ON_AIR = 3;
+  OPERATING_MODE_HOT_FIX_OVERLAY = 4;
+}
+
+// CommandStatus indicates whether a control command succeeded or was rejected.
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_OK = 1;
+  COMMAND_STATUS_ERR_ON_AIR_LOCKED = 2;
+  COMMAND_STATUS_ERR_PRE_FLIGHT_FAILED = 3;
+  COMMAND_STATUS_ERR_CAPABILITY_EXCEEDED = 4;
+  COMMAND_STATUS_ERR_INVALID_ARGUMENT = 5;
+}
+
+// PreFlightCheckItem describes one individual pre-flight readiness check.
+message PreFlightCheckItem {
+  string name = 1;
+  bool passed = 2;
+  string detail = 3;
+}
+
+// PreFlightReport summarizes all readiness gates required before entering On-Air.
+message PreFlightReport {
+  bool all_passed = 1;
+  bool assets_ready = 2;
+  bool shaders_compiled = 3;
+  bool edid_all_online = 4;
+  bool vram_within_limit = 5;
+  bool clock_locked = 6;
+  repeated PreFlightCheckItem items = 7;
+}
+
+// SetOperatingModeRequest requests transition between Authoring, On-Air, and HotFixOverlay.
+message SetOperatingModeRequest {
+  uint64 request_id = 1;
+  OperatingMode target_mode = 2;
+  bool hotfix_confirmed = 3;
+}
+
+message SetOperatingModeResponse {
+  uint64 request_id = 1;
+  CommandStatus status = 2;
+  OperatingMode current_mode = 3;
+  PreFlightReport pre_flight = 4;
+  string error_message = 5;
+}
+
+// TriggerClipRequest triggers a deck/column/layer clip slot (permitted in On-Air).
+message TriggerClipRequest {
+  uint64 request_id = 1;
+  uint32 deck_id = 2;
+  uint32 layer_index = 3;
+  uint32 column_index = 4;
+  float opacity = 5;
+}
+
+// UpdateParamRequest mutates a continuous live parameter (fader, BPM, uniform).
+message UpdateParamRequest {
+  uint64 request_id = 1;
+  uint32 target_node_id = 2;
+  string param_name = 3;
+  double float_value = 4;
+}
+
+// GraphMutationKind enumerates structural edits blocked during On-Air (ErrOnAirLocked).
+enum GraphMutationKind {
+  GRAPH_MUTATION_KIND_UNSPECIFIED = 0;
+  GRAPH_MUTATION_KIND_ADD_LAYER = 1;
+  GRAPH_MUTATION_KIND_DELETE_LAYER = 2;
+  GRAPH_MUTATION_KIND_ADD_NODE = 3;
+  GRAPH_MUTATION_KIND_REMOVE_NODE = 4;
+  GRAPH_MUTATION_KIND_REWIRE_EDGE = 5;
+  GRAPH_MUTATION_KIND_EDIT_OUTPUT_SLICE = 6;
+}
+
+// MutateGraphRequest performs structural topology changes (Authoring mode only).
+message MutateGraphRequest {
+  uint64 request_id = 1;
+  GraphMutationKind kind = 2;
+  uint32 source_node_id = 3;
+  uint32 target_node_id = 4;
+  string payload_json = 5;
+}
+
+message CommandResponse {
+  uint64 request_id = 1;
+  CommandStatus status = 2;
+  string error_message = 3;
+}

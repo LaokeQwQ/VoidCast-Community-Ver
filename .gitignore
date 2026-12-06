@@ -1,0 +1,38 @@
+# Go build & test outputs
+*.exe
+*.exe~
+*.test
+*.prof
+*.out
+coverage.txt
+coverage.html
+
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Project runtime / WAL temporary files
+.voidproj/*.tmp
+.voidproj/**/*.tmp
+*.wal.tmp
+
+# Proprietary / external SDK binaries (Redline R12: never commit closed binaries)
+*.dll
+*.so
+*.so.*
+*.dylib
+*.lib
+*.a
+lib/
+third_party/ndi/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.log
