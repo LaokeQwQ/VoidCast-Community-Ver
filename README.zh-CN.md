@@ -39,17 +39,17 @@ VoidCast 不把媒体解码、节点计算、控制界面和视频输出全塞�
 
 ## 实际界面演示
 
-以下截图直接采集自本机运行的 `1600×960` 原生 GPU **`voidcast-studio`** FOH 现场控台窗口（基于 `GPUI 0.2.2` + `gpui-component 0.5.1` + 真实 `wgpu 31.0.1` 12 组 3D 光线步进 / FBM WGSL 着色器与 ACES 电影级五轨合成管线，DX12 后端 / NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，内置 **Pioneer Pro DJ Link / Denon StageLinQ / Ableton Link / SMPTE LTC** 多协议 DJ 台实时监控、通用 **用户自定义 MIDI Learn 映射**、Windows EXE/窗口图标、`zh-CN` / `en-US` 实时切换与纯程序化 WGSL 示例素材）。
+以下截图直接采集自本机运行的 `1600×960` 原生 GPU **`voidcast-studio`** Resolume Arena 级工业控台（基于 `GPUI 0.2.2` + `wgpu 31.0.1` DX12 / NVIDIA GeForce RTX 3050 —— 零 WebView、零 Chromium，已全链路跑通本地 `.mp4/.mov/.hap/.gif/.png` 实时解码进 GPU 纹理合成、`midir` 真实硬件 MIDI 学习与 LED 反馈、真实局域网 UDP **Pioneer Pro DJ Link / Denon StageLinQ / OSC / Art-Net** 监听、GPU 四角透视切片边缘融合与第二物理显示器全屏舞台输出，支持 `zh-CN` / `en-US` 实时切换）。
 
 ### 原生 GPU 引擎启动开屏动画
 
 ![VoidCast Studio 启动开屏动画](./assets/screenshots/voidcast-splash.png)
 
-### 高密度 FOH VJ 编排驾驶舱（4×8 标准 16:9 矩阵、Pro DJ Link / StageLinQ 高精度波形监控、实体刻度旋钮）
+### Resolume Arena 级原生工业编排工作台（4×10 矩阵、真实本地媒体进 GPU 纹理、实时 Pro DJ Link / StageLinQ 波形监听）
 
 ![VoidCast Studio 编排模式](./assets/screenshots/voidcast-studio-authoring.png)
 
-### 现场演出控台（On-Air Mode · 拓扑只读锁定 · 高精度 DJ 台波形 · 金属 T-Bar / 实体推子帽 / Piano 爆闪）
+### 演播锁定（On-Air）+ 高级输出 GPU 四角切片融合 + 实时 MIDI 快捷键学习覆盖层
 
 ![VoidCast Studio 演播锁定模式](./assets/screenshots/voidcast-studio-onair.png)
 

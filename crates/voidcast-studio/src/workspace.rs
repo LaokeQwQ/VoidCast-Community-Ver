@@ -177,6 +177,12 @@ pub struct ClipSlot {
     pub shader_kind: Option<u8>,
     /// Non-None when this slot acts as a Layer-5 Effect Clip.
     pub effect_clip: Option<EffectClipKind>,
+    /// Local filesystem media path when loaded from `LocalFileBrowser` / `LocalMediaPlayer`.
+    pub media_path: Option<String>,
+    /// Decoded media codec tag (e.g. `"PNG"`, `"GIF"`, `"HAP1"`, `"H264"`).
+    pub media_codec: Option<String>,
+    /// Decoded media dimensions `(width, height)`.
+    pub media_dims: Option<(u32, u32)>,
 }
 
 /// Virtualized Clip Matrix backing 500+ slots without instantiating off-screen UI elements.
@@ -211,6 +217,9 @@ impl ClipMatrixModel {
                     persistent: false,
                     shader_kind: starter.map(|&(_, _, s, _)| s),
                     effect_clip: starter.and_then(|&(_, _, _, fx)| fx),
+                    media_path: None,
+                    media_codec: None,
+                    media_dims: None,
                 });
             }
         }
@@ -487,17 +496,19 @@ pub struct TallyBarState {
     pub control_hit_target_px: f32,
 }
 
-/// Bottom-left Layer / Composition / Node Graph inspector tabs (Resolume Arena layout).
+/// Bottom-left Composition / Layer / Knobs inspector tabs (Resolume Arena layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArenaInspectorTab {
-    Layer,
     Composition,
+    Layer,
+    Knobs,
     NodeGraph,
 }
 
-/// Bottom-right Browser dock tabs (`Effects` | `Sources` | `MIDI Map` | `Advanced Output`).
+/// Bottom-right Browser dock tabs (`Files` | `Effects` | `Sources` | `MIDI Map` | `Advanced Output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArenaBrowserTab {
+    Files,
     Effects,
     Sources,
     MidiMap,
@@ -892,6 +903,24 @@ pub struct ArenaDeckState {
     pub effects_stack: Vec<ArenaEffectSlot>,
     pub edge_blend_pct: f32,
     pub slice_corners: [[f32; 2]; 4],
+    pub slice_warp_enabled: bool,
+    pub edge_blend_4: [f32; 4],
+    pub edge_blend_gamma: f32,
+    pub show_dj_booth: bool,
+    pub sec_dashboard: bool,
+    pub sec_transform: bool,
+    pub sec_fx: bool,
+    pub sec_clip_transport: bool,
+    pub sec_clip_video: bool,
+    pub comp_width: u32,
+    pub comp_height: u32,
+    pub clip_fit_mode: u8,
+    pub clip_opacity: f32,
+    pub clip_scale: f32,
+    pub clip_pos_x: f32,
+    pub clip_pos_y: f32,
+    pub clip_rot_deg: f32,
+    pub clip_timeline_mode: u8,
 }
 
 impl Default for ArenaDeckState {
@@ -1030,7 +1059,7 @@ impl Default for ArenaDeckState {
             ],
             selected_cue: 0,
             inspector_tab: ArenaInspectorTab::Layer,
-            browser_tab: ArenaBrowserTab::Effects,
+            browser_tab: ArenaBrowserTab::Files,
             browser_filter: "",
             browser_search: String::new(),
             browser_category: 0,
@@ -1092,7 +1121,25 @@ impl Default for ArenaDeckState {
                 },
             ],
             edge_blend_pct: 0.18,
-            slice_corners: [[0.06, 0.08], [0.94, 0.05], [0.96, 0.94], [0.04, 0.92]],
+            slice_corners: [[0.09, 0.11], [0.92, 0.04], [0.96, 0.93], [0.04, 0.89]],
+            slice_warp_enabled: false,
+            edge_blend_4: [0.14, 0.14, 0.04, 0.04],
+            edge_blend_gamma: 2.2,
+            show_dj_booth: true,
+            sec_dashboard: true,
+            sec_transform: true,
+            sec_fx: true,
+            sec_clip_transport: true,
+            sec_clip_video: true,
+            comp_width: 1920,
+            comp_height: 1080,
+            clip_fit_mode: 0,
+            clip_opacity: 1.0,
+            clip_scale: 1.0,
+            clip_pos_x: 0.0,
+            clip_pos_y: 0.0,
+            clip_rot_deg: 0.0,
+            clip_timeline_mode: 0,
         }
     }
 }
@@ -1319,6 +1366,9 @@ impl StudioWorkspace {
                 persistent: false,
                 shader_kind: None,
                 effect_clip: None,
+                media_path: None,
+                media_codec: None,
+                media_dims: None,
             });
         }
         self.clip_matrix.layers = new_layers;
@@ -1442,9 +1492,38 @@ impl StudioWorkspace {
         slot.has_media = true;
         slot.shader_kind = Some(shader_id % 12);
         slot.effect_clip = None;
+        slot.media_path = None;
+        slot.media_codec = None;
+        slot.media_dims = None;
         slot.label = label.to_string();
         self.arena.selected_clip = Some((layer, column));
         self.arena.preview_shader = Some(shader_id % 12);
+        Ok(())
+    }
+
+    /// Assigns a real local media file (`.png`, `.gif`, `.hap`, `.mov`, `.mp4`, etc.) into a clip slot.
+    pub fn assign_slot_media(
+        &mut self,
+        layer: u16,
+        column: u16,
+        path: String,
+        label: String,
+        codec: String,
+        dims: (u32, u32),
+    ) -> Result<(), StudioError> {
+        self.require_authoring("assign_slot_media")?;
+        let slot = self
+            .clip_matrix
+            .slot_mut(layer, column)
+            .ok_or(StudioError::OutOfBounds("clip_slot"))?;
+        slot.has_media = true;
+        slot.shader_kind = None;
+        slot.effect_clip = None;
+        slot.media_path = Some(path);
+        slot.media_codec = Some(codec);
+        slot.media_dims = Some(dims);
+        slot.label = label;
+        self.arena.selected_clip = Some((layer, column));
         Ok(())
     }
 
@@ -1462,6 +1541,9 @@ impl StudioWorkspace {
         slot.persistent = false;
         slot.shader_kind = None;
         slot.effect_clip = None;
+        slot.media_path = None;
+        slot.media_codec = None;
+        slot.media_dims = None;
         slot.label = format!("L{}-C{}", layer + 1, column + 1);
         if was_active {
             let l = usize::from(layer);
@@ -1698,22 +1780,49 @@ impl StudioWorkspace {
             slice.offset_x_px = 0.0;
             slice.offset_y_px = 0.0;
         }
-        self.arena.slice_corners = [[0.06, 0.08], [0.94, 0.05], [0.96, 0.94], [0.04, 0.92]];
+        self.arena.slice_corners = [[0.09, 0.11], [0.92, 0.04], [0.96, 0.93], [0.04, 0.89]];
         self.arena.edge_blend_pct = 0.18;
+        self.arena.edge_blend_4 = [0.14, 0.14, 0.04, 0.04];
         Ok(())
     }
 
-    /// Configures Default Active Scene 1 (Cohesive 2-layer architectural composition:
-    /// L1 Obsidian Pillars Alpha 100% + L3 Volumetric Beams Screen 65%, Preview = Liquid Mercury).
+    /// Configures Default Active Scene 1 (Cohesive multi-layer architectural composition:
+    /// L1 Obsidian Pillars Alpha 100% + L2 Sample Kinetic Loop Screen 55% + L3 Volumetric Beams Screen 65%,
+    /// Preview = Liquid Mercury, Column 5 populated with real sample media files when present).
     pub fn apply_default_scene(&mut self) {
+        let still_path = std::path::Path::new("assets/samples/stage_monolith_still.png");
+        if still_path.is_file() {
+            let _ = self.assign_slot_media(
+                0,
+                4,
+                still_path.to_string_lossy().into_owned(),
+                "stage_monolith_still.png".to_string(),
+                "PNG".to_string(),
+                (512, 288),
+            );
+        }
+        let gif_path = std::path::Path::new("assets/samples/stage_kinetic_loop.gif");
+        if gif_path.is_file() {
+            let _ = self.assign_slot_media(
+                1,
+                4,
+                gif_path.to_string_lossy().into_owned(),
+                "stage_kinetic_loop.gif".to_string(),
+                "GIF".to_string(),
+                (256, 144),
+            );
+            let _ = self.clip_matrix.trigger_slot(1, 4);
+        }
+
         let _ = self.clip_matrix.trigger_slot(0, 0); // ObsidianMonolith
         let _ = self.clip_matrix.trigger_slot(3, 0); // PrismBeams
         let _ = self.clip_matrix.set_layer_opacity(0, 1.00);
-        let _ = self.clip_matrix.set_layer_opacity(1, 0.72);
+        let _ = self.clip_matrix.set_layer_opacity(1, 0.65);
         let _ = self.clip_matrix.set_layer_opacity(2, 0.65);
         let _ = self.clip_matrix.set_layer_opacity(3, 0.65);
         let _ = self.clip_matrix.set_layer_opacity(4, 1.00);
         self.arena.active_column = Some(0);
+        self.arena.selected_layer = 0;
         self.arena.selected_clip = Some((0, 0));
         self.arena.preview_shader = Some(7); // LiquidChrome
     }

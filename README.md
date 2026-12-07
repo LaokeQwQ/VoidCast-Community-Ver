@@ -39,17 +39,17 @@ Live visual operators, touring VJs, and theater systems integrators have long be
 
 ## Interface Preview
 
-Captured directly from the live `1600×960` native GPU **`voidcast-studio`** FOH VJ cockpit (`GPUI 0.2.2` + `gpui-component 0.5.1` + real `wgpu 31.0.1` 12-shader 3D raymarched/FBM WGSL & ACES filmic 5-layer compositor on DX12, NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with embedded Windows PE & live HWND VoidCast icon, multi-protocol Show Sync for **Pioneer Pro DJ Link / Denon StageLinQ / Ableton Link / SMPTE LTC**, controller-agnostic **User MIDI Learn & Mapping**, built-in `zh-CN` / `en-US` live i18n, and built-in procedural WGSL starter samples).
+Captured directly from the live `1600×960` native GPU **`voidcast-studio`** Resolume Arena-class industrial workstation (`GPUI 0.2.2` + `wgpu 31.0.1` DX12 on NVIDIA GeForce RTX 3050 — zero WebView, zero Chromium, with real local `.mp4`/`.mov`/`.hap`/`.gif`/`.png` GPU texture compositing, real `midir` OS hardware MIDI Learn & LED feedback, live UDP **Pioneer Pro DJ Link / Denon StageLinQ / OSC / Art-Net** listeners, real GPU 4-corner projective slice warping + physical multi-monitor fullscreen Stage Output Window, embedded Windows PE/HWND icon, and `zh-CN` / `en-US` live i18n).
 
 ### Engine Boot Splash Animation
 
 ![VoidCast Studio Animated Splash Screen](./assets/screenshots/voidcast-splash.png)
 
-### High-Density FOH VJ Authoring Cockpit (4×8 16:9 Matrix, Pro DJ Link / StageLinQ Booth, Machined Rotary Encoders)
+### Resolume Arena-Class Native Industrial Workstation (4×10 Matrix, Real Local Media GPU Textures, Live Pro DJ Link / StageLinQ Booth)
 
 ![VoidCast Studio Authoring Mode](./assets/screenshots/voidcast-studio-authoring.png)
 
-### Live FOH On-Air Performance Cockpit (Topology Locked, 1px CDJ/StageLinQ Waveforms, Dual-Rail T-Bar, Machined Vertical Faders)
+### On-Air Lock + Interactive Advanced Output 4-Corner Slice Warp + Live MIDI Shortcut Mapping Overlay
 
 ![VoidCast Studio On-Air Locked Mode](./assets/screenshots/voidcast-studio-onair.png)
 

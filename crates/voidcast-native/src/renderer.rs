@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use crate::{backend_name as wgpu_backend_name, block_on, device_type_priority};
 
 const STAGE_COMPOSITOR_WGSL: &str = include_str!("../shaders/stage_compositor.wgsl");
-const UNIFORM_BUFFER_SIZE: usize = 304;
+const UNIFORM_BUFFER_SIZE: usize = 368;
 
 /// Built-in procedural WGSL starter shaders (`0..=11`).
 #[repr(u32)]
@@ -165,6 +165,29 @@ impl Default for FxChainInput {
     }
 }
 
+/// 4-corner perspective slice warp and soft edge-blending configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceWarpInput {
+    pub enabled: bool,
+    /// Output quad corners in normalized `[0..1]` screen space: `[TL, TR, BR, BL]`.
+    pub corners: [[f32; 2]; 4],
+    /// Soft edge-blend feather widths in `[0..0.5]`: `[left, right, top, bottom]`.
+    pub edge_blend: [f32; 4],
+    /// Edge-blend gamma curve (default `2.2`).
+    pub gamma: f32,
+}
+
+impl Default for SliceWarpInput {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            corners: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            edge_blend: [0.0; 4],
+            gamma: 2.2,
+        }
+    }
+}
+
 /// Full composition parameters for a single stage render pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StageCompositeParams {
@@ -219,11 +242,21 @@ struct TargetSlot {
     unpadded_bytes_per_row: u32,
 }
 
+struct LayerTextureSlot {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
 struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
+    bind_group_layout: wgpu::BindGroupLayout,
+    layer_textures: [LayerTextureSlot; 4],
+    layer_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     targets: HashMap<(u32, u32), TargetSlot>,
 }
@@ -234,6 +267,9 @@ pub struct OffscreenStageRenderer {
     adapter_name: String,
     backend_name: String,
     gpu_accelerated: bool,
+    cpu_layer_textures: [Option<(u32, u32, Vec<u8>)>; 4],
+    layer_use_texture: [bool; 4],
+    slice_warp: SliceWarpInput,
 }
 
 impl Default for OffscreenStageRenderer {
@@ -251,12 +287,18 @@ impl OffscreenStageRenderer {
                 adapter_name,
                 backend_name,
                 gpu_accelerated,
+                cpu_layer_textures: [None, None, None, None],
+                layer_use_texture: [false; 4],
+                slice_warp: SliceWarpInput::default(),
             },
             None => Self {
                 gpu: None,
                 adapter_name: "CPU Software Fallback".to_owned(),
                 backend_name: "Software".to_owned(),
                 gpu_accelerated: false,
+                cpu_layer_textures: [None, None, None, None],
+                layer_use_texture: [false; 4],
+                slice_warp: SliceWarpInput::default(),
             },
         }
     }
@@ -326,16 +368,28 @@ impl OffscreenStageRenderer {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("stage-compositor-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: core::num::NonZeroU64::new(UNIFORM_BUFFER_SIZE as u64),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: core::num::NonZeroU64::new(UNIFORM_BUFFER_SIZE as u64),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                layer_tex_bgl_entry(1),
+                layer_tex_bgl_entry(2),
+                layer_tex_bgl_entry(3),
+                layer_tex_bgl_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -385,14 +439,32 @@ impl OffscreenStageRenderer {
             mapped_at_creation: false,
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stage-compositor-bg"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+        let default_px = [0u8, 0, 0, 255];
+        let layer_textures = [
+            create_layer_texture(&device, &queue, 0, 1, 1, &default_px),
+            create_layer_texture(&device, &queue, 1, 1, 1, &default_px),
+            create_layer_texture(&device, &queue, 2, 1, 1, &default_px),
+            create_layer_texture(&device, &queue, 3, 1, 1, &default_px),
+        ];
+
+        let layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("stage-layer-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
         });
+
+        let bind_group = build_stage_bind_group(
+            &device,
+            &bind_group_layout,
+            &uniform_buffer,
+            &layer_textures,
+            &layer_sampler,
+        );
 
         let gpu_accelerated = info.device_type != wgpu::DeviceType::Cpu;
         let gpu_state = GpuState {
@@ -400,6 +472,9 @@ impl OffscreenStageRenderer {
             queue,
             pipeline,
             uniform_buffer,
+            bind_group_layout,
+            layer_textures,
+            layer_sampler,
             bind_group,
             targets: HashMap::new(),
         };
@@ -467,13 +542,123 @@ impl OffscreenStageRenderer {
         params.layers[0].active = true;
         params.layers[0].shader = shader;
         params.layers[0].variant_seed = variant_seed;
-        self.render_composite(&params, width, height)
+        self.render_composite_internal(&params, &SliceWarpInput::default(), [false; 4], width, height)
     }
 
-    /// Renders the full 4-layer composite + transition + post-FX pass into a GPUI-ready BGRA8 frame.
+    /// Uploads a BGRA8 image/video frame to `layer_idx` (`0..4`) and enables texture sampling
+    /// for that layer. Reallocates the GPU texture if dimensions change and updates the CPU fallback copy.
+    pub fn upload_layer_texture(
+        &mut self,
+        layer_idx: usize,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) {
+        if layer_idx >= 4 || width == 0 || height == 0 {
+            return;
+        }
+        let expected_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if bgra.len() < expected_len {
+            return;
+        }
+        let pixels = &bgra[..expected_len];
+        self.cpu_layer_textures[layer_idx] = Some((width, height, pixels.to_vec()));
+        self.layer_use_texture[layer_idx] = true;
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            let slot = &mut gpu.layer_textures[layer_idx];
+            if slot.width != width || slot.height != height {
+                *slot = create_layer_texture(&gpu.device, &gpu.queue, layer_idx, width, height, pixels);
+                gpu.bind_group = build_stage_bind_group(
+                    &gpu.device,
+                    &gpu.bind_group_layout,
+                    &gpu.uniform_buffer,
+                    &gpu.layer_textures,
+                    &gpu.layer_sampler,
+                );
+            } else {
+                write_layer_texture_bytes(&gpu.queue, &slot.texture, width, height, pixels);
+            }
+        }
+    }
+
+    /// Releases `layer_idx` (`0..4`) uploaded media and resets its GPU texture to 1×1 black.
+    pub fn clear_layer_texture(&mut self, layer_idx: usize) {
+        if layer_idx >= 4 {
+            return;
+        }
+        self.cpu_layer_textures[layer_idx] = None;
+        self.layer_use_texture[layer_idx] = false;
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            let default_px = [0u8, 0, 0, 255];
+            let slot = &mut gpu.layer_textures[layer_idx];
+            if slot.width != 1 || slot.height != 1 {
+                *slot = create_layer_texture(&gpu.device, &gpu.queue, layer_idx, 1, 1, &default_px);
+                gpu.bind_group = build_stage_bind_group(
+                    &gpu.device,
+                    &gpu.bind_group_layout,
+                    &gpu.uniform_buffer,
+                    &gpu.layer_textures,
+                    &gpu.layer_sampler,
+                );
+            } else {
+                write_layer_texture_bytes(&gpu.queue, &slot.texture, 1, 1, &default_px);
+            }
+        }
+    }
+
+    /// Toggles whether `layer_idx` (`0..4`) samples its uploaded texture instead of its procedural shader.
+    pub fn set_layer_use_texture(&mut self, layer_idx: usize, enabled: bool) {
+        if layer_idx < 4 {
+            self.layer_use_texture[layer_idx] = enabled;
+        }
+    }
+
+    /// Returns whether `layer_idx` (`0..4`) currently samples an uploaded texture.
+    pub fn layer_use_texture(&self, layer_idx: usize) -> bool {
+        self.layer_use_texture.get(layer_idx).copied().unwrap_or(false)
+    }
+
+    /// Sets the active 4-corner perspective slice warp and edge-blend configuration for `render_composite`.
+    pub fn set_slice_warp(&mut self, warp: SliceWarpInput) {
+        self.slice_warp = warp;
+    }
+
+    /// Returns the active 4-corner perspective slice warp configuration.
+    pub fn slice_warp(&self) -> SliceWarpInput {
+        self.slice_warp
+    }
+
+    /// Renders the full 4-layer composite + transition + post-FX + configured slice warp into BGRA8.
     pub fn render_composite(
         &mut self,
         params: &StageCompositeParams,
+        width: u32,
+        height: u32,
+    ) -> RenderedFrame {
+        let warp = self.slice_warp;
+        let use_tex = self.layer_use_texture;
+        self.render_composite_internal(params, &warp, use_tex, width, height)
+    }
+
+    /// Renders the full 4-layer composite with an explicit 4-corner perspective slice warp override.
+    pub fn render_composite_with_warp(
+        &mut self,
+        params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        width: u32,
+        height: u32,
+    ) -> RenderedFrame {
+        let use_tex = self.layer_use_texture;
+        self.render_composite_internal(params, warp, use_tex, width, height)
+    }
+
+    fn render_composite_internal(
+        &mut self,
+        params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        use_texture: [bool; 4],
         width: u32,
         height: u32,
     ) -> RenderedFrame {
@@ -481,21 +666,23 @@ impl OffscreenStageRenderer {
         let h = height.max(1);
 
         if let Some(gpu) = self.gpu.as_mut()
-            && let Some(frame) = Self::render_gpu(gpu, params, w, h)
+            && let Some(frame) = Self::render_gpu(gpu, params, warp, use_texture, w, h)
         {
             return frame;
         }
 
-        cpu_fallback::render_composite(params, w, h)
+        cpu_fallback::render_composite_full(params, warp, &self.cpu_layer_textures, use_texture, w, h)
     }
 
     fn render_gpu(
         gpu: &mut GpuState,
         params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        use_texture: [bool; 4],
         width: u32,
         height: u32,
     ) -> Option<RenderedFrame> {
-        let uniform_bytes = pack_uniforms(params, width, height);
+        let uniform_bytes = pack_uniforms(params, warp, use_texture, width, height);
         gpu.queue
             .write_buffer(&gpu.uniform_buffer, 0, &uniform_bytes);
 
@@ -629,6 +816,174 @@ impl OffscreenStageRenderer {
     }
 }
 
+fn layer_tex_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn write_layer_texture_bytes(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bgra,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn create_layer_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    idx: usize,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> LayerTextureSlot {
+    let label = format!("voidcast-layer-tex-{idx}");
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    write_layer_texture_bytes(queue, &texture, width, height, bgra);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    LayerTextureSlot {
+        texture,
+        view,
+        width,
+        height,
+    }
+}
+
+fn build_stage_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    layer_textures: &[LayerTextureSlot; 4],
+    layer_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("stage-compositor-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&layer_textures[0].view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&layer_textures[1].view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&layer_textures[2].view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&layer_textures[3].view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(layer_sampler),
+            },
+        ],
+    })
+}
+
+/// Computes the 3x3 inverse projective homography mapping normalized screen `(sx, sy)` to
+/// source stage `(u, v) in [0, 1]^2` for output quad corners `[TL, TR, BR, BL]`.
+pub fn compute_inverse_homography(corners: &[[f32; 2]; 4]) -> [[f32; 3]; 3] {
+    let [x0, y0] = corners[0];
+    let [x1, y1] = corners[1];
+    let [x2, y2] = corners[2];
+    let [x3, y3] = corners[3];
+
+    let dx1 = x1 - x2;
+    let dy1 = y1 - y2;
+    let dx2 = x3 - x2;
+    let dy2 = y3 - y2;
+    let sx = x0 - x1 + x2 - x3;
+    let sy = y0 - y1 + y2 - y3;
+    let denom = dx1 * dy2 - dx2 * dy1;
+
+    if denom.abs() < 1e-8 {
+        // Degenerate quad: map every pixel outside [0, 1]^2 so it renders pure black safely.
+        return [[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
+    }
+
+    let (g, h) = if sx.abs() < 1e-7 && sy.abs() < 1e-7 {
+        (0.0, 0.0)
+    } else {
+        (
+            (sx * dy2 - sy * dx2) / denom,
+            (dx1 * sy - dy1 * sx) / denom,
+        )
+    };
+
+    let a = x1 - x0 + g * x1;
+    let b = x3 - x0 + h * x3;
+    let c = x0;
+    let d = y1 - y0 + g * y1;
+    let e = y3 - y0 + h * y3;
+    let f = y0;
+
+    let c00 = e - f * h;
+    let c01 = -(d - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+
+    if det.abs() < 1e-9 || !det.is_finite() {
+        return [[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
+    }
+
+    let inv_det = 1.0 / det;
+    [
+        [(e - f * h) * inv_det, (c * h - b) * inv_det, (b * f - c * e) * inv_det],
+        [(f * g - d) * inv_det, (a - c * g) * inv_det, (c * d - a * f) * inv_det],
+        [(d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det],
+    ]
+}
+
 fn push_vec4_f32(buf: &mut [u8], cursor: &mut usize, v: [f32; 4]) {
     for x in v {
         buf[*cursor..*cursor + 4].copy_from_slice(&x.to_le_bytes());
@@ -643,7 +998,13 @@ fn push_vec4_u32(buf: &mut [u8], cursor: &mut usize, v: [u32; 4]) {
     }
 }
 
-fn pack_uniforms(params: &StageCompositeParams, width: u32, height: u32) -> [u8; UNIFORM_BUFFER_SIZE] {
+fn pack_uniforms(
+    params: &StageCompositeParams,
+    warp: &SliceWarpInput,
+    use_texture: [bool; 4],
+    width: u32,
+    height: u32,
+) -> [u8; UNIFORM_BUFFER_SIZE] {
     let mut out = [0u8; UNIFORM_BUFFER_SIZE];
     let mut c = 0usize;
 
@@ -713,12 +1074,19 @@ fn pack_uniforms(params: &StageCompositeParams, width: u32, height: u32) -> [u8;
         ],
     );
 
-    for layer in &params.layers {
+    for (idx, layer) in params.layers.iter().enumerate() {
+        let active_mode = if !layer.active {
+            0u32
+        } else if use_texture[idx] {
+            2u32
+        } else {
+            1u32
+        };
         push_vec4_u32(
             &mut out,
             &mut c,
             [
-                u32::from(layer.active),
+                active_mode,
                 layer.shader as u32,
                 layer.blend as u32,
                 layer.bus as u32,
@@ -740,6 +1108,38 @@ fn pack_uniforms(params: &StageCompositeParams, width: u32, height: u32) -> [u8;
             ],
         );
     }
+
+    let h_inv = if warp.enabled {
+        compute_inverse_homography(&warp.corners)
+    } else {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    };
+    push_vec4_f32(
+        &mut out,
+        &mut c,
+        [
+            h_inv[0][0],
+            h_inv[0][1],
+            h_inv[0][2],
+            if warp.enabled { 1.0 } else { 0.0 },
+        ],
+    );
+    push_vec4_f32(
+        &mut out,
+        &mut c,
+        [h_inv[1][0], h_inv[1][1], h_inv[1][2], warp.gamma.max(0.1)],
+    );
+    push_vec4_f32(&mut out, &mut c, [h_inv[2][0], h_inv[2][1], h_inv[2][2], 0.0]);
+    push_vec4_f32(
+        &mut out,
+        &mut c,
+        [
+            warp.edge_blend[0].clamp(0.0, 0.5),
+            warp.edge_blend[1].clamp(0.0, 0.5),
+            warp.edge_blend[2].clamp(0.0, 0.5),
+            warp.edge_blend[3].clamp(0.0, 0.5),
+        ],
+    );
 
     debug_assert_eq!(c, UNIFORM_BUFFER_SIZE);
     out
@@ -1770,12 +2170,60 @@ pub(crate) mod cpu_fallback {
         uv
     }
 
-    fn eval_composite(params: &StageCompositeParams, uv_raw: [f32; 2], aspect: f32, res_y: f32) -> [f32; 3] {
+    fn sample_cpu_texture(tex: Option<&(u32, u32, Vec<u8>)>, luv: [f32; 2]) -> [f32; 4] {
+        let Some((w, h, data)) = tex else {
+            return [0.0, 0.0, 0.0, 1.0];
+        };
+        if *w == 0 || *h == 0 || data.len() < (*w as usize) * (*h as usize) * 4 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let u = luv[0].clamp(0.0, 1.0);
+        let v = luv[1].clamp(0.0, 1.0);
+        let fx = (u * (*w as f32) - 0.5).clamp(0.0, (*w - 1) as f32);
+        let fy = (v * (*h as f32) - 0.5).clamp(0.0, (*h - 1) as f32);
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(*w - 1);
+        let y1 = (y0 + 1).min(*h - 1);
+        let tx = fx - (x0 as f32);
+        let ty = fy - (y0 as f32);
+
+        let fetch = |x: u32, y: u32| -> [f32; 4] {
+            let idx = ((y as usize) * (*w as usize) + (x as usize)) * 4;
+            [
+                data[idx + 2] as f32 / 255.0,
+                data[idx + 1] as f32 / 255.0,
+                data[idx] as f32 / 255.0,
+                data[idx + 3] as f32 / 255.0,
+            ]
+        };
+        let p00 = fetch(x0, y0);
+        let p10 = fetch(x1, y0);
+        let p01 = fetch(x0, y1);
+        let p11 = fetch(x1, y1);
+
+        let mut out = [0.0f32; 4];
+        for c in 0..4 {
+            let top = p00[c] + (p10[c] - p00[c]) * tx;
+            let bot = p01[c] + (p11[c] - p01[c]) * tx;
+            out[c] = top + (bot - top) * ty;
+        }
+        out
+    }
+
+    fn eval_composite(
+        params: &StageCompositeParams,
+        layer_textures: &[Option<(u32, u32, Vec<u8>)>; 4],
+        use_texture: [bool; 4],
+        uv_raw: [f32; 2],
+        aspect: f32,
+        res_y: f32,
+    ) -> [f32; 3] {
         let uv = apply_spatial_fx_uv(params, uv_raw, aspect);
         let crossfader = params.crossfader.clamp(0.0, 1.0);
         let mut canvas = [0.0f32, 0.0, 0.0];
 
-        for layer in &params.layers {
+        for (idx, layer) in params.layers.iter().enumerate() {
             if !layer.active || layer.bypassed {
                 continue;
             }
@@ -1797,19 +2245,27 @@ pub(crate) mod cpu_fallback {
                 continue;
             }
 
-            let layer_time = params.time_sec + layer.playhead * 4.0;
-            let ctx = ShaderCtx {
-                aspect,
-                res_y,
-                t: layer_time,
-                beat: params.beat_phase,
-                low: params.fft_low,
-                mid: params.fft_mid,
-                high: params.fft_high,
-                seed: layer.variant_seed,
-            };
-            let src = eval_shader(layer.shader, luv, &ctx);
-            canvas = apply_blend(canvas, src, eff_alpha, layer.blend);
+            if use_texture[idx] {
+                let texel = sample_cpu_texture(layer_textures[idx].as_ref(), luv);
+                let tex_alpha = eff_alpha * texel[3];
+                if tex_alpha > 0.0001 {
+                    canvas = apply_blend(canvas, [texel[0], texel[1], texel[2]], tex_alpha, layer.blend);
+                }
+            } else {
+                let layer_time = params.time_sec + layer.playhead * 4.0;
+                let ctx = ShaderCtx {
+                    aspect,
+                    res_y,
+                    t: layer_time,
+                    beat: params.beat_phase,
+                    low: params.fft_low,
+                    mid: params.fft_mid,
+                    high: params.fft_high,
+                    seed: layer.variant_seed,
+                };
+                let src = eval_shader(layer.shader, luv, &ctx);
+                canvas = apply_blend(canvas, src, eff_alpha, layer.blend);
+            }
         }
 
         let t_mix = params.transition_mix.clamp(0.0, 1.0);
@@ -1832,7 +2288,20 @@ pub(crate) mod cpu_fallback {
         canvas
     }
 
+    #[allow(dead_code)]
     pub fn render_composite(params: &StageCompositeParams, width: u32, height: u32) -> RenderedFrame {
+        let empty: [Option<(u32, u32, Vec<u8>)>; 4] = [None, None, None, None];
+        render_composite_full(params, &SliceWarpInput::default(), &empty, [false; 4], width, height)
+    }
+
+    pub fn render_composite_full(
+        params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        layer_textures: &[Option<(u32, u32, Vec<u8>)>; 4],
+        use_texture: [bool; 4],
+        width: u32,
+        height: u32,
+    ) -> RenderedFrame {
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
         if params.blackout {
             for px in bgra.chunks_exact_mut(4) {
@@ -1853,18 +2322,65 @@ pub(crate) mod cpu_fallback {
         let aspect = wf / hf;
         let inv_w = 1.0 / wf;
         let master = params.master_opacity.clamp(0.0, 1.0);
+        let h_inv = if warp.enabled {
+            compute_inverse_homography(&warp.corners)
+        } else {
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        };
+        let gamma = warp.gamma.max(0.1);
 
         for y in 0..height {
-            let v = (y as f32 + 0.5) / hf;
+            let sy = (y as f32 + 0.5) / hf;
             for x in 0..width {
-                let u = (x as f32 + 0.5) / wf;
-                let mut col = eval_composite(params, [u, v], aspect, hf);
+                let sx = (x as f32 + 0.5) / wf;
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+
+                let (u, v, edge_att) = if warp.enabled {
+                    let w_u = h_inv[0][0] * sx + h_inv[0][1] * sy + h_inv[0][2];
+                    let w_v = h_inv[1][0] * sx + h_inv[1][1] * sy + h_inv[1][2];
+                    let w_w = h_inv[2][0] * sx + h_inv[2][1] * sy + h_inv[2][2];
+                    if w_w <= 1e-5 {
+                        bgra[idx] = 0;
+                        bgra[idx + 1] = 0;
+                        bgra[idx + 2] = 0;
+                        bgra[idx + 3] = 255;
+                        continue;
+                    }
+                    let su = w_u / w_w;
+                    let sv = w_v / w_w;
+                    if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
+                        bgra[idx] = 0;
+                        bgra[idx + 1] = 0;
+                        bgra[idx + 2] = 0;
+                        bgra[idx + 3] = 255;
+                        continue;
+                    }
+                    let mut att = 1.0f32;
+                    let eb = warp.edge_blend;
+                    if eb[0] > 0.0001 {
+                        att *= smoothstep(0.0, eb[0].clamp(0.0, 0.5), su).powf(gamma);
+                    }
+                    if eb[1] > 0.0001 {
+                        att *= smoothstep(0.0, eb[1].clamp(0.0, 0.5), 1.0 - su).powf(gamma);
+                    }
+                    if eb[2] > 0.0001 {
+                        att *= smoothstep(0.0, eb[2].clamp(0.0, 0.5), sv).powf(gamma);
+                    }
+                    if eb[3] > 0.0001 {
+                        att *= smoothstep(0.0, eb[3].clamp(0.0, 0.5), 1.0 - sv).powf(gamma);
+                    }
+                    (su, sv, att)
+                } else {
+                    (sx, sy, 1.0)
+                };
+
+                let mut col = eval_composite(params, layer_textures, use_texture, [u, v], aspect, hf);
 
                 if !params.global_bypass {
                     if params.fx.rgb_shift_enabled && params.fx.rgb_shift_px > 0.001 {
                         let dx = params.fx.rgb_shift_px * inv_w;
-                        let r_tap = eval_composite(params, [u + dx, v], aspect, hf)[0];
-                        let b_tap = eval_composite(params, [u - dx, v], aspect, hf)[2];
+                        let r_tap = eval_composite(params, layer_textures, use_texture, [u + dx, v], aspect, hf)[0];
+                        let b_tap = eval_composite(params, layer_textures, use_texture, [u - dx, v], aspect, hf)[2];
                         col = [r_tap, col[1], b_tap];
                     }
                     if params.fx.bloom_intensity > 0.001 {
@@ -1902,8 +2418,7 @@ pub(crate) mod cpu_fallback {
                     }
                 }
 
-                let out = clamp3(scale3(aces_tonemap(col), master));
-                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                let out = clamp3(scale3(aces_tonemap(col), master * edge_att));
                 bgra[idx] = (out[2] * 255.0 + 0.5) as u8;
                 bgra[idx + 1] = (out[1] * 255.0 + 0.5) as u8;
                 bgra[idx + 2] = (out[0] * 255.0 + 0.5) as u8;
@@ -2355,5 +2870,213 @@ mod tests {
             );
         }
         });
+    }
+
+    #[test]
+    fn png_media_uploads_to_gpu_texture_and_composites_with_blend_and_fx() {
+        use crate::media::{MediaKind, LocalMediaPlayer};
+        use image::RgbaImage;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join("voidcast_gpu_png_composite");
+        let _ = fs::create_dir_all(&dir);
+        let png_path = dir.join("terracotta_test.png");
+
+        // Bright orange-red RGBA (R=240, G=100, B=30, A=255)
+        let mut img = RgbaImage::new(64, 64);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([240, 100, 30, 255]);
+        }
+        img.save(&png_path).unwrap();
+
+        let mut player = LocalMediaPlayer::open(&png_path).unwrap();
+        assert_eq!(player.kind(), MediaKind::Image);
+        let (tw, th, bgra) = player.poll_latest_frame().unwrap();
+
+        with_renderer(|renderer| {
+            renderer.upload_layer_texture(0, tw, th, &bgra);
+            assert!(renderer.layer_use_texture(0));
+
+            let mut params = StageCompositeParams::default();
+            params.layers[0] = LayerRenderInput {
+                active: true,
+                opacity: 1.0,
+                blend: BlendModeGpu::Alpha,
+                bus: CrossfaderBusGpu::Thru,
+                ..Default::default()
+            };
+
+            let frame = renderer.render_composite(&params, 256, 144);
+            let center = ((72 * 256) + 128) * 4;
+            let b = frame.bgra[center];
+            let g = frame.bgra[center + 1];
+            let r = frame.bgra[center + 2];
+            assert!(
+                r > g && g > b && r > 150,
+                "expected ACES-tonemapped terracotta center pixel (R > G > B, R > 150), got BGRA=[{b},{g},{r},{}]",
+                frame.bgra[center + 3]
+            );
+
+            // Verify chroma saturation FX works on real uploaded texture
+            let mut mono_params = params;
+            mono_params.fx.chroma_enabled = true;
+            mono_params.fx.chroma_sat = 0.0;
+            let mono = renderer.render_composite(&mono_params, 256, 144);
+            assert_eq!(mono.bgra[center], mono.bgra[center + 1]);
+            assert_eq!(mono.bgra[center + 1], mono.bgra[center + 2]);
+
+            // Verify rotated layer texture has crisp black borders (no stretched edge streaks)
+            let mut rot_params = params;
+            rot_params.layers[0].scale = 0.45;
+            rot_params.layers[0].rotation_rad = 0.4;
+            let rot = renderer.render_composite(&rot_params, 256, 144);
+            assert_eq!(&rot.bgra[0..4], &[0, 0, 0, 255]);
+
+            renderer.clear_layer_texture(0);
+            assert!(!renderer.layer_use_texture(0));
+        });
+
+        let _ = fs::remove_file(&png_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn animated_gif_uploads_multiple_frames_to_gpu_compositor() {
+        use crate::media::LocalMediaPlayer;
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, RgbaImage};
+        use std::fs;
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join("voidcast_gpu_gif_composite");
+        let _ = fs::create_dir_all(&dir);
+        let gif_path = dir.join("anim_bars.gif");
+
+        {
+            let f = fs::File::create(&gif_path).unwrap();
+            let mut enc = GifEncoder::new(f);
+            let mut f1 = RgbaImage::new(32, 32);
+            for p in f1.pixels_mut() {
+                *p = image::Rgba([255, 20, 20, 255]);
+            }
+            let mut f2 = RgbaImage::new(32, 32);
+            for p in f2.pixels_mut() {
+                *p = image::Rgba([20, 20, 255, 255]);
+            }
+            enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(20, 1)))
+                .unwrap();
+            enc.encode_frame(Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(20, 1)))
+                .unwrap();
+        }
+
+        let mut player = LocalMediaPlayer::open(&gif_path).unwrap();
+        let (w1, h1, bgra1) = player.poll_latest_frame().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let (w2, h2, bgra2) = player.poll_latest_frame().unwrap();
+
+        with_renderer(|renderer| {
+            let mut params = StageCompositeParams::default();
+            params.layers[1] = LayerRenderInput {
+                active: true,
+                opacity: 1.0,
+                blend: BlendModeGpu::Alpha,
+                ..Default::default()
+            };
+
+            renderer.upload_layer_texture(1, w1, h1, &bgra1);
+            let out1 = renderer.render_composite(&params, 128, 72);
+            renderer.upload_layer_texture(1, w2, h2, &bgra2);
+            let out2 = renderer.render_composite(&params, 128, 72);
+
+            let c = ((36 * 128) + 64) * 4;
+            assert!(out1.bgra[c + 2] > out1.bgra[c]); // frame 1 red > blue
+            assert!(out2.bgra[c] > out2.bgra[c + 2]); // frame 2 blue > red
+
+            renderer.clear_layer_texture(1);
+        });
+
+        let _ = fs::remove_file(&gif_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn slice_warp_4corner_homography_and_edge_blend_gpu_and_cpu() {
+        let warp = SliceWarpInput {
+            enabled: true,
+            // Skewed inset quad inside [0.2..0.8] x [0.15..0.85]
+            corners: [[0.22, 0.16], [0.80, 0.24], [0.76, 0.84], [0.20, 0.80]],
+            edge_blend: [0.20, 0.20, 0.0, 0.0],
+            gamma: 2.2,
+        };
+
+        // Solid bright white-ish texture (200, 200, 200, 255) on layer 0
+        let tex_w = 32u32;
+        let tex_h = 32u32;
+        let mut tex_bgra = vec![0u8; (tex_w * tex_h * 4) as usize];
+        for px in tex_bgra.chunks_exact_mut(4) {
+            px[0] = 220;
+            px[1] = 220;
+            px[2] = 220;
+            px[3] = 255;
+        }
+
+        let mut params = StageCompositeParams::default();
+        params.layers[0] = LayerRenderInput {
+            active: true,
+            opacity: 1.0,
+            blend: BlendModeGpu::Alpha,
+            ..Default::default()
+        };
+
+        with_renderer(|renderer| {
+            renderer.upload_layer_texture(0, tex_w, tex_h, &tex_bgra);
+            let gpu_frame = renderer.render_composite_with_warp(&params, &warp, 256, 144);
+
+            // Outer screen corners must be pure stage black (#000000)
+            assert_eq!(&gpu_frame.bgra[0..4], &[0, 0, 0, 255]);
+            let br_idx = ((143 * 256) + 255) * 4;
+            assert_eq!(&gpu_frame.bgra[br_idx..br_idx + 4], &[0, 0, 0, 255]);
+
+            // Center of quad (128, 72) must be bright (> 150)
+            let center_idx = ((72 * 256) + 128) * 4;
+            let center_luma = gpu_frame.bgra[center_idx];
+            assert!(
+                center_luma > 150,
+                "expected bright center pixel inside warped quad, got {center_luma}"
+            );
+
+            // Pixel near left edge of warped quad (~x = 64 -> normalized 0.25, inside 20% left feather)
+            // must be significantly attenuated compared to center_luma!
+            let left_blend_idx = ((72 * 256) + 64) * 4;
+            let left_luma = gpu_frame.bgra[left_blend_idx];
+            assert!(
+                left_luma > 0 && left_luma < center_luma / 2,
+                "expected soft edge-blend attenuation near left quad edge (left={left_luma}, center={center_luma})"
+            );
+
+            renderer.clear_layer_texture(0);
+        });
+
+        // Verify CPU fallback parity for slice_warp + texture sampling
+        let textures: [Option<(u32, u32, Vec<u8>)>; 4] = [
+            Some((tex_w, tex_h, tex_bgra)),
+            None,
+            None,
+            None,
+        ];
+        let cpu_frame = cpu_fallback::render_composite_full(
+            &params,
+            &warp,
+            &textures,
+            [true, false, false, false],
+            256,
+            144,
+        );
+        assert_eq!(&cpu_frame.bgra[0..4], &[0, 0, 0, 255]);
+        let center_idx = ((72 * 256) + 128) * 4;
+        let left_blend_idx = ((72 * 256) + 64) * 4;
+        assert!(cpu_frame.bgra[center_idx] > 150);
+        assert!(cpu_frame.bgra[left_blend_idx] > 0 && cpu_frame.bgra[left_blend_idx] < cpu_frame.bgra[center_idx] / 2);
     }
 }

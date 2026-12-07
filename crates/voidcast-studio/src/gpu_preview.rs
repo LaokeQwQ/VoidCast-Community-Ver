@@ -8,14 +8,17 @@
 //! - Enforces GPUI Atlas zero-leak discipline: drains `pending_drops` via
 //!   `window.drop_image(prev)` BEFORE painting new frames so atlas pages recycle cleanly.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
+use voidcast_native::media::LocalMediaPlayer;
 use voidcast_native::renderer::{
     BlendModeGpu, CrossfaderBusGpu, FxChainInput, LayerRenderInput, OffscreenStageRenderer,
-    RenderedFrame, StageCompositeParams, StarterShader,
+    RenderedFrame, SliceWarpInput, StageCompositeParams, StarterShader,
 };
 
 use crate::telemetry::TelemetryBank;
@@ -74,13 +77,21 @@ fn eval_mod(source: ModSource, time_sec: f32, beat_phase: f32, fft: f32) -> f32 
     }
 }
 
+/// Converts raw BGRA8 pixels (`width * height * 4`) into `Arc<RenderImage>` with ZERO swap.
+pub fn bgra_bytes_to_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra)?;
+    let img_frame = Frame::new(buf);
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(img_frame, 1))))
+}
+
 /// Converts a 64px-aligned `Bgra8Unorm` frame from `OffscreenStageRenderer` into `Arc<RenderImage>`
 /// with ZERO CPU channel swapping (`DirectXAtlas`/`BladeAtlas`/`MetalAtlas` consume BGRA8 directly).
 pub fn bgra_frame_to_render_image(frame: RenderedFrame) -> Option<Arc<RenderImage>> {
-    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(frame.width, frame.height, frame.bgra)?;
-    let img_frame = Frame::new(buf);
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(img_frame, 1))))
+    bgra_bytes_to_render_image(frame.width, frame.height, frame.bgra)
 }
 
 /// Synchronously decodes an embedded PNG into a GPUI-ready premultiplied-BGRA `Arc<RenderImage>`
@@ -105,8 +116,10 @@ pub fn load_png_as_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }
 
+type CachedMediaFrame = (u32, u32, Arc<Vec<u8>>);
+
 /// Persistent GPU preview/compositor pipeline backing Studio monitors, 12 starter shaders,
-/// 5 Effect Clips, and Splash Hero showcase renders.
+/// 5 Effect Clips, local media textures (`LocalMediaPlayer`), and Splash Hero showcase renders.
 pub struct GpuPreviewPipeline {
     renderer: OffscreenStageRenderer,
     pub program_image: Option<Arc<RenderImage>>,
@@ -115,7 +128,11 @@ pub struct GpuPreviewPipeline {
     pub splash_backdrop_image: Option<Arc<RenderImage>>,
     pub starter_thumbs: [Option<Arc<RenderImage>>; 12],
     pub fx_thumbs: [Option<Arc<RenderImage>>; 5],
-    pub matrix_thumbs: [[Option<Arc<RenderImage>>; 8]; 5],
+    pub matrix_thumbs: [[Option<Arc<RenderImage>>; 10]; 5],
+    pub custom_thumbs: HashMap<(u16, u16), Arc<RenderImage>>,
+    media_players: HashMap<(u16, u16), LocalMediaPlayer>,
+    cached_media_frames: HashMap<(u16, u16), CachedMediaFrame>,
+    active_tex_slots: [Option<(u16, u16)>; 4],
     pending_drops: Vec<Arc<RenderImage>>,
     frame_counter: u64,
     pub last_render_ms: f32,
@@ -138,9 +155,118 @@ impl GpuPreviewPipeline {
             starter_thumbs: std::array::from_fn(|_| None),
             fx_thumbs: std::array::from_fn(|_| None),
             matrix_thumbs: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            custom_thumbs: HashMap::new(),
+            media_players: HashMap::new(),
+            cached_media_frames: HashMap::new(),
+            active_tex_slots: [None; 4],
             pending_drops: Vec::with_capacity(64),
             frame_counter: 0,
             last_render_ms: 0.0,
+        }
+    }
+
+    /// Loads a local media file via `LocalMediaPlayer` for slot `(layer, col)`, caches its
+    /// `256x144` thumbnail, and prepares live frame streaming to GPU texture memory.
+    pub fn load_media_for_slot(
+        &mut self,
+        layer: u16,
+        col: u16,
+        path: &Path,
+    ) -> Result<(String, (u32, u32)), String> {
+        let mut player = LocalMediaPlayer::open(path)?;
+        let meta = player.metadata().clone();
+        if let Some((tw, th, t_bgra)) = player.thumbnail() {
+            if let Some(thumb_img) = bgra_bytes_to_render_image(tw, th, (*t_bgra).clone()) {
+                if let Some(prev) = self.custom_thumbs.insert((layer, col), thumb_img) {
+                    self.pending_drops.push(prev);
+                }
+            }
+        }
+        if let Some((fw, fh, f_bgra)) = player.poll_latest_frame() {
+            self.cached_media_frames
+                .insert((layer, col), (fw, fh, f_bgra));
+        }
+        self.media_players.insert((layer, col), player);
+        self.active_tex_slots = [None; 4];
+        Ok((meta.codec, (meta.width, meta.height)))
+    }
+
+    /// Removes any loaded `LocalMediaPlayer` & thumbnail from slot `(layer, col)`.
+    pub fn clear_slot_media(&mut self, layer: u16, col: u16) {
+        self.media_players.remove(&(layer, col));
+        self.cached_media_frames.remove(&(layer, col));
+        if let Some(prev) = self.custom_thumbs.remove(&(layer, col)) {
+            self.pending_drops.push(prev);
+        }
+        if usize::from(layer) < 4 && self.active_tex_slots[usize::from(layer)] == Some((layer, col))
+        {
+            self.renderer.clear_layer_texture(usize::from(layer));
+            self.active_tex_slots[usize::from(layer)] = None;
+        }
+    }
+
+    /// Syncs `LocalMediaPlayer` playback state & streams active frames into `OffscreenStageRenderer`.
+    pub fn sync_workspace_media(&mut self, ws: &StudioWorkspace) {
+        for slot in &ws.clip_matrix.slots {
+            if let Some(path_str) = &slot.media_path {
+                let key = (slot.layer, slot.column);
+                if !self.media_players.contains_key(&key) {
+                    let _ = self.load_media_for_slot(slot.layer, slot.column, Path::new(path_str));
+                }
+            }
+        }
+
+        if let Some((sl, sc)) = ws.arena.selected_clip {
+            if let Some(player) = self.media_players.get_mut(&(sl, sc)) {
+                if ws.arena.clip_playing {
+                    if player.is_paused() {
+                        player.resume();
+                    }
+                } else if !player.is_paused() {
+                    player.pause();
+                }
+                player.set_speed(ws.arena.clip_speed);
+            }
+        }
+
+        for gpu_idx in 0..4usize {
+            let active_slot = ws
+                .clip_matrix
+                .active_slot_per_layer
+                .get(gpu_idx)
+                .copied()
+                .flatten()
+                .and_then(|id| ws.clip_matrix.slots.get(id as usize));
+
+            let Some(slot) = active_slot else {
+                if self.active_tex_slots[gpu_idx].is_some() {
+                    self.renderer.set_layer_use_texture(gpu_idx, false);
+                    self.active_tex_slots[gpu_idx] = None;
+                }
+                continue;
+            };
+
+            if slot.media_path.is_some() {
+                let key = (slot.layer, slot.column);
+                let mut uploaded_now = false;
+                if let Some(player) = self.media_players.get_mut(&key) {
+                    if let Some((w, h, bgra)) = player.poll_latest_frame() {
+                        self.renderer.upload_layer_texture(gpu_idx, w, h, &bgra);
+                        self.cached_media_frames.insert(key, (w, h, bgra));
+                        uploaded_now = true;
+                    }
+                }
+                if !uploaded_now && self.active_tex_slots[gpu_idx] != Some(key) {
+                    if let Some((w, h, bgra)) = self.cached_media_frames.get(&key) {
+                        self.renderer.upload_layer_texture(gpu_idx, *w, *h, bgra);
+                    }
+                }
+                self.renderer.set_layer_use_texture(gpu_idx, true);
+                self.active_tex_slots[gpu_idx] = Some(key);
+            } else if self.active_tex_slots[gpu_idx].is_some() {
+                self.renderer.set_layer_use_texture(gpu_idx, false);
+                self.active_tex_slots[gpu_idx] = None;
+            }
         }
     }
 
@@ -258,10 +384,9 @@ impl GpuPreviewPipeline {
                 .copied()
                 .flatten();
 
-            let active_shader = active_slot_id
-                .and_then(|id| ws.clip_matrix.slots.get(id as usize))
-                .and_then(|slot| slot.shader_kind)
-                .map(shader_from_id);
+            let active_slot = active_slot_id.and_then(|id| ws.clip_matrix.slots.get(id as usize));
+            let active_shader = active_slot.and_then(|slot| slot.shader_kind).map(shader_from_id);
+            let has_media_tex = active_slot.and_then(|slot| slot.media_path.as_ref()).is_some();
 
             let base_op = ws
                 .clip_matrix
@@ -274,7 +399,7 @@ impl GpuPreviewPipeline {
             let rot_mod = eval_mod(strip.mod_rotation, time_sec, beat_phase, fft_mid) * 0.6;
 
             let muted_by_solo = any_solo && !strip.solo;
-            layer_out.active = active_shader.is_some() && !muted_by_solo;
+            layer_out.active = (active_shader.is_some() || has_media_tex) && !muted_by_solo;
             layer_out.shader = active_shader.unwrap_or(StarterShader::ObsidianMonolith);
             layer_out.opacity = (base_op + op_mod).clamp(0.0, 1.0);
             layer_out.blend = map_blend(strip.blend);
@@ -443,7 +568,7 @@ impl GpuPreviewPipeline {
         }
     }
 
-    /// Renders Program, Preview, 12 shader thumbnails, and 5 FX clip thumbnails.
+    /// Renders Program, Preview, 12 shader thumbnails, 5 FX clip thumbnails, and syncs live media textures.
     /// At frame 0, renders ALL 12 starter thumbnails + 5 FX thumbnails immediately so first paint is 100% populated.
     pub fn render_tick(
         &mut self,
@@ -453,12 +578,28 @@ impl GpuPreviewPipeline {
         freeze_program: bool,
     ) {
         let t0 = std::time::Instant::now();
+        self.sync_workspace_media(ws);
         let params = Self::build_composite_params(ws, telemetry, time_sec);
 
+        let warp = SliceWarpInput {
+            enabled: ws.arena.slice_warp_enabled,
+            corners: ws.arena.slice_corners,
+            edge_blend: if ws.arena.slice_warp_enabled {
+                ws.arena.edge_blend_4
+            } else {
+                [0.0; 4]
+            },
+            gamma: ws.arena.edge_blend_gamma,
+        };
+        self.renderer.set_slice_warp(warp);
+
         if !freeze_program || self.program_image.is_none() {
-            let prog_frame = self
-                .renderer
-                .render_composite(&params, PROGRAM_WIDTH, PROGRAM_HEIGHT);
+            let prog_frame = self.renderer.render_composite_with_warp(
+                &params,
+                &warp,
+                PROGRAM_WIDTH,
+                PROGRAM_HEIGHT,
+            );
             if let Some(new_img) = bgra_frame_to_render_image(prog_frame) {
                 if let Some(prev) = self.program_image.replace(new_img) {
                     self.pending_drops.push(prev);
@@ -466,22 +607,42 @@ impl GpuPreviewPipeline {
             }
         }
 
-        let pvw_shader = ws
-            .arena
-            .preview_shader
-            .map(shader_from_id)
-            .unwrap_or(StarterShader::LiquidChrome);
-        let pvw_frame = self.renderer.render_thumbnail_variant(
-            pvw_shader,
-            time_sec + 1.45,
-            ws.arena.beat_phase,
-            2.15,
-            PREVIEW_WIDTH,
-            PREVIEW_HEIGHT,
-        );
-        if let Some(new_pvw) = bgra_frame_to_render_image(pvw_frame) {
-            if let Some(prev) = self.preview_image.replace(new_pvw) {
-                self.pending_drops.push(prev);
+        let selected_media_thumb = ws.arena.selected_clip.and_then(|(sl, sc)| {
+            let slot = ws.clip_matrix.slot(sl, sc)?;
+            if slot.media_path.is_some() {
+                self.custom_thumbs.get(&(sl, sc)).cloned()
+            } else {
+                None
+            }
+        });
+
+        if let Some(media_pvw) = selected_media_thumb {
+            if let Some(prev) = self.preview_image.replace(media_pvw) {
+                // custom_thumbs are owned & reused; only drop if not one of our cached thumbs
+                if !self.custom_thumbs.values().any(|v| Arc::ptr_eq(v, &prev)) {
+                    self.pending_drops.push(prev);
+                }
+            }
+        } else {
+            let pvw_shader = ws
+                .arena
+                .preview_shader
+                .map(shader_from_id)
+                .unwrap_or(StarterShader::LiquidChrome);
+            let pvw_frame = self.renderer.render_thumbnail_variant(
+                pvw_shader,
+                time_sec + 1.45,
+                ws.arena.beat_phase,
+                2.15,
+                PREVIEW_WIDTH,
+                PREVIEW_HEIGHT,
+            );
+            if let Some(new_pvw) = bgra_frame_to_render_image(pvw_frame) {
+                if let Some(prev) = self.preview_image.replace(new_pvw) {
+                    if !self.custom_thumbs.values().any(|v| Arc::ptr_eq(v, &prev)) {
+                        self.pending_drops.push(prev);
+                    }
+                }
             }
         }
 
@@ -493,7 +654,7 @@ impl GpuPreviewPipeline {
                 self.update_fx_thumb(fx_idx, time_sec, ws.arena.beat_phase);
             }
             for (slot_idx, &(layer, col, sh_id, fx_kind)) in STARTER_SLOT_LAYOUT.iter().enumerate() {
-                if usize::from(layer) < 5 && usize::from(col) < 8 && fx_kind.is_none() {
+                if usize::from(layer) < 5 && usize::from(col) < 10 && fx_kind.is_none() {
                     self.update_matrix_thumb(
                         usize::from(layer),
                         usize::from(col),
@@ -513,7 +674,7 @@ impl GpuPreviewPipeline {
             }
             let slot_idx = (self.frame_counter as usize) % STARTER_SLOT_LAYOUT.len();
             let (layer, col, sh_id, fx_kind) = STARTER_SLOT_LAYOUT[slot_idx];
-            if usize::from(layer) < 5 && usize::from(col) < 8 && fx_kind.is_none() {
+            if usize::from(layer) < 5 && usize::from(col) < 10 && fx_kind.is_none() {
                 self.update_matrix_thumb(
                     usize::from(layer),
                     usize::from(col),
@@ -536,10 +697,13 @@ impl GpuPreviewPipeline {
         shader_id: u8,
         fx_kind: Option<EffectClipKind>,
     ) -> Option<Arc<RenderImage>> {
+        if let Some(custom) = self.custom_thumbs.get(&(layer as u16, col as u16)) {
+            return Some(custom.clone());
+        }
         if let Some(fx) = fx_kind {
             return self.fx_thumbs[(fx as usize) % 5].clone();
         }
-        if layer < 5 && col < 8 {
+        if layer < 5 && col < 10 {
             if let Some(img) = &self.matrix_thumbs[layer][col] {
                 return Some(img.clone());
             }

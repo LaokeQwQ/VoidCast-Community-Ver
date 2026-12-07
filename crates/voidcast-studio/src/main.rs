@@ -2,6 +2,7 @@
 //!
 //! Zero WebView, Zero Chromium, Zero browser dependency (Redline R2).
 
+pub mod file_browser;
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
 #[cfg(feature = "gpui-ui")]
@@ -10,6 +11,10 @@ pub mod i18n;
 #[cfg(feature = "gpui-ui")]
 pub mod icons;
 pub mod preview;
+pub mod real_midi;
+pub mod real_net_sync;
+#[cfg(feature = "gpui-ui")]
+pub mod stage_output;
 pub mod telemetry;
 pub mod theme;
 #[cfg(feature = "gpui-ui")]

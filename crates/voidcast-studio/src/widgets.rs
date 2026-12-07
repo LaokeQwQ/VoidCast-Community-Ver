@@ -21,6 +21,7 @@ use gpui::{
 use gpui_component::h_flex;
 
 use crate::i18n::Strings;
+use crate::icons::icon_svg;
 use crate::theme::{to_gpui_hsla, to_gpui_hsla_alpha, to_gpui_rgb, Color, StudioPalette};
 use crate::workspace::{
     ArenaDeckState, DjDeckStatus, GraphNodeKind, ModSource, NodeGraphCanvas, OutputSlice,
@@ -45,9 +46,16 @@ pub enum ParamDragId {
     ClipSpeed,
     ClipIn,
     ClipOut,
+    ClipOpacity,
+    ClipScale,
+    ClipPosX,
+    ClipPosY,
+    ClipRotZ,
     EdgeBlend,
+    EdgeBlendEdge(usize),
     SliceOffsetX,
     SliceOffsetY,
+    SliceCorner,
     ClipPlayhead,
 }
 
@@ -129,7 +137,7 @@ impl Render for EmptyDragGhost {
     }
 }
 
-/// Configuration for a Resolume-style recessed continuous horizontal parameter slider.
+/// Configuration for a Resolume Arena 7 `17px` full-bar inline horizontal parameter slider.
 pub struct RecessedSliderSpec<'a> {
     pub elem_id: &'a str,
     pub drag_id: ParamDragId,
@@ -145,25 +153,32 @@ pub struct RecessedSliderSpec<'a> {
     pub label_width_px: f32,
     pub value_width_px: f32,
     pub show_mod_badge: bool,
+    pub midi_badge: Option<SharedString>,
+    pub midi_armed: bool,
 }
 
 /// Callback type for cycling parameter modulation sources.
 pub type CycleModCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
-/// Configuration for a compact inline fader without label.
+/// Configuration for a compact inline fader without external label (Layer V/A/T & Master M).
 pub struct CompactFaderSpec<'a> {
     pub elem_id: &'a str,
     pub drag_id: ParamDragId,
     pub norm: f32,
+    pub value_text: Option<SharedString>,
+    pub height_px: f32,
     pub fill_color: Color,
     pub danger_mode: bool,
+    pub midi_badge: Option<SharedString>,
+    pub midi_armed: bool,
 }
 
-/// Renders a Resolume-style continuous-drag recessed horizontal parameter slider:
-/// - `#0b0b0a` recessed track with `1px` hairline border
-/// - Translucent tinted fill (`alpha 0.36`) + crisp `2px` bright leading cap edge
-/// - Optional center-zero hairline tick for bipolar params
-/// - Left mouse down jumps immediately, drag updates (`Shift` = 0.1×), right/double-click resets
+/// Renders an authentic Resolume Arena 7 `17px` full-bar horizontal inline parameter slider:
+/// - Left: tiny `▸` SVG disclosure triangle (clickable to cycle modulation) + `82px` aligned label
+/// - Right: `flex_1` `17px` `#131313` recessed trough (`1px` `#0c0c0c` border, `0px` radius)
+///   containing `#2f9e8f` (`alpha 0.55`) fill + `1.5px` `#45c4b0` leading edge + right-aligned
+///   crisp `"Consolas"` numeric readout INSIDE the recessed trough!
+/// - Optional Resolume translucent teal/blue MIDI shortcut overlay badge when `[M] MIDI 映射` is ON
 pub fn recessed_slider(
     spec: RecessedSliderSpec<'_>,
     p: StudioPalette,
@@ -174,9 +189,16 @@ pub fn recessed_slider(
 ) -> gpui::Div {
     let norm = spec.norm.clamp(0.0, 1.0);
     let fill = if spec.danger_mode {
-        p.destructive
+        p.arena_red()
     } else {
         spec.fill_color
+    };
+    let edge = if spec.danger_mode {
+        p.arena_red()
+    } else if fill == p.arena_teal() {
+        p.arena_teal_bright()
+    } else {
+        fill
     };
     let track_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let on_change = Rc::new(on_change);
@@ -188,14 +210,16 @@ pub fn recessed_slider(
         .relative()
         .flex_1()
         .h(px(spec.track_height_px))
-        .bg(to_gpui_rgb(p.well_bg()))
+        .bg(to_gpui_rgb(p.arena_well()))
         .border_1()
         .border_color(to_gpui_rgb(if spec.danger_mode {
-            p.destructive
+            p.arena_red()
+        } else if spec.midi_armed {
+            p.arena_teal_bright()
         } else {
-            p.hairline()
+            Color::hex(0x0c0c0c)
         }))
-        .rounded(px(2.0))
+        .rounded(px(0.0))
         .overflow_hidden()
         .cursor_ew_resize()
         .child({
@@ -209,12 +233,12 @@ pub fn recessed_slider(
             .absolute()
             .size_full()
         })
-        // Translucent fill (restrained 0.24 opacity)
+        // Desaturated Resolume teal fill (alpha 0.55)
         .child(
             div()
                 .h_full()
                 .w(gpui::relative(norm))
-                .bg(to_gpui_hsla_alpha(fill, 0.24)),
+                .bg(to_gpui_hsla_alpha(fill, 0.55)),
         );
 
     if spec.bipolar {
@@ -225,7 +249,7 @@ pub fn recessed_slider(
                 .bottom(px(2.0))
                 .left(gpui::relative(0.5))
                 .w(px(1.0))
-                .bg(to_gpui_hsla_alpha(p.steel_tertiary(), 0.7)),
+                .bg(to_gpui_hsla_alpha(p.arena_dim(), 0.8)),
         );
     }
 
@@ -239,48 +263,90 @@ pub fn recessed_slider(
                 .left_0()
                 .h(px(1.5))
                 .w(gpui::relative(mod_pos))
-                .bg(to_gpui_rgb(p.preview)),
+                .bg(to_gpui_rgb(p.arena_amber())),
         );
     }
 
-    // Crisp 1.5px bright leading edge
+    // Crisp 1.5px bright leading edge (#45c4b0)
     track = track.child(
         div()
             .absolute()
             .top_0()
             .bottom_0()
-            .left(gpui::relative((norm - 0.006).clamp(0.0, 0.99)))
+            .left(gpui::relative((norm - 0.008).clamp(0.0, 0.992)))
             .w(px(1.5))
-            .bg(to_gpui_rgb(fill)),
+            .bg(to_gpui_rgb(edge)),
     );
 
-    // Integrated subtle label + crisp tabular value inside tall tracks (>=17px)
-    let compact_inline_text = spec.track_height_px >= 16.5 && spec.label_width_px == 0.0;
-    if compact_inline_text {
+    // Crisp Consolas numeric readout INSIDE the recessed trough (+ optional mod tag on left)
+    let mut inner_overlay = h_flex()
+        .absolute()
+        .inset_0()
+        .px(px(5.0))
+        .justify_between()
+        .items_center();
+
+    if spec.label_width_px == 0.0 {
+        inner_overlay = inner_overlay.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgb(p.arena_text()))
+                .truncate()
+                .child(spec.label.clone()),
+        );
+    } else if spec.mod_source != ModSource::None {
+        inner_overlay = inner_overlay.child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(8.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(to_gpui_rgb(p.arena_amber()))
+                .child(spec.mod_source.short_label(s)),
+        );
+    } else {
+        inner_overlay = inner_overlay.child(div());
+    }
+
+    inner_overlay = inner_overlay.child(
+        div()
+            .font_family("Consolas")
+            .text_size(px(10.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(to_gpui_rgb(if spec.danger_mode {
+                p.arena_red()
+            } else {
+                p.arena_text()
+            }))
+            .child(spec.value_text.clone()),
+    );
+    track = track.child(inner_overlay);
+
+    // Optional Resolume translucent teal/blue MIDI Mapping overlay badge
+    if let Some(badge_txt) = spec.midi_badge {
         track = track.child(
-            h_flex()
+            div()
                 .absolute()
                 .inset_0()
-                .px(px(6.0))
-                .justify_between()
+                .bg(to_gpui_hsla_alpha(
+                    if spec.midi_armed {
+                        Color::hex(0x2f9e8f)
+                    } else {
+                        Color::hex(0x134e54)
+                    },
+                    if spec.midi_armed { 0.92 } else { 0.88 },
+                ))
+                .border_1()
+                .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                .flex()
                 .items_center()
+                .justify_center()
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .text_color(to_gpui_rgb(p.secondary_foreground))
-                        .truncate()
-                        .child(spec.label.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_gpui_rgb(if spec.danger_mode {
-                            p.destructive
-                        } else {
-                            p.foreground
-                        }))
-                        .child(spec.value_text.clone()),
+                        .font_family("Consolas")
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                        .child(badge_txt),
                 ),
         );
     }
@@ -324,73 +390,53 @@ pub fn recessed_slider(
     let mut row = h_flex()
         .w_full()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .py(px(1.0));
 
     if spec.label_width_px > 0.0 {
-        row = row.child(
-            div()
-                .w(px(spec.label_width_px))
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .text_color(to_gpui_rgb(p.muted_foreground))
-                .truncate()
-                .child(spec.label),
-        );
-    }
-
-    row = row.child(track);
-
-    if spec.show_mod_badge {
-        let active_mod = spec.mod_source != ModSource::None;
-        let mod_text = spec.mod_source.short_label(s);
-        let mut badge = div()
-            .id(SharedString::from(format!("slider-mod-{}", spec.elem_id)))
-            .px(px(4.0))
-            .py(px(1.0))
-            .rounded(px(2.0))
-            .border_1()
-            .border_color(to_gpui_rgb(if active_mod { p.preview } else { p.hairline() }))
-            .bg(to_gpui_rgb(if active_mod { p.control_bg() } else { p.well_bg() }))
-            .text_color(to_gpui_rgb(if active_mod {
-                p.preview
-            } else {
-                p.muted_foreground
-            }))
-            .text_size(px(9.0))
-            .font_weight(FontWeight::SEMIBOLD)
+        let mut tri = div()
+            .id(SharedString::from(format!("slider-tri-{}", spec.elem_id)))
+            .w(px(11.0))
+            .h(px(14.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_shrink_0()
-            .child(mod_text);
+            .child(icon_svg(
+                if spec.mod_source != ModSource::None {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                },
+                px(9.0),
+                if spec.mod_source != ModSource::None {
+                    p.arena_teal_bright()
+                } else {
+                    p.arena_muted()
+                },
+            ));
         if let Some(cb) = on_cycle_mod {
-            badge = badge.cursor_pointer().on_click(move |_, window, cx| {
+            tri = tri.cursor_pointer().on_click(move |_, window, cx| {
                 cb(window, cx);
             });
         }
-        row = row.child(badge);
+        row = row
+            .child(tri)
+            .child(
+                div()
+                    .w(px(spec.label_width_px))
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .truncate()
+                    .child(spec.label),
+            );
     }
 
-    if spec.value_width_px > 0.0 && !compact_inline_text {
-        row = row.child(
-            div()
-                .w(px(spec.value_width_px))
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_gpui_rgb(if spec.danger_mode {
-                    p.destructive
-                } else {
-                    p.secondary_foreground
-                }))
-                .text_right()
-                .truncate()
-                .child(spec.value_text),
-        );
-    }
-
-    row
+    row.child(track)
 }
 
-/// Renders a compact inline horizontal fader without label (used inside dense Layer Strip `V` / `A`).
+/// Renders a compact inline horizontal fader (`14px`–`17px`, `0px` radius) for Layer Strip `V`/`A`/`T` and Master `M`.
 pub fn compact_inline_fader(
     spec: CompactFaderSpec<'_>,
     p: StudioPalette,
@@ -399,9 +445,16 @@ pub fn compact_inline_fader(
 ) -> gpui::Stateful<gpui::Div> {
     let norm = spec.norm.clamp(0.0, 1.0);
     let fill = if spec.danger_mode {
-        p.destructive
+        p.arena_red()
     } else {
         spec.fill_color
+    };
+    let edge = if spec.danger_mode {
+        p.arena_red()
+    } else if fill == p.arena_teal() {
+        p.arena_teal_bright()
+    } else {
+        fill
     };
     let drag_id = spec.drag_id;
     let track_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
@@ -413,19 +466,21 @@ pub fn compact_inline_fader(
     let on_reset_right = Rc::clone(&on_reset);
     let on_change_drag = Rc::clone(&on_change);
 
-    div()
+    let mut el = div()
         .id(SharedString::from(format!("inline-fader-{}", spec.elem_id)))
         .relative()
         .flex_1()
-        .h(px(11.0))
-        .bg(to_gpui_rgb(p.well_bg()))
+        .h(px(spec.height_px))
+        .bg(to_gpui_rgb(p.arena_well()))
         .border_1()
         .border_color(to_gpui_rgb(if spec.danger_mode {
-            p.destructive
+            p.arena_red()
+        } else if spec.midi_armed {
+            p.arena_teal_bright()
         } else {
-            p.hairline()
+            Color::hex(0x0c0c0c)
         }))
-        .rounded(px(2.0))
+        .rounded(px(0.0))
         .overflow_hidden()
         .cursor_ew_resize()
         .child({
@@ -441,40 +496,273 @@ pub fn compact_inline_fader(
             div()
                 .h_full()
                 .w(gpui::relative(norm))
-                .bg(to_gpui_hsla_alpha(fill, 0.26)),
+                .bg(to_gpui_hsla_alpha(fill, 0.55)),
         )
         .child(
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(gpui::relative((norm - 0.012).clamp(0.0, 0.98)))
+                .left(gpui::relative((norm - 0.012).clamp(0.0, 0.985)))
                 .w(px(1.5))
-                .bg(to_gpui_rgb(fill)),
-        )
-        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            let b = bounds_for_down.get();
-            let bw = px_f(b.size.width);
-            if bw > 1.0 {
-                let n = ((px_f(ev.position.x) - px_f(b.left())) / bw).clamp(0.0, 1.0);
-                on_change_down(n, window, cx);
+                .bg(to_gpui_rgb(edge)),
+        );
+
+    if let Some(val_txt) = spec.value_text {
+        el = el.child(
+            div()
+                .absolute()
+                .inset_0()
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgb(p.arena_text()))
+                        .child(val_txt),
+                ),
+        );
+    }
+
+    if let Some(badge_txt) = spec.midi_badge {
+        el = el.child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(to_gpui_hsla_alpha(
+                    if spec.midi_armed {
+                        Color::hex(0x2f9e8f)
+                    } else {
+                        Color::hex(0x134e54)
+                    },
+                    if spec.midi_armed { 0.92 } else { 0.88 },
+                ))
+                .border_1()
+                .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                        .child(badge_txt),
+                ),
+        );
+    }
+
+    el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+        let b = bounds_for_down.get();
+        let bw = px_f(b.size.width);
+        if bw > 1.0 {
+            let n = ((px_f(ev.position.x) - px_f(b.left())) / bw).clamp(0.0, 1.0);
+            on_change_down(n, window, cx);
+        }
+    })
+    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+        cx.stop_propagation();
+        on_reset_right(window, cx);
+    })
+    .on_drag(DragParam::new(drag_id, norm), |_, _, _, cx| {
+        cx.stop_propagation();
+        cx.new(|_| EmptyDragGhost)
+    })
+    .on_drag_move::<DragParam>(move |ev, window, cx| {
+        let drag = ev.drag(cx);
+        if drag.id == drag_id {
+            let n = drag.step(px_f(ev.event.position.x), ev.bounds, ev.event.modifiers.shift);
+            on_change_drag(n, window, cx);
+        }
+    })
+}
+
+/// Resolume Arena 7 Horizontal A/B Crossfader (`A ◄═══|═══► B`).
+pub fn horizontal_crossfader(
+    norm: f32,
+    p: StudioPalette,
+    midi_badge: Option<SharedString>,
+    midi_armed: bool,
+    on_change: impl Fn(f32, &mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let norm = norm.clamp(0.0, 1.0);
+    let track_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let on_change = Rc::new(on_change);
+    let on_reset = Rc::new(on_reset);
+    let on_change_down = Rc::clone(&on_change);
+    let bounds_for_down = Rc::clone(&track_bounds);
+    let on_reset_right = Rc::clone(&on_reset);
+    let on_reset_dbl = Rc::clone(&on_reset);
+    let on_change_drag = Rc::clone(&on_change);
+
+    let mut el = div()
+        .id("arena-ab-crossfader")
+        .relative()
+        .w(px(196.0))
+        .h(px(16.0))
+        .bg(to_gpui_rgb(p.arena_well()))
+        .border_1()
+        .border_color(to_gpui_rgb(Color::hex(0x0c0c0c)))
+        .rounded(px(0.0))
+        .cursor_ew_resize()
+        .child({
+            let bounds_cell = Rc::clone(&track_bounds);
+            canvas(
+                move |bounds, _, _| bounds_cell.set(bounds),
+                move |bounds, _, window, _| {
+                    let x0 = px_f(bounds.left());
+                    let y0 = px_f(bounds.top());
+                    let w = px_f(bounds.size.width).max(40.0);
+                    let h = px_f(bounds.size.height).max(12.0);
+                    let mid_y = y0 + h * 0.5;
+
+                    // Recessed groove line
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(x0 + 6.0), px(mid_y - 1.5)), size(px(w - 12.0), px(3.0))),
+                        to_gpui_hsla(Color::hex(0x080808)),
+                    ));
+                    // Center detent tick
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(x0 + w * 0.5 - 0.5), px(y0 + 2.0)), size(px(1.0), px(h - 4.0))),
+                        to_gpui_hsla(p.arena_dim()),
+                    ));
+
+                    // Machined fader cap
+                    let cap_w = 12.0;
+                    let travel = (w - 12.0 - cap_w).max(1.0);
+                    let cap_x = x0 + 6.0 + norm * travel;
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(point(px(cap_x), px(y0 + 1.5)), size(px(cap_w), px(h - 3.0))),
+                        px(1.0),
+                        to_gpui_hsla(Color::hex(0x3a3a3a)),
+                        px(1.0),
+                        to_gpui_hsla(Color::hex(0x111111)),
+                        BorderStyle::Solid,
+                    ));
+                    // Teal center index line
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(cap_x + cap_w * 0.5 - 0.75), px(y0 + 2.5)), size(px(1.5), px(h - 5.0))),
+                        to_gpui_hsla(p.arena_teal_bright()),
+                    ));
+                },
+            )
+            .absolute()
+            .size_full()
+        });
+
+    if let Some(badge_txt) = midi_badge {
+        el = el.child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(to_gpui_hsla_alpha(
+                    if midi_armed {
+                        Color::hex(0x2f9e8f)
+                    } else {
+                        Color::hex(0x134e54)
+                    },
+                    if midi_armed { 0.92 } else { 0.88 },
+                ))
+                .border_1()
+                .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                        .child(badge_txt),
+                ),
+        );
+    }
+
+    el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+        let b = bounds_for_down.get();
+        let bw = px_f(b.size.width);
+        if bw > 1.0 {
+            let n = ((px_f(ev.position.x) - px_f(b.left())) / bw).clamp(0.0, 1.0);
+            on_change_down(n, window, cx);
+        }
+    })
+    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+        cx.stop_propagation();
+        on_reset_right(window, cx);
+    })
+    .on_click(move |ev, window, cx| {
+        if ev.click_count() >= 2 {
+            on_reset_dbl(window, cx);
+        }
+    })
+    .on_drag(DragParam::new(ParamDragId::Crossfader, norm), |_, _, _, cx| {
+        cx.stop_propagation();
+        cx.new(|_| EmptyDragGhost)
+    })
+    .on_drag_move::<DragParam>(move |ev, window, cx| {
+        let drag = ev.drag(cx);
+        if drag.id == ParamDragId::Crossfader {
+            let n = drag.step(px_f(ev.event.position.x), ev.bounds, ev.event.modifiers.shift);
+            on_change_drag(n, window, cx);
+        }
+    })
+}
+
+/// Ultra-thin 10px Horizontal Stereo L/R dBFS LED Meter directly beneath Program monitor.
+pub fn horizontal_stereo_vu_canvas(
+    left_level: f32,
+    right_level: f32,
+    p: StudioPalette,
+) -> gpui::Canvas<()> {
+    let l = left_level.clamp(0.0, 1.0);
+    let r = right_level.clamp(0.0, 1.0);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x0 = px_f(bounds.left());
+            let y0 = px_f(bounds.top());
+            let w = px_f(bounds.size.width).max(40.0);
+            let h = px_f(bounds.size.height).max(8.0);
+
+            window.paint_quad(gpui::fill(bounds, to_gpui_hsla(p.arena_well())));
+            let segs = 38usize;
+            let gap = 1.5;
+            let bar_x = x0 + 12.0;
+            let bar_w = (w - 14.0).max(20.0);
+            let seg_w = ((bar_w - gap * (segs as f32 - 1.0)) / segs as f32).max(1.5);
+            let row_h = ((h - 3.0) * 0.5).max(2.5);
+
+            for (ch, lvl) in [l, r].into_iter().enumerate() {
+                let ry = y0 + 1.0 + ch as f32 * (row_h + 1.0);
+                let active = (lvl * segs as f32).round() as usize;
+                for s_idx in 0..segs {
+                    let sx = bar_x + s_idx as f32 * (seg_w + gap);
+                    let ratio = (s_idx + 1) as f32 / segs as f32;
+                    let lit = s_idx < active;
+                    let col = if !lit {
+                        to_gpui_hsla_alpha(p.arena_control(), 0.55)
+                    } else if ratio > 0.88 {
+                        to_gpui_hsla(p.arena_red())
+                    } else if ratio > 0.68 {
+                        to_gpui_hsla(p.arena_amber())
+                    } else {
+                        to_gpui_hsla(p.arena_teal())
+                    };
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(sx), px(ry)), size(px(seg_w), px(row_h))),
+                        col,
+                    ));
+                }
             }
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            cx.stop_propagation();
-            on_reset_right(window, cx);
-        })
-        .on_drag(DragParam::new(drag_id, norm), |_, _, _, cx| {
-            cx.stop_propagation();
-            cx.new(|_| EmptyDragGhost)
-        })
-        .on_drag_move::<DragParam>(move |ev, window, cx| {
-            let drag = ev.drag(cx);
-            if drag.id == drag_id {
-                let n = drag.step(px_f(ev.event.position.x), ev.bounds, ev.event.modifiers.shift);
-                on_change_drag(n, window, cx);
-            }
-        })
+        },
+    )
 }
 
 /// Hardware 4x MSAA `gpui::canvas` 28-Segment Stereo L/R Audio LED dB Peak Meter.
@@ -784,12 +1072,12 @@ pub fn rotary_knob_widget(
         .flex_col()
         .items_center()
         .justify_between()
-        .bg(to_gpui_rgb(p.well_bg()))
+        .bg(to_gpui_rgb(p.arena_well()))
         .border_1()
-        .border_color(to_gpui_rgb(p.hairline()))
-        .rounded(px(2.5))
+        .border_color(to_gpui_rgb(p.arena_seam()))
+        .rounded(px(0.0))
         .px(px(4.0))
-        .py(px(2.5))
+        .py(px(3.0))
         .cursor_ns_resize()
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
@@ -811,7 +1099,7 @@ pub fn rotary_knob_widget(
                 on_change_drag(n, window, cx);
             }
         })
-        .child(dial.w_full().flex_1().min_h(px(30.0)))
+        .child(dial.w_full().flex_1().min_h(px(36.0)))
         .child(
             h_flex()
                 .w_full()
@@ -822,18 +1110,19 @@ pub fn rotary_knob_widget(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(8.5))
+                        .text_size(px(9.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_gpui_rgb(p.steel_secondary()))
+                        .text_color(to_gpui_rgb(p.arena_muted()))
                         .truncate()
                         .child(label),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(8.5))
+                        .font_family("Consolas")
+                        .text_size(px(9.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_gpui_rgb(p.silver_primary()))
+                        .text_color(to_gpui_rgb(p.arena_text()))
                         .child(pct_str),
                 ),
         );
@@ -842,14 +1131,18 @@ pub fn rotary_knob_widget(
         box_el = box_el.child(
             div()
                 .absolute()
-                .top(px(1.5))
-                .right(px(2.5))
-                .px(px(2.5))
-                .rounded(px(1.5))
-                .bg(to_gpui_hsla_alpha(p.panel_header_bg(), 0.92))
-                .text_size(px(7.5))
+                .top(px(2.0))
+                .right(px(2.0))
+                .px(px(3.0))
+                .py(px(1.0))
+                .rounded(px(0.0))
+                .bg(to_gpui_hsla_alpha(Color::hex(0x1b6d75), 0.85))
+                .border_1()
+                .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                .font_family("Consolas")
+                .text_size(px(8.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(to_gpui_rgb(p.preview))
+                .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
                 .child(cc_tag),
         );
     }
@@ -1121,13 +1414,13 @@ pub fn cdj_waveform_canvas(
             let h = px_f(bounds.size.height).max(22.0);
             let mid_y = y0 + h * 0.56;
 
-            // Deep #09090b obsidian waveform well
+            // Deep #131313 industrial waveform well (0px radius)
             window.paint_quad(gpui::quad(
                 bounds,
-                px(2.0),
-                to_gpui_hsla(Color::hex(0x09090b)),
+                px(0.0),
+                to_gpui_hsla(p.arena_well()),
                 px(1.0),
-                to_gpui_hsla(p.hairline()),
+                to_gpui_hsla(p.arena_seam()),
                 BorderStyle::Solid,
             ));
 
@@ -1364,7 +1657,8 @@ pub fn slice_mapping_canvas(
     p: StudioPalette,
 ) -> gpui::Canvas<()> {
     let corners = arena.slice_corners;
-    let edge_blend = arena.edge_blend_pct.clamp(0.0, 0.45);
+    let edges = arena.edge_blend_4;
+    let warp_on = arena.slice_warp_enabled;
     let ox_norm = (slice.offset_x_px / 400.0).clamp(-0.2, 0.2);
     let oy_norm = (slice.offset_y_px / 400.0).clamp(-0.2, 0.2);
 
@@ -1378,10 +1672,10 @@ pub fn slice_mapping_canvas(
 
             window.paint_quad(gpui::quad(
                 bounds,
-                px(2.0),
-                to_gpui_hsla(p.well_bg()),
+                px(0.0),
+                to_gpui_hsla(p.arena_well()),
                 px(1.0),
-                to_gpui_hsla(p.hairline()),
+                to_gpui_hsla(p.arena_seam()),
                 BorderStyle::Solid,
             ));
 
@@ -1391,14 +1685,14 @@ pub fn slice_mapping_canvas(
                 let gx = x0 + w * (c as f32 / cols as f32);
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(gx), px(y0)), size(px(1.0), px(h))),
-                    to_gpui_hsla_alpha(p.hairline(), 0.7),
+                    to_gpui_hsla_alpha(p.arena_control(), 0.7),
                 ));
             }
             for r in 1..rows {
                 let gy = y0 + h * (r as f32 / rows as f32);
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(x0), px(gy)), size(px(w), px(1.0))),
-                    to_gpui_hsla_alpha(p.hairline(), 0.7),
+                    to_gpui_hsla_alpha(p.arena_control(), 0.7),
                 ));
             }
 
@@ -1421,24 +1715,39 @@ pub fn slice_mapping_canvas(
                 ),
             ];
 
-            if edge_blend > 0.01 {
-                let quad_left = px_f(pts[0].x).max(px_f(pts[3].x));
-                let quad_right = px_f(pts[1].x).min(px_f(pts[2].x));
-                let quad_top = px_f(pts[0].y).max(px_f(pts[1].y));
-                let quad_bot = px_f(pts[2].y).min(px_f(pts[3].y));
-                let qw = (quad_right - quad_left).max(10.0);
-                let qh = (quad_bot - quad_top).max(10.0);
-                let feather_w = qw * edge_blend;
-                let blend_tint = to_gpui_hsla_alpha(p.preview, 0.22);
+            let quad_left = px_f(pts[0].x).max(px_f(pts[3].x));
+            let quad_right = px_f(pts[1].x).min(px_f(pts[2].x));
+            let quad_top = px_f(pts[0].y).max(px_f(pts[1].y));
+            let quad_bot = px_f(pts[2].y).min(px_f(pts[3].y));
+            let qw = (quad_right - quad_left).max(10.0);
+            let qh = (quad_bot - quad_top).max(10.0);
+            let blend_tint = to_gpui_hsla_alpha(p.arena_teal(), 0.22);
+
+            if edges[0] > 0.005 {
+                let fw = qw * edges[0].clamp(0.0, 0.45);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(quad_left), px(quad_top)), size(px(feather_w), px(qh))),
+                    Bounds::new(point(px(quad_left), px(quad_top)), size(px(fw), px(qh))),
                     blend_tint,
                 ));
+            }
+            if edges[1] > 0.005 {
+                let fw = qw * edges[1].clamp(0.0, 0.45);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(
-                        point(px(quad_right - feather_w), px(quad_top)),
-                        size(px(feather_w), px(qh)),
-                    ),
+                    Bounds::new(point(px(quad_right - fw), px(quad_top)), size(px(fw), px(qh))),
+                    blend_tint,
+                ));
+            }
+            if edges[2] > 0.005 {
+                let fh = qh * edges[2].clamp(0.0, 0.45);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(quad_left), px(quad_top)), size(px(qw), px(fh))),
+                    blend_tint,
+                ));
+            }
+            if edges[3] > 0.005 {
+                let fh = qh * edges[3].clamp(0.0, 0.45);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(quad_left), px(quad_bot - fh)), size(px(qw), px(fh))),
                     blend_tint,
                 ));
             }
@@ -1446,7 +1755,14 @@ pub fn slice_mapping_canvas(
             let mut pb = PathBuilder::stroke(px(1.75));
             pb.add_polygon(&pts, true);
             if let Ok(path) = pb.build() {
-                window.paint_path(path, to_gpui_hsla(p.preview));
+                window.paint_path(
+                    path,
+                    to_gpui_hsla(if warp_on {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_muted()
+                    }),
+                );
             }
             let mut diag = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
             diag.move_to(pts[0]);
@@ -1454,40 +1770,197 @@ pub fn slice_mapping_canvas(
             diag.move_to(pts[1]);
             diag.line_to(pts[3]);
             if let Ok(path) = diag.build() {
-                window.paint_path(path, to_gpui_hsla_alpha(p.muted_foreground, 0.6));
+                window.paint_path(path, to_gpui_hsla_alpha(p.arena_muted(), 0.5));
             }
 
-            for pt in pts {
+            let corner_names = ["TL", "TR", "BR", "BL"];
+            let font = gpui::font("Consolas");
+            for (idx, pt) in pts.into_iter().enumerate() {
                 window.paint_quad(gpui::fill(
                     Bounds::new(
-                        point(px(px_f(pt.x) - 3.0), px(px_f(pt.y) - 3.0)),
-                        size(px(6.0), px(6.0)),
+                        point(px(px_f(pt.x) - 4.0), px(px_f(pt.y) - 4.0)),
+                        size(px(8.0), px(8.0)),
                     ),
-                    to_gpui_hsla(p.primary),
+                    to_gpui_hsla(if idx == 0 || idx == 2 {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_amber()
+                    }),
                 ));
+                let lbl: SharedString = corner_names[idx].into();
+                let run = gpui::TextRun {
+                    len: lbl.len(),
+                    font: font.clone(),
+                    color: to_gpui_hsla(p.arena_text()),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(lbl, px(8.5), &[run], None);
+                let lx = if idx == 0 || idx == 3 {
+                    px_f(pt.x) + 6.0
+                } else {
+                    px_f(pt.x) - 18.0
+                };
+                let ly = if idx < 2 {
+                    px_f(pt.y) + 3.0
+                } else {
+                    px_f(pt.y) - 12.0
+                };
+                let _ = shaped.paint(point(px(lx), px(ly)), px(10.0), window, cx);
             }
 
             let info: SharedString = format!(
-                "Slice 0  dx={:+.1}px  dy={:+.1}px  Blend={:.0}%",
-                slice.offset_x_px,
-                slice.offset_y_px,
-                edge_blend * 100.0
+                "Slice 1 · L{:.0}% R{:.0}% T{:.0}% B{:.0}%",
+                edges[0] * 100.0,
+                edges[1] * 100.0,
+                edges[2] * 100.0,
+                edges[3] * 100.0
             )
             .into();
             let run = gpui::TextRun {
                 len: info.len(),
-                font: gpui::font("JetBrains Mono"),
-                color: to_gpui_hsla(p.secondary_foreground),
+                font,
+                color: to_gpui_hsla(p.arena_text()),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             };
             let shaped = window
                 .text_system()
-                .shape_line(info, px(9.5), &[run], None);
-            let _ = shaped.paint(point(px(x0 + 6.0), px(y0 + 3.0)), px(12.0), window, cx);
+                .shape_line(info, px(8.5), &[run], None);
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    point(px(x0 + w * 0.5 - 92.0), px(y0 + h - 13.0)),
+                    size(px(184.0), px(12.0)),
+                ),
+                to_gpui_hsla_alpha(Color::hex(0x0b0b0b), 0.88),
+            ));
+            let _ = shaped.paint(
+                point(px(x0 + w * 0.5 - 88.0), px(y0 + h - 12.0)),
+                px(11.0),
+                window,
+                cx,
+            );
         },
     )
+}
+
+/// Interactive draggable 4-corner perspective warp & soft edge-blend canvas (`TL/TR/BR/BL`).
+pub fn interactive_slice_warp_canvas(
+    slice: OutputSlice,
+    arena: &ArenaDeckState,
+    p: StudioPalette,
+    on_corner_move: impl Fn(usize, [f32; 2], &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let corners = arena.slice_corners;
+    let canvas_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let active_corner = Rc::new(Cell::new(0usize));
+    let on_corner = Rc::new(on_corner_move);
+    let on_corner_down = Rc::clone(&on_corner);
+    let on_corner_drag = Rc::clone(&on_corner);
+    let bounds_down = Rc::clone(&canvas_bounds);
+    let active_down = Rc::clone(&active_corner);
+    let active_drag = Rc::clone(&active_corner);
+
+    div()
+        .id("interactive-slice-warp-canvas")
+        .relative()
+        .w_full()
+        .h_full()
+        .cursor_crosshair()
+        .child({
+            let bounds_cell = Rc::clone(&canvas_bounds);
+            canvas(
+                move |bounds, _, _| bounds_cell.set(bounds),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        })
+        .child(slice_mapping_canvas(slice, arena, p).size_full())
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let b = bounds_down.get();
+            let bw = px_f(b.size.width).max(1.0);
+            let bh = px_f(b.size.height).max(1.0);
+            let nx = ((px_f(ev.position.x) - px_f(b.left())) / bw).clamp(0.02, 0.98);
+            let ny = ((px_f(ev.position.y) - px_f(b.top())) / bh).clamp(0.02, 0.98);
+            let mut best_i = 0usize;
+            let mut best_d = f32::MAX;
+            for (i, c) in corners.iter().enumerate() {
+                let d = (c[0] - nx).hypot(c[1] - ny);
+                if d < best_d {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+            active_down.set(best_i);
+            on_corner_down(best_i, [nx, ny], window, cx);
+        })
+        .on_drag(DragParam::new(ParamDragId::SliceCorner, 0.0), |_, _, _, cx| {
+            cx.stop_propagation();
+            cx.new(|_| EmptyDragGhost)
+        })
+        .on_drag_move::<DragParam>(move |ev, window, cx| {
+            let drag = ev.drag(cx);
+            if drag.id == ParamDragId::SliceCorner {
+                let b = ev.bounds;
+                let bw = px_f(b.size.width).max(1.0);
+                let bh = px_f(b.size.height).max(1.0);
+                let nx = ((px_f(ev.event.position.x) - px_f(b.left())) / bw).clamp(0.02, 0.98);
+                let ny = ((px_f(ev.event.position.y) - px_f(b.top())) / bh).clamp(0.02, 0.98);
+                on_corner_drag(active_drag.get(), [nx, ny], window, cx);
+            }
+        })
+}
+
+/// Interactive Clip Timeline Scrubber (`32px`) with Resolume teal played bars & drag scrubbing.
+pub fn interactive_clip_timeline(
+    arena: &ArenaDeckState,
+    p: StudioPalette,
+    on_scrub: impl Fn(f32, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let playhead = arena.clip_playhead.clamp(0.0, 1.0);
+    let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let bounds_down = Rc::clone(&bounds_cell);
+    let on_scrub = Rc::new(on_scrub);
+    let on_scrub_down = Rc::clone(&on_scrub);
+    let on_scrub_drag = Rc::clone(&on_scrub);
+
+    div()
+        .id("interactive-clip-timeline")
+        .relative()
+        .w_full()
+        .h(px(32.0))
+        .cursor_ew_resize()
+        .child(
+            canvas(
+                move |bounds, _, _| bounds_cell.set(bounds),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(clip_timeline_canvas(arena, p).size_full())
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let b = bounds_down.get();
+            let bw = px_f(b.size.width);
+            if bw > 1.0 {
+                let n = ((px_f(ev.position.x) - px_f(b.left())) / bw).clamp(0.0, 1.0);
+                on_scrub_down(n, window, cx);
+            }
+        })
+        .on_drag(DragParam::new(ParamDragId::ClipPlayhead, playhead), |_, _, _, cx| {
+            cx.stop_propagation();
+            cx.new(|_| EmptyDragGhost)
+        })
+        .on_drag_move::<DragParam>(move |ev, window, cx| {
+            let drag = ev.drag(cx);
+            if drag.id == ParamDragId::ClipPlayhead {
+                let n = drag.step(px_f(ev.event.position.x), ev.bounds, ev.event.modifiers.shift);
+                on_scrub_drag(n, window, cx);
+            }
+        })
 }
 
 /// Hardware 4x MSAA `gpui::canvas` Clip Audio Waveform + 16-Beat Grid + In/Out Trim + Playhead.
@@ -1508,10 +1981,10 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
 
             window.paint_quad(gpui::quad(
                 bounds,
-                px(2.0),
-                to_gpui_hsla(p.well_bg()),
+                px(0.0),
+                to_gpui_hsla(p.arena_well()),
                 px(1.0),
-                to_gpui_hsla(p.hairline()),
+                to_gpui_hsla(p.arena_seam()),
                 BorderStyle::Solid,
             ));
 
@@ -1521,7 +1994,7 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let is_bar = beat % 4 == 0;
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(bx), px(y0 + 1.0)), size(px(1.0), px(h - 2.0))),
-                    to_gpui_hsla_alpha(p.muted_foreground, if is_bar { 0.35 } else { 0.14 }),
+                    to_gpui_hsla_alpha(p.arena_muted(), if is_bar { 0.35 } else { 0.14 }),
                 ));
             }
 
@@ -1530,10 +2003,10 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
             let rw = ((out_n - in_n) * w).max(4.0);
             window.paint_quad(gpui::fill(
                 Bounds::new(point(px(rx), px(y0 + 2.0)), size(px(rw), px(h - 4.0))),
-                to_gpui_hsla_alpha(p.control_bg(), 0.55),
+                to_gpui_hsla_alpha(p.arena_control(), 0.45),
             ));
 
-            // Procedural audio waveform inside trim region (96 crisp high-res bars)
+            // Procedural audio waveform inside trim region (96 crisp bars)
             let bars = 96usize;
             let bar_w = ((w - 4.0) / bars as f32).max(1.2);
             let mid_y = y0 + h * 0.54;
@@ -1545,11 +2018,11 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let bh = amp * (h * 0.66);
                 let bx = x0 + 2.0 + u * (w - 4.0);
                 let col = if u <= playhead && in_range {
-                    to_gpui_hsla_alpha(p.primary, 0.72)
+                    to_gpui_hsla_alpha(p.arena_teal(), 0.85)
                 } else if in_range {
-                    to_gpui_hsla_alpha(p.steel_secondary(), 0.46)
+                    to_gpui_hsla_alpha(p.arena_muted(), 0.45)
                 } else {
-                    to_gpui_hsla_alpha(p.hairline(), 0.45)
+                    to_gpui_hsla_alpha(p.arena_control(), 0.4)
                 };
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(bx), px(mid_y - bh * 0.5)), size(px((bar_w - 0.5).max(1.0)), px(bh))),
@@ -1568,7 +2041,7 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let lw = (span * w).max(6.0).min(w - (rx - x0));
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(rx), px(y0 + 2.0)), size(px(lw), px(h - 4.0))),
-                    to_gpui_hsla_alpha(p.primary, 0.24),
+                    to_gpui_hsla_alpha(p.arena_teal(), 0.26),
                 ));
             }
 
@@ -1577,15 +2050,15 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let cx_pos = x0 + c.clamp(0.0, 1.0) * w;
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(cx_pos), px(y0 + h - 5.0)), size(px(2.0), px(4.0))),
-                    to_gpui_hsla(p.primary),
+                    to_gpui_hsla(p.arena_teal_bright()),
                 ));
             }
 
-            // Playhead line + top terracotta wedge
+            // Playhead line + top bright teal wedge
             let px_pos = x0 + playhead * (w - 2.0);
             window.paint_quad(gpui::fill(
                 Bounds::new(point(px(px_pos), px(y0 + 1.0)), size(px(1.5), px(h - 2.0))),
-                to_gpui_hsla(p.primary),
+                to_gpui_hsla(p.arena_teal_bright()),
             ));
             let mut wedge = PathBuilder::fill();
             wedge.move_to(point(px(px_pos - 3.5), px(y0 + 1.0)));
@@ -1593,7 +2066,7 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
             wedge.line_to(point(px(px_pos + 0.5), px(y0 + 6.0)));
             wedge.close();
             if let Ok(path) = wedge.build() {
-                window.paint_path(path, to_gpui_hsla(p.primary));
+                window.paint_path(path, to_gpui_hsla(p.arena_teal_bright()));
             }
         },
     )

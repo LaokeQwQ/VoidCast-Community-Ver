@@ -1,51 +1,57 @@
-//! Native GPU ShadCN Studio Window built on Zed's `gpui` + `gpui-component`.
+//! Native Resolume Arena 7 Industrial Desktop Application (`gpui` + `gpui-component`).
 //!
-//! Zero WebView, Zero Chromium, Zero browser dependency (Redline R2).
-//! Powered by 12 real `wgpu 31.0.1` raymarched/FBM WGSL shaders (`voidcast_native::renderer`),
-//! 1600x960 ultra-dense FOH VJ Cockpit (5x8 user-mappable MIDI matrix, Unified Pro DJ Link /
-//! StageLinQ / Ableton Link / SMPTE Booth Monitor, 8-Knob Rotary Dashboard, 28-segment Stereo VU,
-//! Broadcast Dual-View T-Bar + Piano Flash Pads + 6 Vertical Channel Faders).
+//! Zero WebView, Zero Chromium, Zero ShadCN rounded cards.
+//! Wired 100% end-to-end to real engines:
+//! - `voidcast_native::media::LocalMediaPlayer` (PNG/JPG/GIF/HAP/FFmpeg -> `upload_layer_texture`)
+//! - `voidcast_native::renderer::OffscreenStageRenderer` (RTX 3050 DX12 + 4-corner Slice Warp)
+//! - `crate::real_midi::{RealMidiHost, UserMidiRouter}` (OS hardware `midir` + MIDI Learn + LED)
+//! - `crate::real_net_sync::RealNetSyncHub` (UDP Pro DJ Link / StageLinQ / OSC / Art-Net)
+//! - `crate::file_browser::LocalFileBrowser` (real OS filesystem explorer)
+//! - `crate::stage_output::{StageOutputChannel, enumerate_displays}` (real multi-monitor output)
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, size, AnyElement, App, BoxShadow, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render,
-    RenderImage, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    FocusHandle, Focusable, FontWeight, ImageSource, KeyDownEvent, ObjectFit, PathPromptOptions,
+    Render, RenderImage, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem};
-use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{h_flex, v_flex, Root, Sizable as _};
 
+use crate::file_browser::{FileEntryKind, LocalFileBrowser};
 use crate::gpu_preview::{load_png_as_render_image, GpuPreviewPipeline};
 use crate::i18n::{strings, Locale, Strings};
 use crate::icons::{icon_svg, StudioAssets};
+use crate::real_midi::{MidiAction, MidiBindMode, MidiBinding, MidiMsgKind, MidiTarget, RealMidiHost, UserMidiRouter};
+use crate::real_net_sync::{LiveNetSyncSnapshot, NetDeckProtocol, NetSyncCommand, RealNetSyncHub};
+use crate::stage_output::{enumerate_displays, StageOutputChannel};
 use crate::telemetry::TelemetryBank;
 use crate::theme::{
-    keycap_gradient, panel_header_gradient, sync_gpui_component_theme, to_gpui_hsla_alpha,
-    to_gpui_rgb, Color, StudioPalette, StudioTheme, ThemeMode,
+    sync_gpui_component_theme, to_gpui_hsla_alpha, to_gpui_rgb, Color, StudioPalette, StudioTheme,
 };
 use crate::widgets::{
-    cdj_waveform_canvas, clip_timeline_canvas, compact_inline_fader, node_graph_canvas,
-    recessed_slider, rotary_knob_widget, slice_mapping_canvas, stereo_vu_canvas,
-    vertical_fader_widget, CompactFaderSpec, ParamDragId, RecessedSliderSpec, RotaryKnobSpec,
-    VerticalFaderSpec,
+    cdj_waveform_canvas, compact_inline_fader, horizontal_crossfader, horizontal_stereo_vu_canvas,
+    interactive_clip_timeline, interactive_slice_warp_canvas, recessed_slider, rotary_knob_widget,
+    CompactFaderSpec, ParamDragId, RecessedSliderSpec, RotaryKnobSpec,
 };
 use crate::win_icon;
 use crate::workspace::{
     ArenaBrowserTab, ArenaInspectorTab, AutopilotMode, BeatSnapMode, BlendMode, ClipPlayMode,
-    CrossfaderBus, DjDeckStatus, EffectClipKind, ModSource, ShowSyncProtocol, StudioMode,
-    StudioWorkspace, TriggerStyle,
+    CrossfaderBus, EffectClipKind, ModSource, OutputSlice, StudioMode, StudioWorkspace,
+    TriggerStyle,
 };
 
-/// 4 Broadcast Layers displayed in Authoring & On-Air (`L1 BG`, `L2 Geo`, `L3 Beams`, `L4 Global FX`).
-const WORKSPACE_LAYER_INDICES: [usize; 4] = [0, 1, 3, 4];
-const VISIBLE_COLS: usize = 8;
+/// 4 Broadcast Layers displayed top-to-bottom (`L4 全局特效`, `L3 空间光束`, `L2 几何律动`, `L1 主背景`).
+const WORKSPACE_LAYERS_TOP_TO_BOTTOM: [usize; 4] = [4, 3, 1, 0];
+const VISIBLE_COLS: usize = 10;
+const LAYER_STRIP_WIDTH_PX: f32 = 220.0;
 const SPLASH_DURATION_SECS: f32 = 2.0;
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/brand/voidcast-logo.png");
 
@@ -117,52 +123,38 @@ fn format_smpte(total_frames: u64, fps: f32) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
 }
 
-fn micro_badge(
-    label: impl Into<SharedString>,
-    bg: Color,
-    fg: Color,
-    border: Option<Color>,
-    radius_px: f32,
-) -> Div {
-    let mut el = div()
-        .flex()
-        .items_center()
-        .bg(to_gpui_rgb(bg))
-        .text_color(to_gpui_rgb(fg))
-        .rounded(px(radius_px))
-        .px(px(5.0))
-        .py(px(1.0))
-        .text_size(px(9.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .flex_shrink_0()
-        .child(label.into());
-    if let Some(b) = border {
-        el = el.border_1().border_color(to_gpui_rgb(b));
+#[inline]
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
-    el
 }
 
-fn compact_btn(
+#[inline]
+fn flat_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     bg: Color,
     fg: Color,
     border: Color,
-    radius_px: f32,
 ) -> gpui::Stateful<Div> {
     div()
         .id(id.into())
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
+        .gap(px(3.0))
         .bg(to_gpui_rgb(bg))
         .text_color(to_gpui_rgb(fg))
         .border_1()
         .border_color(to_gpui_rgb(border))
-        .rounded(px(radius_px))
-        .px(px(6.0))
-        .py(px(2.0))
+        .rounded(px(1.0))
+        .px(px(5.0))
+        .py(px(1.5))
         .text_size(px(10.0))
         .font_weight(FontWeight::MEDIUM)
         .flex_shrink_0()
@@ -170,145 +162,192 @@ fn compact_btn(
         .child(label.into())
 }
 
-/// Machined metallic panel header bar (`24px`) with subtle vertical gradient,
-/// 1px top specular highlight `#2f2f37`, and 1px bottom seam `#0c0c0e`.
-fn panel_header_bar(
-    icon_path: Option<&'static str>,
+#[inline]
+fn arena_square_btn(
+    id: impl Into<SharedString>,
+    size_px: f32,
+    bg: Color,
+    border: Color,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(to_gpui_rgb(bg))
+        .border_1()
+        .border_color(to_gpui_rgb(border))
+        .rounded(px(1.0))
+        .flex_shrink_0()
+        .cursor_pointer()
+}
+
+#[inline]
+fn led_dot(active: bool, on_color: Color, p: StudioPalette) -> Div {
+    div()
+        .w(px(6.0))
+        .h(px(6.0))
+        .rounded(px(3.0))
+        .bg(to_gpui_rgb(if active { on_color } else { p.arena_well() }))
+        .border_1()
+        .border_color(to_gpui_rgb(if active { on_color } else { p.arena_seam() }))
+        .flex_shrink_0()
+}
+
+/// Flat 20px Resolume Arena 7 dock panel header (`#292929` + 1px `#111111` bottom seam).
+fn arena_panel_header(
     title: impl Into<SharedString>,
     right_el: Option<AnyElement>,
     p: StudioPalette,
 ) -> Div {
-    let mut left = h_flex().items_center().gap(px(5.0));
-    if let Some(path) = icon_path {
-        left = left.child(icon_svg(path, px(11.5), p.steel_secondary()));
-    }
-    left = left.child(
-        div()
-            .text_size(px(10.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(to_gpui_rgb(p.silver_primary()))
-            .child(title.into()),
-    );
-
     let mut bar = h_flex()
         .w_full()
-        .h(px(24.0))
+        .h(px(20.0))
         .flex_shrink_0()
-        .bg(panel_header_gradient(p))
-        .border_t_1()
+        .bg(to_gpui_rgb(p.arena_header()))
         .border_b_1()
-        .border_color(to_gpui_rgb(p.panel_seam()))
-        .relative()
-        .px(px(7.0))
+        .border_color(to_gpui_rgb(Color::hex(0x111111)))
+        .px(px(6.0))
         .justify_between()
         .items_center()
         .child(
             div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(1.0))
-                .bg(to_gpui_rgb(p.panel_specular())),
-        )
-        .child(left);
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_gpui_rgb(p.arena_text()))
+                .truncate()
+                .child(title.into()),
+        );
     if let Some(r) = right_el {
         bar = bar.child(r);
     }
     bar
 }
 
-/// Tactile machined hardware keycap with metallic gradient (`#2e2e36 -> #222228`),
-/// 1px top specular edge (`#3b3b45`), vector SVG icon, and slim 2.5px recessed LED bar along bottom.
-fn hardware_keycap(
+/// Flat 18px collapsible Resolume section header (`▾ 视频变换`).
+fn arena_section_header(
     id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    icon_path: Option<&'static str>,
-    led_color: Color,
-    led_lit: bool,
+    title: impl Into<SharedString>,
+    expanded: bool,
+    right_label: Option<SharedString>,
     p: StudioPalette,
 ) -> gpui::Stateful<Div> {
-    let mut inner = h_flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .px(px(8.0))
-        .pb(px(3.5));
-    if let Some(path) = icon_path {
-        inner = inner.child(icon_svg(
-            path,
-            px(12.0),
-            if led_lit { led_color } else { p.steel_secondary() },
-        ));
-    }
-    inner = inner.child(
-        div()
-            .text_size(px(10.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(to_gpui_rgb(p.silver_primary()))
-            .truncate()
-            .child(label.into()),
-    );
-
-    div()
+    let mut row = h_flex()
         .id(id.into())
-        .relative()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .bg(keycap_gradient(p))
-        .border_1()
-        .border_color(to_gpui_rgb(if led_lit { led_color } else { p.panel_seam() }))
-        .rounded(px(3.0))
-        .overflow_hidden()
-        .cursor_pointer()
-        // 1px top specular edge highlight
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(1.0))
-                .bg(to_gpui_rgb(p.keycap_highlight())),
-        )
-        .child(inner)
-        // Slim 2.5px recessed LED indicator bar along bottom edge
-        .child(
-            div()
-                .absolute()
-                .bottom(px(2.0))
-                .left(px(6.0))
-                .right(px(6.0))
-                .h(px(2.5))
-                .rounded(px(1.0))
-                .bg(if led_lit {
-                    to_gpui_hsla_alpha(led_color, 1.0)
-                } else {
-                    to_gpui_hsla_alpha(led_color, 0.22)
-                }),
-        )
-}
-
-fn led_dot(active: bool, on_color: Color, p: StudioPalette) -> Div {
-    div()
-        .w(px(6.0))
-        .h(px(6.0))
-        .rounded(px(3.0))
-        .bg(to_gpui_rgb(if active { on_color } else { p.well_bg() }))
-        .border_1()
-        .border_color(to_gpui_rgb(if active { on_color } else { p.hairline() }))
+        .w_full()
+        .h(px(18.0))
         .flex_shrink_0()
+        .bg(to_gpui_rgb(p.arena_header()))
+        .border_t_1()
+        .border_b_1()
+        .border_color(to_gpui_rgb(p.arena_seam()))
+        .px(px(5.0))
+        .justify_between()
+        .items_center()
+        .cursor_pointer()
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon_svg(
+                    if expanded {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    px(10.0),
+                    p.arena_muted(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgb(p.arena_text()))
+                        .child(title.into()),
+                ),
+        );
+    if let Some(rl) = right_label {
+        row = row.child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(9.0))
+                .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                .child(rl),
+        );
+    }
+    row
 }
 
-/// Root GPUI view powering VoidCast Studio (Splash, FOH Authoring Cockpit, On-Air Console).
+fn default_user_midi_router() -> UserMidiRouter {
+    fn make_cc(ch: u8, num: u8, target: MidiTarget) -> MidiBinding {
+        MidiBinding {
+            channel: ch,
+            kind: MidiMsgKind::ControlChange,
+            number: num,
+            mode: MidiBindMode::Absolute,
+            pickup: true,
+            invert: false,
+            min: 0.0,
+            max: 1.0,
+            target,
+            led_active_vel: 127,
+            led_idle_vel: 12,
+        }
+    }
+    fn make_note(ch: u8, num: u8, target: MidiTarget) -> MidiBinding {
+        MidiBinding {
+            channel: ch,
+            kind: MidiMsgKind::NoteOn,
+            number: num,
+            mode: MidiBindMode::Value,
+            pickup: false,
+            invert: false,
+            min: 0.0,
+            max: 1.0,
+            target,
+            led_active_vel: 127,
+            led_idle_vel: 12,
+        }
+    }
+
+    let mut router = UserMidiRouter::new();
+    router.upsert_binding(make_cc(1, 14, MidiTarget::MasterOpacity));
+    router.upsert_binding(make_cc(1, 15, MidiTarget::Crossfader));
+    router.upsert_binding(make_cc(1, 1, MidiTarget::LayerOpacity(0)));
+    router.upsert_binding(make_cc(1, 2, MidiTarget::LayerOpacity(1)));
+    router.upsert_binding(make_cc(1, 3, MidiTarget::LayerOpacity(3)));
+    router.upsert_binding(make_cc(1, 4, MidiTarget::LayerOpacity(4)));
+    for k in 0..8usize {
+        router.upsert_binding(make_cc(1, 48 + k as u8, MidiTarget::DashboardKnob(k)));
+    }
+    for col in 0..6u8 {
+        router.upsert_binding(make_note(1, col, MidiTarget::ClipTrigger(0, col as usize)));
+        router.upsert_binding(make_note(1, 16 + col, MidiTarget::ClipTrigger(1, col as usize)));
+        router.upsert_binding(make_note(1, 32 + col, MidiTarget::ClipTrigger(3, col as usize)));
+        router.upsert_binding(make_note(1, 48 + col, MidiTarget::ClipTrigger(4, col as usize)));
+        router.upsert_binding(make_note(1, 64 + col, MidiTarget::ColumnTrigger(col as usize)));
+    }
+    router.upsert_binding(make_note(1, 80, MidiTarget::BpmTap));
+    router.upsert_binding(make_note(1, 82, MidiTarget::Blackout));
+    router.upsert_binding(make_note(1, 83, MidiTarget::Freeze));
+    router
+}
+
+/// Root GPUI view powering Resolume Arena 7 style VoidCast Studio.
 pub struct VoidCastStudioView {
     theme: StudioTheme,
     locale: Locale,
     workspace: StudioWorkspace,
     telemetry: TelemetryBank,
     gpu: GpuPreviewPipeline,
+    file_browser: LocalFileBrowser,
+    midi_host: RealMidiHost,
+    midi_router: UserMidiRouter,
+    net_sync: RealNetSyncHub,
+    net_snapshot: LiveNetSyncSnapshot,
+    stage_output: StageOutputChannel,
     logo_image: Option<Arc<RenderImage>>,
     search_input: Entity<InputState>,
     focus_handle: FocusHandle,
@@ -320,6 +359,8 @@ pub struct VoidCastStudioView {
     theme_dirty: bool,
     capture_path: Option<String>,
     capture_frames_waited: u32,
+    ignore_initial_demo_clip_cmd: bool,
+    last_media_error: Option<String>,
 }
 
 impl Focusable for VoidCastStudioView {
@@ -347,9 +388,9 @@ impl VoidCastStudioView {
     ) -> Self {
         let StudioLaunchConfig {
             theme,
-            workspace,
+            mut workspace,
             telemetry,
-            gpu,
+            mut gpu,
             startup,
             locale,
             capture_path,
@@ -363,6 +404,37 @@ impl VoidCastStudioView {
                 .clean_on_escape()
         });
 
+        let samples_dir = PathBuf::from("assets/samples");
+        let initial_dir = if samples_dir.is_dir() {
+            samples_dir
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let file_browser = LocalFileBrowser::new(initial_dir);
+
+        let midi_host = RealMidiHost::new();
+        let midi_router = default_user_midi_router();
+        let net_sync = RealNetSyncHub::start();
+
+        // Sync initial local media samples onto GPU textures immediately
+        gpu.sync_workspace_media(&workspace);
+
+        let is_capture = capture_path.is_some();
+        let mut ignore_initial_demo_clip_cmd = false;
+        if is_capture && startup == StartupMode::NoSplash {
+            // Send a genuine UDP loopback burst over 127.0.0.1 so live booth waveforms come
+            // directly from real parsed UDP packets.
+            if net_sync.send_loopback_demo_burst().is_ok() {
+                ignore_initial_demo_clip_cmd = true;
+            }
+            if workspace.mode == StudioMode::OnAir {
+                workspace.arena.slice_warp_enabled = true;
+                workspace.arena.browser_tab = ArenaBrowserTab::Outputs;
+                workspace.arena.show_midi_map = true;
+            }
+        }
+        let net_snapshot = net_sync.poll_snapshot();
+
         let (show_splash, splash_frozen_demo, splash_progress) = match startup {
             StartupMode::AnimatedSplash => (true, false, 0.04),
             StartupMode::DemoSplash72 => (true, true, 0.76),
@@ -375,6 +447,12 @@ impl VoidCastStudioView {
             workspace,
             telemetry,
             gpu,
+            file_browser,
+            midi_host,
+            midi_router,
+            net_sync,
+            net_snapshot,
+            stage_output: StageOutputChannel::new(),
             logo_image,
             search_input,
             focus_handle: cx.focus_handle(),
@@ -386,6 +464,8 @@ impl VoidCastStudioView {
             theme_dirty: true,
             capture_path,
             capture_frames_waited: 0,
+            ignore_initial_demo_clip_cmd,
+            last_media_error: None,
         };
         view.start_animation_loop(cx);
         view
@@ -419,13 +499,16 @@ impl VoidCastStudioView {
                             }
                         }
 
-                        if !view.show_splash && !view.workspace.arena.freeze_hold {
-                            view.workspace.advance_playback(dt);
+                        if !view.show_splash {
+                            if !view.workspace.arena.freeze_hold {
+                                view.workspace.advance_playback(dt);
+                            }
+                            view.poll_real_io();
                         }
 
                         if view.capture_path.is_some() {
                             view.capture_frames_waited += 1;
-                            if view.capture_frames_waited == 8 {
+                            if view.capture_frames_waited == 10 {
                                 if let Some(path) = view.capture_path.take() {
                                     #[cfg(target_os = "windows")]
                                     if let Err(err) =
@@ -452,6 +535,140 @@ impl VoidCastStudioView {
         .detach();
     }
 
+    fn poll_real_io(&mut self) {
+        // 1. Drain real OS MIDI input packets (`midir`) and route through `UserMidiRouter`
+        let mut midi_pkts = Vec::new();
+        self.midi_host.drain_packets(&mut midi_pkts);
+        for pkt in midi_pkts {
+            let actions = self.midi_router.ingest_bytes(pkt.raw);
+            for act in actions {
+                match act {
+                    MidiAction::SetFloat { target, value } => match target {
+                        MidiTarget::MasterOpacity => self.workspace.arena.master_opacity = value,
+                        MidiTarget::Crossfader => self.workspace.arena.crossfader = value,
+                        MidiTarget::LayerOpacity(l) => {
+                            let _ = self.workspace.clip_matrix.set_layer_opacity(l as u16, value);
+                        }
+                        MidiTarget::DashboardKnob(k) if k < 8 => {
+                            self.workspace.arena.knobs[k].value = value;
+                        }
+                        _ => {}
+                    },
+                    MidiAction::StepRelative { target, delta } => match target {
+                        MidiTarget::DashboardKnob(k) if k < 8 => {
+                            let v = (self.workspace.arena.knobs[k].value + delta).clamp(0.0, 1.0);
+                            self.workspace.arena.knobs[k].value = v;
+                        }
+                        _ => {}
+                    },
+                    MidiAction::Trigger { target, pressed } if pressed => match target {
+                        MidiTarget::ClipTrigger(l, c) => {
+                            let _ = self.workspace.trigger_clip_live(l as u16, c as u16);
+                        }
+                        MidiTarget::ColumnTrigger(c) => {
+                            let _ = self.workspace.trigger_arena_column(c as u16);
+                        }
+                        MidiTarget::Blackout => {
+                            self.workspace.arena.blackout = !self.workspace.arena.blackout;
+                        }
+                        MidiTarget::Freeze => {
+                            self.workspace.arena.freeze_hold = !self.workspace.arena.freeze_hold;
+                        }
+                        _ => {}
+                    },
+                    MidiAction::Toggle { target } => match target {
+                        MidiTarget::LayerBypass(l) => {
+                            if let Some(st) = self.workspace.arena.layer_strips.get_mut(l) {
+                                st.bypassed = !st.bypassed;
+                            }
+                        }
+                        MidiTarget::Blackout => {
+                            self.workspace.arena.blackout = !self.workspace.arena.blackout;
+                        }
+                        MidiTarget::Freeze => {
+                            self.workspace.arena.freeze_hold = !self.workspace.arena.freeze_hold;
+                        }
+                        _ => {}
+                    },
+                    MidiAction::LedFeedback {
+                        status,
+                        data1,
+                        velocity,
+                    } => {
+                        let _ = self.midi_host.send_led_feedback(status, data1, velocity);
+                    }
+                    MidiAction::Trigger { .. } => {}
+                }
+            }
+        }
+
+        // 2. Poll real UDP Network Sync Hub (`Pro DJ Link`, `StageLinQ`, `OSC`, `Art-Net`)
+        let snap = self.net_sync.poll_snapshot();
+        if snap.decks[0].online {
+            let d = &snap.decks[0];
+            let ui_d = &mut self.workspace.arena.pro_link.decks[0];
+            if d.effective_bpm > 10.0 {
+                ui_d.bpm = d.effective_bpm;
+            }
+            ui_d.pitch_pct = d.pitch_pct;
+            ui_d.on_air = d.on_air;
+            ui_d.is_master = d.master;
+            ui_d.sync_locked = d.sync;
+            ui_d.playing = d.playing;
+            ui_d.beat_in_bar = d.beat_in_bar;
+            if d.remaining_ms > 0 {
+                ui_d.remaining_sec = d.remaining_ms as f32 / 1000.0;
+            }
+        }
+        // Mirror StageLinQ (deck 2) or ProLink deck 1 into second booth strip slot
+        let src_second = if snap.decks[2].online {
+            &snap.decks[2]
+        } else {
+            &snap.decks[1]
+        };
+        if src_second.online {
+            let ui_d2 = &mut self.workspace.arena.pro_link.decks[1];
+            if src_second.effective_bpm > 10.0 {
+                ui_d2.bpm = src_second.effective_bpm;
+            }
+            ui_d2.playing = src_second.playing;
+            ui_d2.on_air = src_second.on_air;
+            ui_d2.sync_locked = src_second.sync;
+        }
+
+        for cmd in &snap.commands {
+            match *cmd {
+                NetSyncCommand::SetMasterOpacity(v) if !self.ignore_initial_demo_clip_cmd => {
+                    self.workspace.arena.master_opacity = v.clamp(0.0, 1.0);
+                }
+                NetSyncCommand::SetCrossfader(v) => {
+                    self.workspace.arena.crossfader = v.clamp(0.0, 1.0);
+                }
+                NetSyncCommand::SetTempoBpm(bpm) => {
+                    self.workspace.arena.bpm = bpm.clamp(40.0, 240.0);
+                }
+                NetSyncCommand::SetLayerOpacity { layer, value }
+                    if !self.ignore_initial_demo_clip_cmd =>
+                {
+                    let _ = self.workspace.clip_matrix.set_layer_opacity(layer as u16, value);
+                }
+                NetSyncCommand::TriggerClip { layer, col, active }
+                    if active && !self.ignore_initial_demo_clip_cmd =>
+                {
+                    let _ = self.workspace.trigger_clip_live(layer as u16, col as u16);
+                }
+                NetSyncCommand::TriggerColumn(c) if !self.ignore_initial_demo_clip_cmd => {
+                    let _ = self.workspace.trigger_arena_column(c as u16);
+                }
+                _ => {}
+            }
+        }
+        if !snap.commands.is_empty() {
+            self.ignore_initial_demo_clip_cmd = false;
+        }
+        self.net_snapshot = snap;
+    }
+
     fn dismiss_splash(&mut self, cx: &mut Context<Self>) {
         self.show_splash = false;
         self.splash_progress = 1.0;
@@ -471,6 +688,112 @@ impl VoidCastStudioView {
             input.set_placeholder(placeholder, window, cx);
         });
         cx.notify();
+    }
+
+    fn load_file_into_slot(&mut self, path: &Path, trigger_live: bool) {
+        let (target_layer, target_col) = self.pick_target_slot();
+        match self.gpu.load_media_for_slot(target_layer, target_col, path) {
+            Ok((codec, dims)) => {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Media")
+                    .to_string();
+                let path_str = path.to_string_lossy().into_owned();
+                if self
+                    .workspace
+                    .assign_slot_media(target_layer, target_col, path_str, label, codec, dims)
+                    .is_ok()
+                {
+                    self.last_media_error = None;
+                    if trigger_live {
+                        let _ = self.workspace.trigger_clip_live(target_layer, target_col);
+                    }
+                }
+            }
+            Err(err) => {
+                self.last_media_error = Some(err);
+            }
+        }
+    }
+
+    fn pick_target_slot(&self) -> (u16, u16) {
+        let layer = self.workspace.arena.selected_layer.min(4) as u16;
+        if let Some((sl, sc)) = self.workspace.arena.selected_clip {
+            let empty = self
+                .workspace
+                .clip_matrix
+                .slot(sl, sc)
+                .map(|s| !s.has_media)
+                .unwrap_or(false);
+            if empty {
+                return (sl, sc);
+            }
+        }
+        (0..VISIBLE_COLS as u16)
+            .find(|&c| {
+                self.workspace
+                    .clip_matrix
+                    .slot(layer, c)
+                    .map(|s| !s.has_media)
+                    .unwrap_or(false)
+            })
+            .map(|c| (layer, c))
+            .unwrap_or((layer.min(3), 4))
+    }
+
+    fn prompt_open_local_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(self.tr().open_local_file)),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.load_file_into_slot(&first, true);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn mount_source_to_slot(&mut self, shader_id: u8, label: &str) {
+        let (l, c) = self.pick_target_slot();
+        self.gpu.clear_slot_media(l, c);
+        let _ = self.workspace.assign_slot_shader(l, c, shader_id, label);
+    }
+
+    fn midi_badge_for(&self, target: MidiTarget) -> (Option<SharedString>, bool) {
+        if !self.workspace.arena.show_midi_map {
+            return (None, false);
+        }
+        let is_armed = self.midi_router.armed_target() == Some(target);
+        if is_armed {
+            return (Some(SharedString::from(self.tr().midi_waiting_badge)), true);
+        }
+        let lbl = self
+            .midi_router
+            .describe_binding(&target)
+            .unwrap_or_else(|| "+MIDI".to_string());
+        (Some(SharedString::from(lbl)), false)
+    }
+
+    fn maybe_arm_midi(&mut self, target: MidiTarget) -> bool {
+        if self.workspace.arena.show_midi_map {
+            if self.midi_router.armed_target() == Some(target) {
+                self.midi_router.cancel_learn();
+            } else {
+                self.midi_router.arm_learn(target);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn button_variant(
@@ -501,31 +824,30 @@ impl VoidCastStudioView {
             }
             return;
         }
-
         if key == "escape" {
             if self.workspace.arena.show_shortcuts {
                 self.workspace.arena.show_shortcuts = false;
                 cx.notify();
                 return;
             }
-            if self.workspace.mode == StudioMode::OnAir && !self.workspace.tally.exit_hotkey_inhibited {
-                self.workspace.exit_on_air();
+            if self.workspace.arena.show_midi_map {
+                self.workspace.arena.show_midi_map = false;
+                self.midi_router.cancel_learn();
                 cx.notify();
             }
             return;
         }
-
-        if self.workspace.arena.show_shortcuts {
+        if key == "m" {
+            self.workspace.arena.show_midi_map = !self.workspace.arena.show_midi_map;
+            if !self.workspace.arena.show_midi_map {
+                self.midi_router.cancel_learn();
+            }
+            cx.notify();
             return;
         }
-
         match key {
             "space" => {
-                if self.workspace.mode == StudioMode::OnAir {
-                    self.workspace.start_take_transition();
-                } else {
-                    self.workspace.arena.clip_playing = !self.workspace.arena.clip_playing;
-                }
+                self.workspace.arena.clip_playing = !self.workspace.arena.clip_playing;
                 cx.notify();
             }
             "b" => {
@@ -536,76 +858,29 @@ impl VoidCastStudioView {
                 self.workspace.arena.freeze_hold = !self.workspace.arena.freeze_hold;
                 cx.notify();
             }
-            "m" => {
-                self.workspace.arena.show_midi_map = !self.workspace.arena.show_midi_map;
-                cx.notify();
-            }
-            "x" => {
-                self.workspace.arena.global_bypass = !self.workspace.arena.global_bypass;
-                cx.notify();
-            }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 if let Ok(n) = key.parse::<u16>() {
                     let _ = self.workspace.trigger_arena_column(n - 1);
                     cx.notify();
                 }
             }
+            "0" => {
+                let _ = self.workspace.trigger_arena_column(9);
+                cx.notify();
+            }
             _ => {}
         }
     }
 
-    fn mount_source_to_slot(&mut self, shader_id: u8, label: &str) {
-        let layer = self.workspace.arena.selected_layer.min(4) as u16;
-        let target_col = if let Some((sl, sc)) = self.workspace.arena.selected_clip {
-            let slot_empty = self
-                .workspace
-                .clip_matrix
-                .slot(sl, sc)
-                .map(|s| !s.has_media)
-                .unwrap_or(false);
-            if slot_empty {
-                (sl, sc)
-            } else {
-                (0..VISIBLE_COLS as u16)
-                    .find(|&c| {
-                        self.workspace
-                            .clip_matrix
-                            .slot(layer, c)
-                            .map(|s| !s.has_media)
-                            .unwrap_or(false)
-                    })
-                    .map(|c| (layer, c))
-                    .unwrap_or((sl, sc))
-            }
-        } else {
-            (layer, 5)
-        };
-        let _ = self
-            .workspace
-            .assign_slot_shader(target_col.0, target_col.1, shader_id, label);
-    }
-
-    fn trigger_midi_learn_or(&mut self, target_name: &str) -> bool {
-        if self.workspace.arena.show_midi_map && self.workspace.arena.midi_learn_armed.is_some() {
-            self.workspace.arena.midi_learn_armed = Some(target_name.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // 1. FLAGSHIP COMMERCIAL GPU SPLASH SCREEN (760 x 430 FLOATING OBSIDIAN CARD)
-    // -------------------------------------------------------------------------
+    // =========================================================================
+    // 1. COMMERCIAL SPLASH SCREEN (760x430)
+    // =========================================================================
     fn render_splash_screen(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
         let s = self.tr();
         let pct = (self.splash_progress * 100.0).round() as u32;
         let gpu_spec = format!("{} · DirectX 12", self.gpu.adapter_name());
-        let hw_line = format!(
-            "{} · DirectX 12 · 1920×1080 60fps",
-            self.gpu.adapter_name()
-        );
+        let hw_line = format!("{} · DirectX 12 · 1920×1080 60fps", self.gpu.adapter_name());
 
         let spec_items: [(&str, SharedString); 3] = [
             (s.splash_spec_labels[0], gpu_spec.into()),
@@ -615,11 +890,10 @@ impl VoidCastStudioView {
 
         let mut spec_strip = h_flex()
             .w_full()
-            .bg(to_gpui_rgb(p.well_bg()))
+            .bg(to_gpui_rgb(p.arena_well()))
             .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(3.0))
-            .overflow_hidden();
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .rounded(px(0.0));
 
         for (idx, (lbl, val)) in spec_items.into_iter().enumerate() {
             let mut cell = v_flex()
@@ -631,19 +905,19 @@ impl VoidCastStudioView {
                     div()
                         .text_size(px(9.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_gpui_rgb(p.steel_tertiary()))
+                        .text_color(to_gpui_rgb(p.arena_muted()))
                         .child(lbl),
                 )
                 .child(
                     div()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_gpui_rgb(p.silver_primary()))
+                        .text_color(to_gpui_rgb(p.arena_text()))
                         .truncate()
                         .child(val),
                 );
             if idx < 2 {
-                cell = cell.border_r_1().border_color(to_gpui_rgb(p.hairline()));
+                cell = cell.border_r_1().border_color(to_gpui_rgb(p.arena_seam()));
             }
             spec_strip = spec_strip.child(cell);
         }
@@ -652,7 +926,7 @@ impl VoidCastStudioView {
             .relative()
             .w_full()
             .h(px(250.0))
-            .bg(to_gpui_rgb(p.well_bg()))
+            .bg(to_gpui_rgb(p.arena_well()))
             .overflow_hidden()
             .when_some(self.gpu.splash_hero_image.clone(), |this, hero| {
                 this.child(
@@ -661,7 +935,6 @@ impl VoidCastStudioView {
                         .object_fit(ObjectFit::Cover),
                 )
             })
-            // Multi-stop dark vignette scrim for crisp typography contrast
             .child(
                 div()
                     .absolute()
@@ -671,58 +944,58 @@ impl VoidCastStudioView {
                     .h(px(136.0))
                     .bg(gpui::linear_gradient(
                         180.0,
-                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.well_bg(), 0.0), 0.0),
-                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.well_bg(), 0.96), 1.0),
+                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.arena_well(), 0.0), 0.0),
+                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.arena_well(), 0.96), 1.0),
                     )),
             )
             .child(
                 h_flex()
                     .absolute()
-                    .left(px(26.0))
-                    .right(px(26.0))
-                    .bottom(px(20.0))
+                    .left(px(24.0))
+                    .right(px(24.0))
+                    .bottom(px(18.0))
                     .items_center()
-                    .justify_between()
+                    .gap(px(14.0))
+                    .when_some(self.logo_image.clone(), |this, logo| {
+                        this.child(
+                            img(ImageSource::Render(logo))
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(14.0))
-                            .when_some(self.logo_image.clone(), |this, logo| {
-                                this.child(
-                                    img(ImageSource::Render(logo))
-                                        .w(px(38.0))
-                                        .h(px(38.0))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                            })
+                        v_flex()
+                            .gap(px(3.0))
                             .child(
-                                v_flex()
-                                    .gap(px(3.0))
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_xl()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                                    .child(s.splash_title),
-                                            )
-                                            .child(micro_badge(
-                                                s.splash_version_badge,
-                                                p.panel_header_bg(),
-                                                p.steel_secondary(),
-                                                Some(p.hairline()),
-                                                2.0,
-                                            )),
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(to_gpui_rgb(p.arena_text()))
+                                            .child(s.splash_title),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                                            .child(s.splash_subtitle),
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .bg(to_gpui_rgb(p.arena_header()))
+                                            .border_1()
+                                            .border_color(to_gpui_rgb(p.arena_seam()))
+                                            .font_family("Consolas")
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                                            .child(s.splash_version_badge),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(s.splash_subtitle),
                             ),
                     ),
             );
@@ -730,10 +1003,10 @@ impl VoidCastStudioView {
         let splash_card = v_flex()
             .w(px(760.0))
             .h(px(430.0))
-            .bg(to_gpui_rgb(p.app_base()))
+            .bg(to_gpui_rgb(p.arena_panel()))
             .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(6.0))
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .rounded(px(0.0))
             .shadow(vec![BoxShadow {
                 color: gpui::rgba(0x000000cc).into(),
                 offset: point(px(0.0), px(18.0)),
@@ -746,10 +1019,10 @@ impl VoidCastStudioView {
                 v_flex()
                     .flex_1()
                     .w_full()
-                    .bg(to_gpui_rgb(p.panel_bg()))
+                    .bg(to_gpui_rgb(p.arena_panel()))
                     .border_t_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .px(px(26.0))
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .px(px(24.0))
                     .py(px(16.0))
                     .justify_between()
                     .child(spec_strip)
@@ -765,14 +1038,15 @@ impl VoidCastStudioView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(to_gpui_rgb(p.silver_primary()))
+                                            .text_color(to_gpui_rgb(p.arena_text()))
                                             .child(s.splash_init_label),
                                     )
                                     .child(
                                         div()
+                                            .font_family("Consolas")
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.steel_secondary()))
+                                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
                                             .child(SharedString::from(format!("{pct}%"))),
                                     ),
                             )
@@ -781,14 +1055,12 @@ impl VoidCastStudioView {
                                     .relative()
                                     .w_full()
                                     .h(px(2.0))
-                                    .bg(to_gpui_rgb(p.well_bg()))
-                                    .rounded(px(1.0))
-                                    .overflow_hidden()
+                                    .bg(to_gpui_rgb(p.arena_well()))
                                     .child(
                                         div()
                                             .h_full()
                                             .w(gpui::relative(self.splash_progress.clamp(0.02, 1.0)))
-                                            .bg(to_gpui_rgb(p.primary)),
+                                            .bg(to_gpui_rgb(p.arena_teal_bright())),
                                     ),
                             ),
                     )
@@ -799,21 +1071,21 @@ impl VoidCastStudioView {
                             .items_center()
                             .child(
                                 div()
+                                    .font_family("Consolas")
                                     .text_size(px(10.0))
-                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
+                                    .text_color(to_gpui_rgb(p.arena_dim()))
                                     .child(hw_line),
                             )
                             .child(
-                                compact_btn(
+                                flat_btn(
                                     "splash-skip-btn",
                                     s.splash_skip,
-                                    p.control_bg(),
-                                    p.silver_primary(),
-                                    p.hairline(),
-                                    3.0,
+                                    p.arena_control(),
+                                    p.arena_text(),
+                                    p.arena_seam(),
                                 )
                                 .px(px(10.0))
-                                .py(px(2.5))
+                                .py(px(3.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dismiss_splash(cx);
                                 })),
@@ -823,10 +1095,11 @@ impl VoidCastStudioView {
 
         div()
             .id("splash-root")
+            .font_family("Noto Sans SC")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(to_gpui_rgb(p.well_bg()))
+            .bg(to_gpui_rgb(p.arena_well()))
             .flex()
             .items_center()
             .justify_center()
@@ -847,42 +1120,46 @@ impl VoidCastStudioView {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.78)),
+                    .bg(to_gpui_hsla_alpha(p.arena_well(), 0.78)),
             )
             .child(div().relative().child(splash_card))
     }
 
-    // -------------------------------------------------------------------------
-    // 2. TOP BAR (32px MONOCHROME CARBON FOH STUDIO TOOLBAR)
-    // -------------------------------------------------------------------------
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
+    // =========================================================================
+    // 2. TOP NATIVE MENU BAR (22px, #242424, 1px #0e0e0e bottom)
+    // =========================================================================
+    fn render_top_menu_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.tr();
         let arena = &self.workspace.arena;
+        let is_on_air = self.workspace.mode == StudioMode::OnAir;
         let active_deck = arena.active_deck;
         let show_test_card = arena.show_test_card;
-        let snap = self.telemetry.latest();
+        let show_dj = arena.show_dj_booth;
+        let warp_on = arena.slice_warp_enabled;
+        let show_midi_map = arena.show_midi_map;
         let view = cx.entity().clone();
+        let displays = enumerate_displays(cx);
 
         let make_menu_btn = |idx: usize, label: &'static str| {
             let v = view.clone();
-            Button::new(SharedString::from(format!("top-menu-{idx}")))
+            let disp_list = displays.clone();
+            Button::new(SharedString::from(format!("arena-menu-{idx}")))
                 .label(label)
                 .xsmall()
                 .compact()
-                .custom(Self::button_variant(cx, p.panel_header_bg(), p.steel_secondary(), None))
+                .custom(Self::button_variant(cx, p.arena_menu_bar(), p.arena_text(), None))
                 .dropdown_menu(move |menu, _, _| {
                     let v0 = v.clone();
                     let v1 = v.clone();
                     let v2 = v.clone();
                     let v3 = v.clone();
-                    let v4 = v.clone();
-                    let v5 = v.clone();
                     match idx {
                         0 => menu
                             .item(PopupMenuItem::new(s.menu_reset_comp).on_click(move |_, _, cx| {
                                 v0.update(cx, |this, cx| {
                                     let _ = this.workspace.reset_composition();
+                                    this.gpu.sync_workspace_media(&this.workspace);
                                     cx.notify();
                                 });
                             }))
@@ -893,10 +1170,9 @@ impl VoidCastStudioView {
                                 });
                             }))
                             .separator()
-                            .item(PopupMenuItem::new(s.menu_enter_on_air).on_click(move |_, _, cx| {
+                            .item(PopupMenuItem::new(s.menu_toggle_theme).on_click(move |_, _, cx| {
                                 v2.update(cx, |this, cx| {
-                                    let _ = this.workspace.enter_on_air();
-                                    cx.notify();
+                                    this.toggle_theme(cx);
                                 });
                             })),
                         1 => menu
@@ -920,7 +1196,7 @@ impl VoidCastStudioView {
                                         });
                                     }),
                             ),
-                        2 | 3 => menu
+                        2 => menu
                             .item(PopupMenuItem::new(s.menu_add_layer).on_click(move |_, _, cx| {
                                 v0.update(cx, |this, cx| {
                                     let l = this.workspace.arena.selected_layer;
@@ -928,637 +1204,1234 @@ impl VoidCastStudioView {
                                     cx.notify();
                                 });
                             }))
-                            .item(PopupMenuItem::new(s.ctx_preview_only).on_click(move |_, _, cx| {
+                            .item(PopupMenuItem::new(s.menu_eject_all).on_click(move |_, _, cx| {
                                 v1.update(cx, |this, cx| {
                                     let l = this.workspace.arena.selected_layer as u16;
-                                    let _ = this.workspace.select_clip_for_preview(l, 0);
+                                    this.workspace.eject_arena_layer(l);
                                     cx.notify();
                                 });
                             })),
-                        4 => menu
+                        3 => menu
+                            .item(PopupMenuItem::new(s.open_local_file).on_click(move |_, _, cx| {
+                                v0.update(cx, |this, cx| {
+                                    this.prompt_open_local_file(cx);
+                                });
+                            }))
+                            .item(PopupMenuItem::new(s.ctx_clear_slot).on_click(move |_, _, cx| {
+                                v1.update(cx, |this, cx| {
+                                    if let Some((l, c)) = this.workspace.arena.selected_clip {
+                                        let _ = this.workspace.clear_slot(l, c);
+                                        this.gpu.clear_slot_media(l, c);
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                        4 => {
+                            let mut m = menu
+                                .item(PopupMenuItem::new(s.open_stage_window).on_click(move |_, _, cx| {
+                                    v0.update(cx, |this, cx| {
+                                        let _ = this.stage_output.open_window(None, false, cx);
+                                        cx.notify();
+                                    });
+                                }));
+                            for d in &disp_list {
+                                let d_idx = d.index;
+                                let vd = v.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(SharedString::from(format!(
+                                        "Fullscreen -> {}",
+                                        d.label
+                                    )))
+                                    .on_click(move |_, _, cx| {
+                                        vd.update(cx, |this, cx| {
+                                            let _ = this.stage_output.open_window(Some(d_idx), true, cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                                );
+                            }
+                            m.separator()
+                                .item(
+                                    PopupMenuItem::new(s.adv_warp_enable)
+                                        .checked(warp_on)
+                                        .on_click(move |_, _, cx| {
+                                            v1.update(cx, |this, cx| {
+                                                this.workspace.arena.slice_warp_enabled =
+                                                    !this.workspace.arena.slice_warp_enabled;
+                                                this.workspace.arena.browser_tab =
+                                                    ArenaBrowserTab::Outputs;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(s.menu_toggle_test_card)
+                                        .checked(show_test_card)
+                                        .on_click(move |_, _, cx| {
+                                            v2.update(cx, |this, cx| {
+                                                this.workspace.arena.show_test_card =
+                                                    !this.workspace.arena.show_test_card;
+                                                this.stage_output.set_test_overlay(
+                                                    this.workspace.arena.show_test_card,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .item(PopupMenuItem::new(s.menu_new_slice).on_click(move |_, _, cx| {
+                                    v3.update(cx, |this, cx| {
+                                        let _ = this.workspace.reset_slice_warp();
+                                        cx.notify();
+                                    });
+                                }))
+                        }
+                        5 => menu
                             .item(
-                                PopupMenuItem::new(s.menu_toggle_test_card)
-                                    .checked(show_test_card)
+                                PopupMenuItem::new(s.midi_map_btn)
+                                    .checked(show_midi_map)
                                     .on_click(move |_, _, cx| {
                                         v0.update(cx, |this, cx| {
-                                            this.workspace.arena.show_test_card =
-                                                !this.workspace.arena.show_test_card;
+                                            this.workspace.arena.show_midi_map =
+                                                !this.workspace.arena.show_midi_map;
                                             cx.notify();
                                         });
                                     }),
                             )
-                            .item(PopupMenuItem::new(s.menu_new_slice).on_click(move |_, _, cx| {
-                                v1.update(cx, |this, cx| {
-                                    let _ = this.workspace.reset_slice_warp();
-                                    this.workspace.arena.browser_tab = ArenaBrowserTab::Outputs;
-                                    cx.notify();
-                                });
-                            })),
-                        5 => menu.item(
-                            PopupMenuItem::new(s.midi_map_btn).on_click(move |_, _, cx| {
-                                v0.update(cx, |this, cx| {
-                                    this.workspace.arena.show_midi_map =
-                                        !this.workspace.arena.show_midi_map;
-                                    this.workspace.arena.browser_tab = ArenaBrowserTab::MidiMap;
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                        _ => menu
-                            .item(PopupMenuItem::new(s.menu_toggle_theme).on_click(move |_, _, cx| {
-                                v3.update(cx, |this, cx| {
-                                    this.toggle_theme(cx);
-                                });
-                            }))
-                            .item(PopupMenuItem::new(s.menu_toggle_lang).on_click(move |_, window, cx| {
-                                v4.update(cx, |this, cx| {
-                                    this.toggle_locale(window, cx);
-                                });
-                            }))
                             .item(PopupMenuItem::new(s.menu_shortcuts).on_click(move |_, _, cx| {
-                                v5.update(cx, |this, cx| {
+                                v1.update(cx, |this, cx| {
                                     this.workspace.arena.show_shortcuts =
                                         !this.workspace.arena.show_shortcuts;
                                     cx.notify();
+                                });
+                            })),
+                        _ => menu
+                            .item(
+                                PopupMenuItem::new(s.dj_booth_toggle)
+                                    .checked(show_dj)
+                                    .on_click(move |_, _, cx| {
+                                        v0.update(cx, |this, cx| {
+                                            this.workspace.arena.show_dj_booth =
+                                                !this.workspace.arena.show_dj_booth;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(PopupMenuItem::new(s.menu_toggle_lang).on_click(move |_, window, cx| {
+                                v1.update(cx, |this, cx| {
+                                    this.toggle_locale(window, cx);
+                                });
+                            }))
+                            .item(PopupMenuItem::new(s.menu_toggle_theme).on_click(move |_, _, cx| {
+                                v2.update(cx, |this, cx| {
+                                    this.toggle_theme(cx);
                                 });
                             })),
                     }
                 })
         };
 
-        let mut menu_row = h_flex().items_center().gap(px(1.0));
-        for (idx, item) in s.menu_items.iter().enumerate() {
-            menu_row = menu_row.child(make_menu_btn(idx, item));
-        }
-
-        // 4 subtle beat dots (downbeat terracotta, beats 2-4 steel silver)
-        let active_beat = arena.pro_link.decks[0].beat_in_bar.saturating_sub(1) as usize % 4;
-        let mut beat_dots = h_flex().items_center().gap(px(2.5));
-        for b in 0..4usize {
-            let lit = b == active_beat;
-            beat_dots = beat_dots.child(
-                div()
-                    .w(px(4.5))
-                    .h(px(4.5))
-                    .rounded(px(2.5))
-                    .bg(to_gpui_rgb(if lit {
-                        if b == 0 { p.primary } else { p.silver_primary() }
-                    } else {
-                        p.hairline()
-                    })),
+        let mut left_group = h_flex().items_center().gap(px(4.0));
+        if let Some(logo) = self.logo_image.clone() {
+            left_group = left_group.child(
+                img(ImageSource::Render(logo))
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .object_fit(ObjectFit::Contain),
             );
         }
+        let mut menus = h_flex().items_center().gap(px(1.0));
+        for (idx, item) in s.menu_items.iter().enumerate() {
+            menus = menus.child(make_menu_btn(idx, item));
+        }
+        left_group = left_group.child(menus);
 
-        let bpm_lcd = h_flex()
+        // Honest live hardware/protocol indicators
+        let midi_live = self.midi_host.active_input_name().is_some()
+            || !self.midi_router.recent_log().is_empty()
+            || self.workspace.arena.show_midi_map;
+        let prolink_live = self.net_snapshot.prolink_packets > 0
+            || self.net_snapshot.ports.prolink_50001.is_listening();
+        let stagelinq_live = self.net_snapshot.stagelinq_packets > 0
+            || self.net_snapshot.ports.stagelinq_51337.is_listening();
+        let osc_live =
+            self.net_snapshot.osc_packets > 0 || self.net_snapshot.ports.osc_7000.is_listening();
+        let dmx_live = self.net_snapshot.artnet_packets > 0
+            || self.net_snapshot.ports.artnet_6454.is_listening();
+
+        let proto_indicator = |label: &'static str, active: bool, has_traffic: bool| {
+            h_flex()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(4.0))
+                .child(led_dot(
+                    active,
+                    if has_traffic {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_amber()
+                    },
+                    p,
+                ))
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(9.5))
+                        .text_color(to_gpui_rgb(if has_traffic {
+                            p.arena_text()
+                        } else {
+                            p.arena_muted()
+                        }))
+                        .child(label),
+                )
+        };
+
+        let stage_open = self.stage_output.is_open();
+
+        let right_group = h_flex()
             .items_center()
             .gap(px(5.0))
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(2.5))
-            .px(px(6.0))
-            .py(px(1.5))
-            .child(beat_dots)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.silver_primary()))
-                    .child(SharedString::from(format!("{:.2}", arena.bpm))),
-            )
-            .child(
-                div()
-                    .text_size(px(9.0))
-                    .text_color(to_gpui_rgb(p.steel_tertiary()))
-                    .child(s.bpm_label),
-            )
-            .child(micro_badge(
-                "LINK",
-                p.panel_header_bg(),
-                p.steel_secondary(),
-                Some(p.hairline()),
-                2.0,
+            .child(proto_indicator(
+                "MIDI",
+                midi_live,
+                self.midi_host.active_input_name().is_some(),
             ))
+            .child(proto_indicator(
+                "ProLink",
+                prolink_live,
+                self.net_snapshot.prolink_packets > 0,
+            ))
+            .child(proto_indicator(
+                "StageLinQ",
+                stagelinq_live,
+                self.net_snapshot.stagelinq_packets > 0,
+            ))
+            .child(proto_indicator("OSC", osc_live, self.net_snapshot.osc_packets > 0))
+            .child(proto_indicator("DMX", dmx_live, self.net_snapshot.artnet_packets > 0))
+            .child(div().w(px(1.0)).h(px(12.0)).bg(to_gpui_rgb(p.arena_seam())))
             .child(
-                compact_btn("bpm-half", "÷2", p.panel_bg(), p.steel_secondary(), p.hairline(), 2.0)
-                    .px(px(4.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.scale_bpm(0.5);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                compact_btn("bpm-dbl", "×2", p.panel_bg(), p.steel_secondary(), p.hairline(), 2.0)
-                    .px(px(4.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.scale_bpm(2.0);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                compact_btn("bpm-tap", s.bpm_tap, p.control_bg(), p.silver_primary(), p.hairline(), 2.0)
-                    .px(px(5.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.arena.beat_phase = 0.0;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                compact_btn("bpm-resync", s.bpm_resync, p.control_bg(), p.silver_primary(), p.hairline(), 2.0)
-                    .px(px(5.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.arena.beat_phase = 0.0;
-                        this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
-                        cx.notify();
-                    })),
-            );
-
-        let gpu_label = format!(
-            "{} · {:.0} fps",
-            self.gpu.adapter_name().replace("NVIDIA GeForce ", ""),
-            snap.fps,
-        );
-
-        let mode_switch = h_flex()
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(3.0))
-            .p(px(1.5))
-            .gap(px(2.0))
-            .child(
-                compact_btn(
-                    "mode-edit",
-                    s.mode_edit,
-                    p.control_bg(),
-                    p.silver_primary(),
-                    p.hairline(),
-                    2.0,
+                flat_btn(
+                    "top-midi-overlay",
+                    s.midi_map_btn,
+                    if arena.show_midi_map {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.show_midi_map {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    if arena.show_midi_map {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_seam()
+                    },
                 )
-                .px(px(8.0)),
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
+                    if !this.workspace.arena.show_midi_map {
+                        this.midi_router.cancel_learn();
+                    }
+                    cx.notify();
+                })),
             )
             .child(
-                div()
-                    .id("mode-live")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .bg(keycap_gradient(p))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .rounded(px(2.0))
-                    .px(px(8.0))
-                    .py(px(1.5))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
+                flat_btn(
+                    "top-stage-out-btn",
+                    if stage_open {
+                        s.stage_out_live
+                    } else {
+                        s.stage_out_idle
+                    },
+                    if stage_open {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if stage_open {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    if stage_open {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_seam()
+                    },
+                )
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.stage_output.is_open() {
+                        this.stage_output.close();
+                    } else {
+                        let _ = this.stage_output.open_window(None, false, cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                flat_btn(
+                    "top-lang-btn",
+                    self.locale.toggle_label(),
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_locale(window, cx);
+                })),
+            )
+            .child(
+                flat_btn(
+                    "top-onair-lock-btn",
+                    if is_on_air {
+                        s.on_air_unlock_btn
+                    } else {
+                        s.on_air_lock_btn
+                    },
+                    if is_on_air {
+                        p.arena_red()
+                    } else {
+                        p.arena_control()
+                    },
+                    if is_on_air {
+                        Color::hex(0xfafafa)
+                    } else {
+                        p.arena_text()
+                    },
+                    if is_on_air {
+                        p.arena_red()
+                    } else {
+                        p.arena_seam()
+                    },
+                )
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.workspace.mode == StudioMode::OnAir {
+                        this.workspace.exit_on_air();
+                    } else {
                         let _ = this.workspace.enter_on_air();
-                        cx.notify();
-                    }))
-                    .child(led_dot(true, p.primary, p))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(p.silver_primary()))
-                            .child(s.mode_live),
-                    ),
+                    }
+                    cx.notify();
+                })),
             );
 
         h_flex()
             .w_full()
-            .h(px(32.0))
+            .h(px(23.0))
             .flex_shrink_0()
-            .bg(panel_header_gradient(p))
+            .bg(to_gpui_rgb(p.arena_menu_bar()))
             .border_b_1()
-            .border_color(to_gpui_rgb(p.panel_seam()))
+            .border_color(to_gpui_rgb(Color::hex(0x0e0e0e)))
+            .px(px(6.0))
+            .justify_between()
+            .items_center()
+            .child(left_group)
+            .child(right_group)
+    }
+
+    // =========================================================================
+    // 2B. ON-AIR LOCK TALLY STRIP (ONLY WHEN ON-AIR LOCK IS ACTIVE)
+    // =========================================================================
+    fn render_on_air_tally_strip(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let tc = format_smpte(arena.pro_link.smpte_frames_total, arena.pro_link.smpte_fps);
+
+        h_flex()
+            .w_full()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(Color::hex(0x2a0d10)))
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.arena_red()))
             .px(px(8.0))
             .justify_between()
             .items_center()
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .when_some(self.logo_image.clone(), |this, logo| {
-                        this.child(
-                            img(ImageSource::Render(logo))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    })
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_xs()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .bg(to_gpui_rgb(p.arena_red()))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.silver_primary()))
-                            .child(s.app_name),
-                    )
-                    .child(menu_row),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(bpm_lcd)
-                    .child(
-                        div()
-                            .id("top-midi-map")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if arena.show_midi_map { p.control_bg() } else { p.panel_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.show_midi_map { p.preview } else { p.hairline() }))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/midi.svg",
-                                px(11.0),
-                                if arena.show_midi_map { p.preview } else { p.steel_secondary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if arena.show_midi_map {
-                                        p.preview
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.midi_map_btn),
-                            ),
+                            .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                            .child(s.on_air_banner_full),
                     )
                     .child(
                         div()
-                            .id("top-blackout")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if arena.blackout { p.control_bg() } else { p.panel_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.blackout { p.destructive } else { p.hairline() }))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.blackout = !this.workspace.arena.blackout;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/power.svg",
-                                px(11.0),
-                                if arena.blackout { p.destructive } else { p.steel_secondary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if arena.blackout {
-                                        p.destructive
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.blackout_btn),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("top-freeze")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if arena.freeze_hold { p.control_bg() } else { p.panel_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.freeze_hold { p.preview } else { p.hairline() }))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.freeze_hold = !this.workspace.arena.freeze_hold;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/lock.svg",
-                                px(11.0),
-                                if arena.freeze_hold { p.preview } else { p.steel_secondary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if arena.freeze_hold {
-                                        p.preview
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.freeze_btn),
-                            ),
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(to_gpui_rgb(p.arena_text()))
+                            .child(SharedString::from(format!(
+                                "TC {tc} · {:.2} BPM · {} · DX12",
+                                arena.bpm,
+                                self.gpu.adapter_name()
+                            ))),
                     ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(to_gpui_rgb(p.steel_tertiary()))
-                            .child(gpu_label),
+                            .font_family("Consolas")
+                            .text_size(px(9.5))
+                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                            .child(if arena.slice_warp_enabled {
+                                "SLICE WARP: ACTIVE"
+                            } else {
+                                "SLICE WARP: BYPASS"
+                            }),
                     )
                     .child(
-                        compact_btn(
-                            "top-lang",
-                            self.locale.toggle_label(),
-                            p.panel_bg(),
-                            p.steel_secondary(),
-                            p.hairline(),
-                            2.5,
+                        flat_btn(
+                            "tally-exit-onair",
+                            s.exit_on_air,
+                            p.arena_control(),
+                            p.arena_text(),
+                            p.arena_red(),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_locale(window, cx);
-                        })),
-                    )
-                    .child(
-                        compact_btn(
-                            "top-theme",
-                            match self.theme.mode {
-                                ThemeMode::DarkStudio => s.theme_dark,
-                                ThemeMode::WarmLight => s.theme_light,
-                            },
-                            p.panel_bg(),
-                            p.steel_secondary(),
-                            p.hairline(),
-                            2.5,
-                        )
+                        .h(px(16.0))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
+                            this.workspace.exit_on_air();
+                            cx.notify();
                         })),
-                    )
-                    .child(mode_switch),
+                    ),
             )
     }
 
-    // -------------------------------------------------------------------------
-    // 3. UPPER DECK: 4x8 UN-SQUASHED 16:9 CLIP MATRIX + 4 LAYER STRIPS
-    // -------------------------------------------------------------------------
-    fn render_clip_cell(
-        &self,
-        layer_u16: u16,
-        col: u16,
-        compact_on_air: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    // =========================================================================
+    // 3. UPPER DECK MATRIX (ROW 0 COMP+COLS + 4x10 MATRIX + MATRIX FOOTER)
+    // =========================================================================
+    fn render_clip_matrix_section(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.tr();
         let arena = &self.workspace.arena;
         let view = cx.entity().clone();
-        let layer_idx = usize::from(layer_u16);
 
-        let slot = self.workspace.clip_matrix.slot(layer_u16, col);
-        let is_active = slot.map(|sl| sl.active).unwrap_or(false);
-        let is_selected = arena.selected_clip == Some((layer_u16, col));
-        let shader_id = slot.and_then(|sl| sl.shader_kind);
-        let fx_kind = slot.and_then(|sl| sl.effect_clip);
-        let is_persistent = slot.map(|sl| sl.persistent).unwrap_or(false);
-        let midi_note = layer_idx * 8 + usize::from(col);
-        let midi_tag = format!("N{midi_note:02}");
-
-        let border_col = if is_active {
-            p.primary
-        } else if is_selected {
-            p.preview
-        } else {
-            p.hairline()
-        };
-
-        let cell_inner: AnyElement = if let Some(sh_id) = shader_id {
-            let thumb_opt = self
-                .gpu
-                .slot_thumb(layer_idx, usize::from(col), sh_id, fx_kind);
-            let title: &'static str = if let Some(fx) = fx_kind {
-                fx_clip_title(fx, s)
-            } else {
-                shader_title(sh_id, s)
-            };
-            let tag: &'static str = if fx_kind.is_some() {
-                s.fx_badge
-            } else {
-                shader_beat_tag(sh_id, s)
-            };
-            let play_progress = if is_active {
-                arena.clip_playhead.clamp(0.05, 1.0)
-            } else {
-                0.0
-            };
-
-            let mut thumb_area = div()
-                .id(SharedString::from(format!(
-                    "clip-card-{}-{layer_idx}-{col}",
-                    if compact_on_air { "oa" } else { "au" }
-                )))
-                .relative()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .bg(to_gpui_rgb(p.well_bg()))
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.trigger_midi_learn_or(&format!("Pad L{}-C{}", layer_u16 + 1, col + 1)) {
-                        let _ = this.workspace.trigger_clip_live(layer_u16, col);
+        // Row 0 (22px): Left 220px Comp Controls + Right 10 Column Trigger Headers
+        let master_op = arena.master_opacity;
+        let master_pct = (master_op * 100.0).round() as u32;
+        let (master_midi, master_armed) = self.midi_badge_for(MidiTarget::MasterOpacity);
+        let v_mst = view.clone();
+        let v_mst_r = view.clone();
+        let master_slider = compact_inline_fader(
+            CompactFaderSpec {
+                elem_id: "comp-master-m",
+                drag_id: ParamDragId::MasterOpacity,
+                norm: master_op,
+                value_text: Some(SharedString::from(format!("{master_pct}%"))),
+                height_px: 16.0,
+                fill_color: p.arena_teal(),
+                danger_mode: master_op < 0.995,
+                midi_badge: master_midi,
+                midi_armed: master_armed,
+            },
+            p,
+            move |val, _, cx| {
+                v_mst.update(cx, |this, cx| {
+                    if !this.maybe_arm_midi(MidiTarget::MasterOpacity) {
+                        this.workspace.arena.master_opacity = val;
                     }
                     cx.notify();
-                }))
-                .when_some(thumb_opt, |this, frame_img| {
-                    this.child(
-                        img(ImageSource::Render(frame_img))
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
-                    )
                 });
-
-            if arena.show_midi_map {
-                thumb_area = thumb_area.child(
-                    div()
-                        .absolute()
-                        .top(px(3.0))
-                        .right(px(3.0))
-                        .px(px(3.5))
-                        .py(px(0.5))
-                        .rounded(px(2.0))
-                        .bg(to_gpui_hsla_alpha(p.well_bg(), 0.85))
-                        .border_1()
-                        .border_color(to_gpui_rgb(p.hairline()))
-                        .text_size(px(8.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(if is_active { p.primary } else { p.preview }))
-                        .child(midi_tag),
-                );
-            }
-
-            if is_persistent {
-                thumb_area = thumb_area.child(
-                    div()
-                        .absolute()
-                        .top(px(3.0))
-                        .left(px(3.0))
-                        .px(px(3.5))
-                        .rounded(px(1.5))
-                        .bg(to_gpui_rgb(p.preview))
-                        .text_color(to_gpui_rgb(p.preview_foreground))
-                        .text_size(px(8.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child(s.persistent_badge),
-                );
-            }
-
-            // 2px live playback scrubber bar along thumbnail bottom edge when active
-            if is_active {
-                thumb_area = thumb_area.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.0))
-                        .bg(to_gpui_hsla_alpha(p.well_bg(), 0.75))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(play_progress))
-                                .bg(to_gpui_rgb(p.primary)),
-                        ),
-                );
-            }
-
-            // Slim 17px dark footer bar cleanly below thumbnail
-            let footer_strip = h_flex()
-                .id(SharedString::from(format!(
-                    "clip-title-{}-{layer_idx}-{col}",
-                    if compact_on_air { "oa" } else { "au" }
-                )))
-                .w_full()
-                .h(px(17.0))
-                .flex_shrink_0()
-                .bg(to_gpui_rgb(Color::hex(0x111114)))
-                .border_t_1()
-                .border_color(to_gpui_rgb(p.panel_seam()))
-                .px(px(5.0))
-                .justify_between()
-                .items_center()
-                .gap(px(3.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    let _ = this.workspace.select_clip_for_preview(layer_u16, col);
+            },
+            move |_, cx| {
+                v_mst_r.update(cx, |this, cx| {
+                    this.workspace.arena.master_opacity = 1.0;
                     cx.notify();
-                }))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(3.5))
-                        .when(is_active, |this| {
-                            this.child(icon_svg("icons/play.svg", px(8.5), p.primary))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(9.5))
-                                .font_weight(if is_active || is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(to_gpui_rgb(if is_active {
-                                    p.silver_primary()
-                                } else if is_selected {
-                                    p.preview
-                                } else {
-                                    p.silver_primary()
-                                }))
-                                .truncate()
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(8.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_gpui_rgb(p.steel_tertiary()))
-                        .child(tag),
-                );
+                });
+            },
+        );
 
-            v_flex()
-                .size_full()
-                .overflow_hidden()
-                .child(thumb_area)
-                .child(footer_strip)
-                .into_any_element()
-        } else {
-            // Quiet recessed empty slot
-            let mut empty = div()
-                .id(SharedString::from(format!(
-                    "clip-empty-{}-{layer_idx}-{col}",
-                    if compact_on_air { "oa" } else { "au" }
-                )))
+        let comp_left = h_flex()
+            .w(px(LAYER_STRIP_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(Color::hex(0x262626)))
+            .border_r_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .px(px(4.0))
+            .gap(px(3.0))
+            .items_center()
+            .child(
+                arena_square_btn(
+                    "comp-eject-all",
+                    16.0,
+                    p.arena_control(),
+                    p.arena_seam(),
+                )
+                .child(icon_svg("icons/x.svg", px(10.0), p.arena_text()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.eject_all_arena_layers();
+                    cx.notify();
+                })),
+            )
+            .child(
+                arena_square_btn(
+                    "comp-bypass-all",
+                    16.0,
+                    if arena.global_bypass {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    p.arena_seam(),
+                )
+                .child(div().text_size(px(9.5)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if arena.global_bypass { p.arena_active_clip_text() } else { p.arena_text() })).child("B"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.global_bypass = !this.workspace.arena.global_bypass;
+                    cx.notify();
+                })),
+            )
+            .child(
+                arena_square_btn(
+                    "comp-midi-toggle",
+                    16.0,
+                    if arena.show_midi_map {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    p.arena_seam(),
+                )
+                .child(div().text_size(px(9.5)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if arena.show_midi_map { p.arena_active_clip_text() } else { p.arena_text() })).child("M"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(s.composition),
+            )
+            .child(master_slider);
+
+        let mut col_headers_row = h_flex().flex_1().h_full().min_w_0();
+        for col in 0..VISIBLE_COLS {
+            let col_u16 = col as u16;
+            let is_active_col = arena.active_column == Some(col_u16);
+            let (col_midi, col_armed) = self.midi_badge_for(MidiTarget::ColumnTrigger(col));
+            let mut hdr = div()
+                .id(SharedString::from(format!("arena-col-hdr-{col}")))
                 .relative()
-                .size_full()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .bg(to_gpui_rgb(if is_active_col {
+                    p.arena_teal()
+                } else {
+                    Color::hex(0x262626)
+                }))
+                .border_r_1()
+                .border_color(to_gpui_rgb(p.arena_seam()))
+                .px(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(to_gpui_rgb(p.well_bg()))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let sh = this.workspace.arena.preview_shader.unwrap_or(6);
-                    let name = shader_title(sh, strings(this.locale));
-                    let _ = this.workspace.assign_slot_shader(layer_u16, col, sh, name);
+                    if !this.maybe_arm_midi(MidiTarget::ColumnTrigger(col)) {
+                        let _ = this.workspace.trigger_arena_column(col_u16);
+                    }
                     cx.notify();
                 }))
-                .child(icon_svg("icons/plus.svg", px(11.0), p.hairline()));
-            if arena.show_midi_map {
-                empty = empty.child(
+                .when(col_midi.is_none(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(if is_active_col {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(to_gpui_rgb(if is_active_col {
+                                p.arena_active_clip_text()
+                            } else {
+                                p.arena_text()
+                            }))
+                            .truncate()
+                            .child(s.col_headers[col]),
+                    )
+                });
+            if let Some(badge) = col_midi {
+                hdr = hdr.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
-                        .right(px(3.0))
-                        .text_size(px(8.0))
-                        .text_color(to_gpui_rgb(p.steel_tertiary()))
-                        .child(midi_tag),
+                        .inset_0()
+                        .bg(to_gpui_hsla_alpha(
+                            if col_armed {
+                                p.arena_teal()
+                            } else {
+                                Color::hex(0x134e54)
+                            },
+                            if col_armed { 0.92 } else { 0.88 },
+                        ))
+                        .border_1()
+                        .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                                .child(badge),
+                        ),
                 );
             }
-            empty.into_any_element()
+            col_headers_row = col_headers_row.child(hdr);
+        }
+
+        let row0 = h_flex()
+            .w_full()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(comp_left)
+            .child(col_headers_row);
+
+        // Rows 1..4 (4 Layers, each 90px tall -> 4x10 flush 16:9 clip cells)
+        let mut rows_col = v_flex().w_full().flex_1().min_h_0();
+        for &layer_idx in &WORKSPACE_LAYERS_TOP_TO_BOTTOM {
+            rows_col = rows_col.child(self.render_matrix_layer_row(layer_idx, cx));
+        }
+
+        // Matrix Footer (23px): Deck tabs | Horizontal A/B Crossfader | Global BPM + 4 beat LEDs
+        let footer = self.render_matrix_footer(cx);
+
+        v_flex()
+            .w_full()
+            .h(px(406.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(p.arena_panel()))
+            .border_b_2()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(row0)
+            .child(rows_col)
+            .child(footer)
+    }
+
+    fn render_matrix_layer_row(&self, layer_idx: usize, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let strip = &arena.layer_strips[layer_idx];
+        let layer_u16 = layer_idx as u16;
+        let is_selected = arena.selected_layer == layer_idx;
+        let opacity = self
+            .workspace
+            .clip_matrix
+            .layer_opacity
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(1.0);
+        let active_slot = self
+            .workspace
+            .clip_matrix
+            .active_slot_per_layer
+            .get(layer_idx)
+            .copied()
+            .flatten()
+            .and_then(|id| self.workspace.clip_matrix.slots.get(id as usize));
+
+        let view = cx.entity().clone();
+        let (v_midi, v_armed) = self.midi_badge_for(MidiTarget::LayerOpacity(layer_idx));
+
+        // Sub-row 1 (22px): [X] [B] [S] · Layer Name · Blend dropdown · A B
+        let sub1 = h_flex()
+            .w_full()
+            .h(px(22.0))
+            .items_center()
+            .justify_between()
+            .gap(px(3.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .child(
+                        arena_square_btn(
+                            format!("lyr-x-{layer_idx}"),
+                            16.0,
+                            p.arena_control(),
+                            p.arena_seam(),
+                        )
+                        .child(icon_svg("icons/x.svg", px(9.5), p.arena_text()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.eject_arena_layer(layer_u16);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        arena_square_btn(
+                            format!("lyr-b-{layer_idx}"),
+                            16.0,
+                            if strip.bypassed {
+                                p.arena_amber()
+                            } else {
+                                p.arena_control()
+                            },
+                            p.arena_seam(),
+                        )
+                        .child(div().text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if strip.bypassed { p.arena_active_clip_text() } else { p.arena_text() })).child("B"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.maybe_arm_midi(MidiTarget::LayerBypass(layer_idx)) {
+                                this.workspace.arena.layer_strips[layer_idx].bypassed =
+                                    !this.workspace.arena.layer_strips[layer_idx].bypassed;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        arena_square_btn(
+                            format!("lyr-s-{layer_idx}"),
+                            16.0,
+                            if strip.solo {
+                                p.arena_teal()
+                            } else {
+                                p.arena_control()
+                            },
+                            p.arena_seam(),
+                        )
+                        .child(div().text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if strip.solo { p.arena_active_clip_text() } else { p.arena_text() })).child("S"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.arena.layer_strips[layer_idx].solo =
+                                !this.workspace.arena.layer_strips[layer_idx].solo;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("lyr-lbl-{layer_idx}")))
+                            .pl(px(2.0))
+                            .text_size(px(10.0))
+                            .font_weight(if is_selected {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(to_gpui_rgb(if is_selected {
+                                p.arena_teal_bright()
+                            } else {
+                                p.arena_text()
+                            }))
+                            .truncate()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.workspace.arena.selected_layer = layer_idx;
+                                cx.notify();
+                            }))
+                            .child(ui_layer_name(layer_idx, s)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(
+                        flat_btn(
+                            format!("lyr-blend-{layer_idx}"),
+                            format!("{} ▾", localized_blend_label(strip.blend, s)),
+                            p.arena_control(),
+                            p.arena_text(),
+                            p.arena_seam(),
+                        )
+                        .h(px(16.0))
+                        .px(px(4.0))
+                        .text_size(px(9.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.cycle_layer_blend(layer_idx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        arena_square_btn(
+                            format!("lyr-bus-a-{layer_idx}"),
+                            15.0,
+                            if strip.bus == CrossfaderBus::A {
+                                p.arena_teal()
+                            } else {
+                                p.arena_control()
+                            },
+                            p.arena_seam(),
+                        )
+                        .child(div().text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if strip.bus == CrossfaderBus::A { p.arena_active_clip_text() } else { p.arena_muted() })).child("A"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.set_layer_bus(layer_idx, CrossfaderBus::A);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        arena_square_btn(
+                            format!("lyr-bus-b-{layer_idx}"),
+                            15.0,
+                            if strip.bus == CrossfaderBus::B {
+                                p.arena_amber()
+                            } else {
+                                p.arena_control()
+                            },
+                            p.arena_seam(),
+                        )
+                        .child(div().text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(to_gpui_rgb(if strip.bus == CrossfaderBus::B { p.arena_active_clip_text() } else { p.arena_muted() })).child("B"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.set_layer_bus(layer_idx, CrossfaderBus::B);
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        // Sub-row 2 (20px): V full-bar teal opacity slider + compact A audio bar
+        let vv = view.clone();
+        let vvr = view.clone();
+        let v_fader = compact_inline_fader(
+            CompactFaderSpec {
+                elem_id: &format!("lyr-v-{layer_idx}"),
+                drag_id: ParamDragId::LayerOpacity(layer_idx),
+                norm: opacity,
+                value_text: Some(SharedString::from(format!("{}%", (opacity * 100.0).round() as u32))),
+                height_px: 17.0,
+                fill_color: p.arena_teal(),
+                danger_mode: false,
+                midi_badge: v_midi,
+                midi_armed: v_armed,
+            },
+            p,
+            move |val, _, cx| {
+                vv.update(cx, |this, cx| {
+                    if !this.maybe_arm_midi(MidiTarget::LayerOpacity(layer_idx)) {
+                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, val);
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                vvr.update(cx, |this, cx| {
+                    let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, 1.0);
+                    cx.notify();
+                });
+            },
+        );
+
+        let va = view.clone();
+        let var = view.clone();
+        let a_fader = compact_inline_fader(
+            CompactFaderSpec {
+                elem_id: &format!("lyr-a-{layer_idx}"),
+                drag_id: ParamDragId::LayerAudio(layer_idx),
+                norm: strip.audio_level,
+                value_text: None,
+                height_px: 17.0,
+                fill_color: p.arena_teal(),
+                danger_mode: false,
+                midi_badge: None,
+                midi_armed: false,
+            },
+            p,
+            move |val, _, cx| {
+                va.update(cx, |this, cx| {
+                    this.workspace.arena.layer_strips[layer_idx].audio_level = val;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                var.update(cx, |this, cx| {
+                    this.workspace.arena.layer_strips[layer_idx].audio_level = 0.75;
+                    cx.notify();
+                });
+            },
+        );
+
+        let sub2 = h_flex()
+            .w_full()
+            .h(px(20.0))
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child("V"),
+            )
+            .child(v_fader)
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child("A"),
+            )
+            .child(div().w(px(36.0)).flex_shrink_0().child(a_fader));
+
+        // Sub-row 3 (18px): T auto-transition bar + clip status
+        let vt = view.clone();
+        let vtr = view.clone();
+        let t_norm = (strip.auto_transition_sec / 3.0).clamp(0.0, 1.0);
+        let t_fader = compact_inline_fader(
+            CompactFaderSpec {
+                elem_id: &format!("lyr-t-{layer_idx}"),
+                drag_id: ParamDragId::LayerAutoTrans(layer_idx),
+                norm: t_norm,
+                value_text: Some(SharedString::from(format!("{:.1}s", strip.auto_transition_sec))),
+                height_px: 15.0,
+                fill_color: p.arena_teal(),
+                danger_mode: false,
+                midi_badge: None,
+                midi_armed: false,
+            },
+            p,
+            move |val, _, cx| {
+                vt.update(cx, |this, cx| {
+                    this.workspace.arena.layer_strips[layer_idx].auto_transition_sec = val * 3.0;
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                vtr.update(cx, |this, cx| {
+                    this.workspace.arena.layer_strips[layer_idx].auto_transition_sec = 0.5;
+                    cx.notify();
+                });
+            },
+        );
+
+        let status_label: SharedString = match active_slot {
+            Some(sl) if sl.media_codec.is_some() => {
+                SharedString::from(sl.media_codec.clone().unwrap_or_default())
+            }
+            Some(sl) if sl.effect_clip.is_some() => SharedString::from(s.fx_badge),
+            Some(sl) if sl.shader_kind.is_some() => {
+                SharedString::from(shader_title(sl.shader_kind.unwrap_or(0), s))
+            }
+            _ => SharedString::from("—"),
         };
 
+        let sub3 = h_flex()
+            .w_full()
+            .h(px(18.0))
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child("T"),
+            )
+            .child(div().w(px(72.0)).flex_shrink_0().child(t_fader))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(if active_slot.is_some() {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_dim()
+                    }))
+                    .text_right()
+                    .truncate()
+                    .child(status_label),
+            );
+
+        let left_strip = v_flex()
+            .w(px(LAYER_STRIP_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(if is_selected {
+                Color::hex(0x232323)
+            } else {
+                p.arena_panel()
+            }))
+            .border_r_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .px(px(5.0))
+            .py(px(4.0))
+            .justify_between()
+            .child(sub1)
+            .child(sub2)
+            .child(sub3);
+
+        let mut cells_row = h_flex().flex_1().h_full().min_w_0();
+        for col in 0..VISIBLE_COLS {
+            cells_row = cells_row.child(self.render_matrix_clip_cell(layer_u16, col as u16, cx));
+        }
+
+        h_flex()
+            .w_full()
+            .flex_1()
+            .min_h(px(82.0))
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(left_strip)
+            .child(cells_row)
+    }
+
+    fn render_matrix_clip_cell(&self, layer_u16: u16, col: u16, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let slot = self.workspace.clip_matrix.slot(layer_u16, col);
+        let is_active = slot.map(|sl| sl.active).unwrap_or(false);
+        let is_selected = arena.selected_clip == Some((layer_u16, col));
+        let has_media = slot.map(|sl| sl.has_media).unwrap_or(false);
+        let fx_kind = slot.and_then(|sl| sl.effect_clip);
+        let shader_kind = slot.and_then(|sl| sl.shader_kind);
+        let media_path = slot.and_then(|sl| sl.media_path.as_deref());
+        let (midi_badge, midi_armed) =
+            self.midi_badge_for(MidiTarget::ClipTrigger(layer_u16 as usize, col as usize));
+
+        let thumb = if has_media {
+            self.gpu.slot_thumb(
+                usize::from(layer_u16),
+                usize::from(col),
+                shader_kind.unwrap_or(0),
+                fx_kind,
+            )
+        } else {
+            None
+        };
+
+        let title_str: SharedString = if let Some(sl) = slot {
+            if let Some(fx) = sl.effect_clip {
+                fx_clip_title(fx, s).into()
+            } else if sl.media_path.is_some() {
+                sl.label.clone().into()
+            } else if let Some(sh) = sl.shader_kind {
+                shader_title(sh, s).into()
+            } else {
+                "".into()
+            }
+        } else {
+            "".into()
+        };
+
+        let view = cx.entity().clone();
         let v_ctx = view.clone();
-        let mut cell = div()
-            .id(SharedString::from(format!(
-                "clip-cell-{}-{layer_idx}-{col}",
-                if compact_on_air { "oa" } else { "au" }
-            )))
+
+        // Thumbnail region (top ~74px)
+        let mut thumb_box = div()
+            .id(SharedString::from(format!("clip-img-{layer_u16}-{col}")))
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .bg(to_gpui_rgb(if has_media {
+                Color::hex(0x0b0b0b)
+            } else {
+                Color::hex(0x141414)
+            }))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                if this.maybe_arm_midi(MidiTarget::ClipTrigger(layer_u16 as usize, col as usize)) {
+                    cx.notify();
+                    return;
+                }
+                if has_media {
+                    let _ = this.workspace.trigger_clip_live(layer_u16, col);
+                } else if ev.click_count() >= 2 {
+                    this.workspace.arena.selected_layer = layer_u16 as usize;
+                    this.workspace.arena.selected_clip = Some((layer_u16, col));
+                    this.prompt_open_local_file(cx);
+                } else {
+                    this.workspace.arena.selected_layer = layer_u16 as usize;
+                    this.workspace.arena.selected_clip = Some((layer_u16, col));
+                    this.workspace.arena.browser_tab = ArenaBrowserTab::Files;
+                }
+                cx.notify();
+            }));
+
+        if let Some(img_arc) = thumb {
+            thumb_box = thumb_box.child(
+                img(ImageSource::Render(img_arc))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else if !has_media {
+            thumb_box = thumb_box.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(to_gpui_rgb(Color::hex(0x2a2a2a)))
+                    .child("+"),
+            );
+        }
+
+        // Subtle media type corner badge ONLY for FX or real local media file
+        if let Some(fx) = fx_kind {
+            let _ = fx;
+            thumb_box = thumb_box.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(3.0))
+                    .px(px(3.0))
+                    .bg(to_gpui_hsla_alpha(Color::hex(0x131313), 0.85))
+                    .font_family("Consolas")
+                    .text_size(px(8.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child("FX"),
+            );
+        } else if media_path.is_some() {
+            let codec_txt = slot
+                .and_then(|sl| sl.media_codec.clone())
+                .unwrap_or_else(|| "MEDIA".to_string());
+            thumb_box = thumb_box.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(3.0))
+                    .px(px(3.0))
+                    .bg(to_gpui_hsla_alpha(Color::hex(0x131313), 0.85))
+                    .font_family("Consolas")
+                    .text_size(px(8.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.arena_amber()))
+                    .child(codec_txt),
+            );
+        }
+
+        // Playhead 2px progress bar right above title strip when active
+        if is_active {
+            thumb_box = thumb_box.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .bg(to_gpui_rgb(Color::hex(0x0b0b0b)))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(arena.clip_playhead.clamp(0.04, 1.0)))
+                            .bg(to_gpui_rgb(p.arena_teal_bright())),
+                    ),
+            );
+        }
+
+        // MIDI Mapping Overlay Badge (hidden when MIDI map mode is OFF!)
+        if let Some(badge_txt) = midi_badge {
+            thumb_box = thumb_box.child(
+                div()
+                    .absolute()
+                    .inset(px(3.0))
+                    .bg(to_gpui_hsla_alpha(
+                        if midi_armed {
+                            p.arena_teal()
+                        } else {
+                            Color::hex(0x165a62)
+                        },
+                        if midi_armed { 0.85 } else { 0.65 },
+                    ))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                            .child(badge_txt),
+                    ),
+            );
+        }
+
+        // Flush 16px bottom title strip: #2f9e8f teal with dark text #0f0f0f when active!
+        let footer_bg = if is_active {
+            p.arena_teal()
+        } else if !has_media {
+            Color::hex(0x1a1a1a)
+        } else if is_selected {
+            Color::hex(0x333333)
+        } else {
+            p.arena_clip_title()
+        };
+        let footer_fg = if is_active {
+            p.arena_active_clip_text()
+        } else {
+            p.arena_text()
+        };
+
+        let title_strip = div()
+            .id(SharedString::from(format!("clip-ttl-{layer_u16}-{col}")))
+            .w_full()
+            .h(px(16.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(footer_bg))
+            .border_t_1()
+            .border_color(to_gpui_rgb(if is_selected && !is_active {
+                p.arena_teal_bright()
+            } else {
+                p.arena_seam()
+            }))
+            .px(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.maybe_arm_midi(MidiTarget::ClipTrigger(layer_u16 as usize, col as usize)) {
+                    cx.notify();
+                    return;
+                }
+                if has_media {
+                    let _ = this.workspace.select_clip_for_preview(layer_u16, col);
+                } else {
+                    this.workspace.arena.selected_layer = layer_u16 as usize;
+                    this.workspace.arena.selected_clip = Some((layer_u16, col));
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_weight(if is_active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(to_gpui_rgb(footer_fg))
+                    .truncate()
+                    .child(title_str),
+            );
+
+        let cell = v_flex()
+            .id(SharedString::from(format!("clip-cell-{layer_u16}-{col}")))
             .flex_1()
             .h_full()
             .min_w_0()
-            .border_color(to_gpui_rgb(border_col))
-            .rounded(px(2.5))
+            .rounded(px(0.0))
+            .border_r_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
             .overflow_hidden()
-            .child(cell_inner);
-
-        if is_active {
-            cell = cell.border(px(1.5));
-        } else {
-            cell = cell.border_1();
-        }
+            .child(thumb_box)
+            .child(title_strip);
 
         cell.context_menu(move |menu, _, _| {
             let v1 = v_ctx.clone();
@@ -1578,1195 +2451,412 @@ impl VoidCastStudioView {
                 });
             }))
             .separator()
-            .item(
-                PopupMenuItem::new(s.ctx_toggle_persistent).on_click(move |_, _, cx| {
-                    v3.update(cx, |this, cx| {
-                        let _ = this.workspace.toggle_slot_persistent(layer_u16, col);
-                        cx.notify();
-                    });
-                }),
-            )
+            .item(PopupMenuItem::new(s.open_local_file).on_click(move |_, _, cx| {
+                v3.update(cx, |this, cx| {
+                    this.workspace.arena.selected_layer = layer_u16 as usize;
+                    this.workspace.arena.selected_clip = Some((layer_u16, col));
+                    this.prompt_open_local_file(cx);
+                });
+            }))
             .item(PopupMenuItem::new(s.ctx_clear_slot).on_click(move |_, _, cx| {
                 v4.update(cx, |this, cx| {
                     let _ = this.workspace.clear_slot(layer_u16, col);
+                    this.gpu.clear_slot_media(layer_u16, col);
                     cx.notify();
                 });
             }))
         })
+        .into_any_element()
     }
 
-    fn render_clip_matrix_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn render_matrix_footer(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.tr();
         let arena = &self.workspace.arena;
         let view = cx.entity().clone();
 
-        let master_op = arena.master_opacity;
-        let master_danger = master_op < 0.995;
-        let master_pct = (master_op * 100.0).round() as u32;
-        let v_master = view.clone();
-        let master_slider = compact_inline_fader(
-            CompactFaderSpec {
-                elem_id: "comp-master-m",
-                drag_id: ParamDragId::MasterOpacity,
-                norm: master_op,
-                fill_color: p.primary,
-                danger_mode: master_danger,
-            },
-            p,
-            move |val, _, cx| {
-                v_master.update(cx, |this, cx| {
-                    this.workspace.arena.master_opacity = val;
+        // Deck tabs
+        let decks = h_flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                flat_btn(
+                    "deck-tab-0",
+                    s.starter_deck_name,
+                    if arena.active_deck == 0 {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.active_deck == 0 {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    p.arena_seam(),
+                )
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.active_deck = 0;
                     cx.notify();
-                });
-            },
-            {
-                let vr = view.clone();
-                move |_, cx| {
-                    vr.update(cx, |this, cx| {
-                        this.workspace.arena.master_opacity = 1.0;
+                })),
+            )
+            .child(
+                flat_btn(
+                    "deck-tab-1",
+                    s.deck_2_name,
+                    if arena.active_deck == 1 {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.active_deck == 1 {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    p.arena_seam(),
+                )
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.active_deck = 1;
+                    cx.notify();
+                })),
+            );
+
+        // Center horizontal A/B crossfader
+        let (xf_midi, xf_armed) = self.midi_badge_for(MidiTarget::Crossfader);
+        let vx = view.clone();
+        let vxr = view.clone();
+        let xf = h_flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child("A"),
+            )
+            .child(horizontal_crossfader(
+                arena.crossfader,
+                p,
+                xf_midi,
+                xf_armed,
+                move |val, _, cx| {
+                    vx.update(cx, |this, cx| {
+                        if !this.maybe_arm_midi(MidiTarget::Crossfader) {
+                            this.workspace.arena.crossfader = val;
+                        }
                         cx.notify();
                     });
-                }
-            },
-        );
-
-        let mut col_headers = h_flex().flex_1().h_full().gap(px(3.0)).px(px(5.0));
-        for col in 0..VISIBLE_COLS as u16 {
-            let is_active = arena.active_column == Some(col);
-            col_headers = col_headers.child(
+                },
+                move |_, cx| {
+                    vxr.update(cx, |this, cx| {
+                        this.workspace.arena.crossfader = 0.5;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
                 div()
-                    .id(SharedString::from(format!("col-hdr-{col}")))
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.arena_amber()))
+                    .child("B"),
+            );
+
+        // Right Global BPM & Sync + 4 crisp Beat LEDs
+        let active_beat = arena.pro_link.decks[0].beat_in_bar.saturating_sub(1) as usize % 4;
+        let mut beat_leds = h_flex().items_center().gap(px(3.0));
+        for b in 0..4usize {
+            beat_leds = beat_leds.child(led_dot(
+                b == active_beat,
+                if b == 0 {
+                    p.arena_amber()
+                } else {
+                    p.arena_teal_bright()
+                },
+                p,
+            ));
+        }
+
+        let bpm_group = h_flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .bg(to_gpui_rgb(p.arena_well()))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child(SharedString::from(format!("{:.2}", arena.bpm))),
+            )
+            .child(
+                flat_btn("bpm-minus", "-", p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.adjust_bpm(-1.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn("bpm-plus", "+", p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.adjust_bpm(1.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn("bpm-half", "÷2", p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.scale_bpm(0.5);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn("bpm-double", "×2", p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.scale_bpm(2.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn("bpm-tap", s.bpm_tap, p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.maybe_arm_midi(MidiTarget::BpmTap) {
+                            this.workspace.arena.beat_phase = 0.0;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn("bpm-resync", s.bpm_resync, p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.beat_phase = 0.0;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn(
+                    "bpm-link-tog",
+                    "Link",
+                    if arena.pro_link.lock_to_master_bpm {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.pro_link.lock_to_master_bpm {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_muted()
+                    },
+                    p.arena_seam(),
+                )
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.pro_link.lock_to_master_bpm =
+                        !this.workspace.arena.pro_link.lock_to_master_bpm;
+                    cx.notify();
+                })),
+            )
+            .child(beat_leds);
+
+        h_flex()
+            .w_full()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(p.arena_menu_bar()))
+            .px(px(6.0))
+            .justify_between()
+            .items_center()
+            .child(decks)
+            .child(xf)
+            .child(bpm_group)
+    }
+
+    // =========================================================================
+    // 4. LOWER 4-COLUMN RESOLUME ARENA 7 DOCK
+    // =========================================================================
+    fn render_lower_dock(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let _ = p;
+        h_resizable("arena-lower-4col")
+            .child(
+                resizable_panel()
+                    .size(px(336.0))
+                    .size_range(px(250.0)..px(460.0))
+                    .child(self.render_col1_monitors(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(416.0))
+                    .size_range(px(320.0)..px(560.0))
+                    .child(self.render_col2_inspector(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(432.0))
+                    .size_range(px(330.0)..px(560.0))
+                    .child(self.render_col3_clip_inspector(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(416.0))
+                    .size_range(px(300.0)..px(560.0))
+                    .child(self.render_col4_browser(cx)),
+            )
+            .into_any_element()
+    }
+
+    // ---- Col 1: Output Monitor & Preview Monitor ----
+    fn render_col1_monitors(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let stage_open = self.stage_output.is_open();
+
+        let pgm_right = h_flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("mon-open-stage-win")
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .bg(to_gpui_rgb(if stage_open {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    }))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.stage_output.is_open() {
+                            this.stage_output.close();
+                        } else {
+                            let _ = this.stage_output.open_window(None, false, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon_svg(
+                        "icons/monitor.svg",
+                        px(11.0),
+                        if stage_open {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                    )),
+            )
+            .into_any_element();
+
+        let beat_env = (arena.beat_phase * std::f32::consts::TAU).cos().abs();
+        let vu_l = if arena.blackout {
+            0.0
+        } else {
+            (0.48 + 0.36 * beat_env) * arena.master_opacity
+        };
+        let vu_r = if arena.blackout {
+            0.0
+        } else {
+            (0.44 + 0.38 * (arena.beat_phase * 5.0).sin().abs()) * arena.master_opacity
+        };
+
+        let pgm_box = v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .child(
+                div()
                     .relative()
+                    .w_full()
                     .flex_1()
-                    .h_full()
+                    .min_h_0()
+                    .bg(to_gpui_rgb(Color::hex(0x050505)))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if is_active {
-                        keycap_gradient(p)
-                    } else {
-                        to_gpui_rgb(p.panel_bg()).into()
-                    })
-                    .border_1()
-                    .border_color(to_gpui_rgb(if is_active { p.primary } else { p.hairline() }))
-                    .rounded(px(2.0))
                     .overflow_hidden()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(if is_active {
-                        p.silver_primary()
-                    } else {
-                        p.steel_secondary()
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.workspace.trigger_arena_column(col);
-                        cx.notify();
-                    }))
-                    .child(SharedString::from(format!("{} {}", s.col_prefix, col + 1)))
-                    .when(is_active, |this| {
+                    .when_some(self.gpu.program_image.clone(), |this, img_arc| {
+                        this.child(
+                            img(ImageSource::Render(img_arc))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .when(arena.blackout, |this| {
                         this.child(
                             div()
                                 .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(1.5))
-                                .bg(to_gpui_rgb(p.primary)),
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .bg(to_gpui_rgb(p.arena_red()))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                                .child(s.blackout_active),
                         )
                     }),
-            );
-        }
-
-        let matrix_header = h_flex()
-            .w_full()
-            .h(px(24.0))
-            .flex_shrink_0()
-            .bg(panel_header_gradient(p))
-            .border_b_1()
-            .border_color(to_gpui_rgb(p.panel_seam()))
-            .px(px(6.0))
-            .py(px(2.0))
-            .gap(px(4.0))
-            .items_center()
+            )
             .child(
                 h_flex()
-                    .w(px(214.0))
+                    .w_full()
+                    .h(px(12.0))
                     .flex_shrink_0()
+                    .bg(to_gpui_rgb(p.arena_well()))
+                    .border_t_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .px(px(4.0))
                     .items_center()
-                    .gap(px(4.0))
-                    .child(icon_svg("icons/layers.svg", px(11.0), p.steel_secondary()))
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.silver_primary()))
-                            .child(s.composition),
+                            .font_family("Consolas")
+                            .text_size(px(7.5))
+                            .text_color(to_gpui_rgb(p.arena_muted()))
+                            .child("L/R"),
                     )
-                    .child(
-                        div()
-                            .id("comp-eject")
-                            .p(px(2.5))
-                            .rounded(px(2.0))
-                            .bg(to_gpui_rgb(p.well_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.eject_all_arena_layers();
-                                cx.notify();
-                            }))
-                            .child(icon_svg("icons/x.svg", px(10.0), p.steel_secondary())),
-                    )
-                    .child(
-                        div()
-                            .id("comp-byp-dot")
-                            .p(px(2.5))
-                            .rounded(px(2.0))
-                            .bg(to_gpui_rgb(p.well_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.global_bypass =
-                                    !this.workspace.arena.global_bypass;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/power.svg",
-                                px(10.0),
-                                if !arena.global_bypass {
-                                    p.silver_primary()
-                                } else {
-                                    p.steel_tertiary()
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(if master_danger {
-                                p.destructive
-                            } else {
-                                p.steel_secondary()
-                            }))
-                            .child("M"),
-                    )
-                    .child(master_slider)
-                    .child(
-                        div()
-                            .w(px(30.0))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(if master_danger {
-                                p.destructive
-                            } else {
-                                p.silver_primary()
-                            }))
-                            .text_right()
-                            .child(SharedString::from(format!("{master_pct}%"))),
-                    ),
-            )
-            .child(col_headers);
-
-        // 4 Broadcast Layers bottom-up (L4 Global FX on top -> L1 Main BG at bottom)
-        let mut layer_rows = v_flex().w_full().flex_1().min_h_0().bg(to_gpui_rgb(p.app_base()));
-        for (ui_idx, &layer_idx) in WORKSPACE_LAYER_INDICES.iter().enumerate().rev() {
-            let layer_u16 = layer_idx as u16;
-            let strip = &arena.layer_strips[layer_idx];
-            let is_layer_selected = arena.selected_layer == layer_idx;
-            let opacity = self
-                .workspace
-                .clip_matrix
-                .layer_opacity
-                .get(layer_idx)
-                .copied()
-                .unwrap_or(1.0);
-            let op_pct = (opacity * 100.0).round() as u32;
-
-            let v_op = view.clone();
-            let v_op_r = view.clone();
-            let v_fader = compact_inline_fader(
-                CompactFaderSpec {
-                    elem_id: &format!("layer-v-{layer_idx}"),
-                    drag_id: ParamDragId::LayerOpacity(layer_idx),
-                    norm: opacity,
-                    fill_color: if layer_idx == 4 { p.steel_secondary() } else { p.primary },
-                    danger_mode: false,
-                },
-                p,
-                move |val, _, cx| {
-                    v_op.update(cx, |this, cx| {
-                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, val);
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    v_op_r.update(cx, |this, cx| {
-                        let _ = this.workspace.clip_matrix.set_layer_opacity(layer_u16, 1.0);
-                        cx.notify();
-                    });
-                },
+                    .child(horizontal_stereo_vu_canvas(vu_l, vu_r, p).flex_1().h(px(10.0))),
             );
 
-            let v_aud = view.clone();
-            let v_aud_r = view.clone();
-            let a_fader = compact_inline_fader(
-                CompactFaderSpec {
-                    elem_id: &format!("layer-a-{layer_idx}"),
-                    drag_id: ParamDragId::LayerAudio(layer_idx),
-                    norm: strip.audio_level,
-                    fill_color: p.steel_secondary(),
-                    danger_mode: false,
-                },
-                p,
-                move |val, _, cx| {
-                    v_aud.update(cx, |this, cx| {
-                        this.workspace.arena.layer_strips[layer_idx].audio_level = val;
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    v_aud_r.update(cx, |this, cx| {
-                        this.workspace.arena.layer_strips[layer_idx].audio_level = 0.75;
-                        cx.notify();
-                    });
-                },
-            );
-
-            let mut layer_strip = v_flex()
-                .relative()
-                .w(px(214.0))
-                .h_full()
-                .flex_shrink_0()
-                .bg(to_gpui_rgb(if is_layer_selected {
-                    p.panel_header_bg()
-                } else {
-                    p.panel_bg()
-                }))
-                .border_r_1()
-                .border_color(to_gpui_rgb(p.hairline()))
-                .px(px(6.0))
-                .py(px(5.0))
-                .justify_between()
-                .when(is_layer_selected, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.0))
-                            .bg(to_gpui_rgb(p.preview)),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(3.0))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("l-ej-{layer_idx}")))
-                                        .p(px(2.5))
-                                        .rounded(px(1.5))
-                                        .bg(to_gpui_rgb(p.well_bg()))
-                                        .border_1()
-                                        .border_color(to_gpui_rgb(p.hairline()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.workspace.eject_arena_layer(layer_u16);
-                                            cx.notify();
-                                        }))
-                                        .child(icon_svg("icons/x.svg", px(9.5), p.steel_secondary())),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("l-byp-{layer_idx}")))
-                                        .p(px(2.5))
-                                        .rounded(px(1.5))
-                                        .bg(to_gpui_rgb(p.well_bg()))
-                                        .border_1()
-                                        .border_color(to_gpui_rgb(p.hairline()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.workspace.arena.layer_strips[layer_idx].bypassed =
-                                                !this.workspace.arena.layer_strips[layer_idx].bypassed;
-                                            cx.notify();
-                                        }))
-                                        .child(icon_svg(
-                                            "icons/power.svg",
-                                            px(9.5),
-                                            if !strip.bypassed {
-                                                p.silver_primary()
-                                            } else {
-                                                p.steel_tertiary()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("l-solo-{layer_idx}")))
-                                        .p(px(2.5))
-                                        .rounded(px(1.5))
-                                        .bg(to_gpui_rgb(if strip.solo {
-                                            p.control_bg()
-                                        } else {
-                                            p.well_bg()
-                                        }))
-                                        .border_1()
-                                        .border_color(to_gpui_rgb(if strip.solo {
-                                            p.preview
-                                        } else {
-                                            p.hairline()
-                                        }))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.workspace.arena.layer_strips[layer_idx].solo =
-                                                !this.workspace.arena.layer_strips[layer_idx].solo;
-                                            cx.notify();
-                                        }))
-                                        .child(icon_svg(
-                                            "icons/eye.svg",
-                                            px(9.5),
-                                            if strip.solo {
-                                                p.preview
-                                            } else {
-                                                p.steel_secondary()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("l-sel-{layer_idx}")))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui_rgb(if is_layer_selected {
-                                            p.silver_primary()
-                                        } else {
-                                            p.steel_secondary()
-                                        }))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.workspace.arena.selected_layer = layer_idx;
-                                            cx.notify();
-                                        }))
-                                        .child(s.layer_names[ui_idx]),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    compact_btn(
-                                        format!("l-blend-{layer_idx}"),
-                                        localized_blend_label(strip.blend, s),
-                                        p.well_bg(),
-                                        p.steel_secondary(),
-                                        p.hairline(),
-                                        1.5,
-                                    )
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace.cycle_layer_blend(layer_idx);
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    compact_btn(
-                                        format!("l-bus-a-{layer_idx}"),
-                                        "A",
-                                        if strip.bus == CrossfaderBus::A {
-                                            p.control_bg()
-                                        } else {
-                                            p.well_bg()
-                                        },
-                                        if strip.bus == CrossfaderBus::A {
-                                            p.primary
-                                        } else {
-                                            p.steel_tertiary()
-                                        },
-                                        if strip.bus == CrossfaderBus::A {
-                                            p.primary
-                                        } else {
-                                            p.hairline()
-                                        },
-                                        1.5,
-                                    )
-                                    .px(px(3.5))
-                                    .py(px(1.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace.set_layer_bus(layer_idx, CrossfaderBus::A);
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    compact_btn(
-                                        format!("l-bus-b-{layer_idx}"),
-                                        "B",
-                                        if strip.bus == CrossfaderBus::B {
-                                            p.control_bg()
-                                        } else {
-                                            p.well_bg()
-                                        },
-                                        if strip.bus == CrossfaderBus::B {
-                                            p.preview
-                                        } else {
-                                            p.steel_tertiary()
-                                        },
-                                        if strip.bus == CrossfaderBus::B {
-                                            p.preview
-                                        } else {
-                                            p.hairline()
-                                        },
-                                        1.5,
-                                    )
-                                    .px(px(3.5))
-                                    .py(px(1.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace.set_layer_bus(layer_idx, CrossfaderBus::B);
-                                        cx.notify();
-                                    })),
-                                ),
-                        ),
-                );
-
-            let mut fader_row = h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.steel_tertiary()))
-                        .child("V"),
-                )
-                .child(v_fader)
-                .child(
-                    div()
-                        .w(px(28.0))
-                        .flex_shrink_0()
-                        .text_size(px(9.5))
-                        .text_color(to_gpui_rgb(p.silver_primary()))
-                        .text_right()
-                        .child(SharedString::from(format!("{op_pct}%"))),
-                )
-                .child(
-                    div()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.steel_tertiary()))
-                        .child("A"),
-                )
-                .child(a_fader);
-
-            if arena.show_midi_map {
-                fader_row = fader_row.child(
-                    div()
-                        .text_size(px(8.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.preview))
-                        .child(SharedString::from(format!("CC0{}", ui_idx + 1))),
-                );
-            }
-            layer_strip = layer_strip.child(fader_row);
-
-            let mut cells = h_flex().flex_1().h_full().gap(px(3.0)).px(px(5.0)).py(px(3.0));
-            for col in 0..VISIBLE_COLS as u16 {
-                cells = cells.child(self.render_clip_cell(layer_u16, col, false, cx));
-            }
-
-            layer_rows = layer_rows.child(
-                h_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .border_b_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .child(layer_strip)
-                    .child(cells),
-            );
-        }
-
-        let v_xf = view.clone();
-        let v_xf_r = view.clone();
-        let xf_pct = (arena.crossfader * 100.0).round() as u32;
-        let xf_slider = recessed_slider(
-            RecessedSliderSpec {
-                elem_id: "deck-xfader",
-                drag_id: ParamDragId::Crossfader,
-                label: s.crossfader_label.into(),
-                value_text: SharedString::from(format!("A {xf_pct}% B")),
-                norm: arena.crossfader,
-                fill_color: p.primary,
-                danger_mode: false,
-                bipolar: true,
-                mod_source: ModSource::None,
-                mod_level: 0.0,
-                track_height_px: 16.0,
-                label_width_px: 72.0,
-                value_width_px: 52.0,
-                show_mod_badge: false,
-            },
-            p,
-            s,
-            move |val, _, cx| {
-                v_xf.update(cx, |this, cx| {
-                    this.workspace.arena.crossfader = val;
-                    cx.notify();
-                });
-            },
-            move |_, cx| {
-                v_xf_r.update(cx, |this, cx| {
-                    this.workspace.arena.crossfader = 0.5;
-                    cx.notify();
-                });
-            },
-            None,
-        );
-
-        let deck_footer = h_flex()
-            .w_full()
-            .h(px(24.0))
-            .flex_shrink_0()
-            .bg(panel_header_gradient(p))
-            .border_t_1()
-            .border_color(to_gpui_rgb(p.panel_seam()))
-            .px(px(6.0))
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        compact_btn(
-                            "deck-0",
-                            s.starter_deck_name,
-                            if arena.active_deck == 0 { p.control_bg() } else { p.panel_bg() },
-                            if arena.active_deck == 0 { p.silver_primary() } else { p.steel_secondary() },
-                            if arena.active_deck == 0 { p.primary } else { p.hairline() },
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.active_deck = 0;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        compact_btn(
-                            "deck-1",
-                            s.deck_2_name,
-                            if arena.active_deck == 1 { p.control_bg() } else { p.panel_bg() },
-                            if arena.active_deck == 1 { p.silver_primary() } else { p.steel_secondary() },
-                            if arena.active_deck == 1 { p.primary } else { p.hairline() },
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.active_deck = 1;
-                            cx.notify();
-                        })),
-                    )
-                    .child(micro_badge(
-                        s.midi_bank_badge,
-                        p.well_bg(),
-                        p.steel_secondary(),
-                        Some(p.hairline()),
-                        2.0,
-                    )),
-            )
-            .child(div().w(px(330.0)).child(xf_slider));
-
-        v_flex()
-            .size_full()
-            .bg(to_gpui_rgb(p.background))
-            .child(matrix_header)
-            .child(layer_rows)
-            .child(deck_footer)
-    }
-
-    // -------------------------------------------------------------------------
-    // 4. UNIFIED MULTI-PROTOCOL SHOW SYNC & DJ BOOTH STRIP (PRO DJ LINK / STAGELINQ / LINK / SMPTE)
-    // -------------------------------------------------------------------------
-    fn render_show_sync_booth_strip(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-        let booth = &arena.pro_link;
-        let active_proto = booth.active_protocol;
-
-        let protos: [(ShowSyncProtocol, &str); 4] = [
-            (ShowSyncProtocol::ProDjLink, s.sync_proto_names[0]),
-            (ShowSyncProtocol::StageLinQ, s.sync_proto_names[1]),
-            (ShowSyncProtocol::AbletonLink, s.sync_proto_names[2]),
-            (ShowSyncProtocol::SmpteLtc, s.sync_proto_names[3]),
-        ];
-
-        let mut proto_tabs = h_flex().items_center().gap(px(2.5));
-        for (proto, label) in protos {
-            let active = active_proto == proto;
-            proto_tabs = proto_tabs.child(
-                div()
-                    .id(SharedString::from(format!("sync-tab-{label}")))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(to_gpui_rgb(if active { p.control_bg() } else { p.well_bg() }))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if active { p.preview } else { p.hairline() }))
-                    .rounded(px(2.0))
-                    .px(px(7.0))
-                    .py(px(1.5))
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(if active {
-                        p.silver_primary()
-                    } else {
-                        p.steel_secondary()
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.arena.pro_link.active_protocol = proto;
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-
-        // Phrase 1..4 subtle monochrome step indicators
-        let cur_beat = booth.decks[0].beat_in_bar.saturating_sub(1) as usize % 4;
-        let mut phrase_dots = h_flex().items_center().gap(px(2.0));
-        for b in 0..4usize {
-            let lit = b == cur_beat;
-            phrase_dots = phrase_dots.child(
-                div()
-                    .px(px(4.5))
-                    .py(px(0.5))
-                    .rounded(px(1.5))
-                    .bg(to_gpui_rgb(if lit { p.control_bg() } else { p.well_bg() }))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if lit {
-                        if b == 0 { p.primary } else { p.silver_primary() }
-                    } else {
-                        p.hairline()
-                    }))
-                    .text_size(px(8.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(if lit {
-                        p.silver_primary()
-                    } else {
-                        p.steel_tertiary()
-                    }))
-                    .child(SharedString::from(format!("{}", b + 1))),
-            );
-        }
-
-        let smpte_tc = format_smpte(booth.smpte_frames_total, booth.smpte_fps);
-
-        let header = h_flex()
-            .w_full()
-            .h(px(24.0))
-            .flex_shrink_0()
-            .bg(panel_header_gradient(p))
-            .border_b_1()
-            .border_color(to_gpui_rgb(p.panel_seam()))
-            .px(px(7.0))
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(icon_svg("icons/radio.svg", px(11.0), p.steel_secondary()))
-                    .child(proto_tabs)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .child(icon_svg("icons/link.svg", px(10.0), p.steel_tertiary()))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(SharedString::from(format!(
-                                        "Pro DJ Link · StageLinQ · Link {}P · SMPTE {}",
-                                        booth.link_peers, smpte_tc
-                                    ))),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(p.steel_tertiary()))
-                            .child(s.prolink_phrase_label),
-                    )
-                    .child(phrase_dots)
-                    .child(
-                        div()
-                            .id("booth-sync-bpm")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if booth.lock_to_master_bpm { p.control_bg() } else { p.well_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if booth.lock_to_master_bpm { p.preview } else { p.hairline() }))
-                            .rounded(px(2.0))
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.pro_link.lock_to_master_bpm =
-                                    !this.workspace.arena.pro_link.lock_to_master_bpm;
-                                this.workspace.arena.bpm = this.workspace.arena.pro_link.decks[0].bpm;
-                                cx.notify();
-                            }))
-                            .child(led_dot(booth.lock_to_master_bpm, p.preview, p))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if booth.lock_to_master_bpm {
-                                        p.silver_primary()
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.prolink_sync_btn),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("booth-autotrig")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if booth.auto_trigger_on_track { p.control_bg() } else { p.well_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if booth.auto_trigger_on_track { p.primary } else { p.hairline() }))
-                            .rounded(px(2.0))
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.pro_link.auto_trigger_on_track =
-                                    !this.workspace.arena.pro_link.auto_trigger_on_track;
-                                cx.notify();
-                            }))
-                            .child(led_dot(booth.auto_trigger_on_track, p.primary, p))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if booth.auto_trigger_on_track {
-                                        p.silver_primary()
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.prolink_auto_trig),
-                            ),
-                    ),
-            );
-
-        // Structured 2-Row CDJ Deck Card + High-Definition 1.3px Waveform
-        let deck_card = |deck: &DjDeckStatus, is_stagelinq: bool| {
-            let name = if is_stagelinq {
-                format!("SC6000-{}", deck.deck_id)
-            } else {
-                deck.player_name.to_string()
-            };
-            let meta_row = format!(
-                "{:.2} BPM · {:+.1}% · {} · BAR {}.{} · {} / -{}",
-                deck.bpm,
-                deck.pitch_pct,
-                deck.key_camelot,
-                deck.bar_num,
-                deck.beat_in_bar,
-                format_mm_ss(deck.elapsed_sec),
-                format_mm_ss(deck.remaining_sec),
-            );
-
-            v_flex()
-                .flex_1()
-                .h_full()
-                .bg(to_gpui_rgb(p.panel_bg()))
-                .border_1()
-                .border_color(to_gpui_rgb(if deck.on_air {
-                    p.destructive
-                } else {
-                    p.hairline()
-                }))
-                .rounded(px(2.5))
-                .px(px(7.0))
-                .py(px(3.5))
-                .gap(px(2.5))
-                // Row 1: Deck ID + ● ON-AIR / MASTER / PREVIEW + Track Title & Artist
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(p.steel_secondary()))
-                                        .child(name),
-                                )
-                                .when(deck.on_air, |this| {
-                                    this.child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(3.5))
-                                            .bg(to_gpui_rgb(p.well_bg()))
-                                            .border_1()
-                                            .border_color(to_gpui_rgb(p.destructive))
-                                            .rounded(px(2.0))
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .child(led_dot(true, p.destructive, p))
-                                            .child(
-                                                div()
-                                                    .text_size(px(8.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                                    .child(s.prolink_on_air_badge),
-                                            ),
-                                    )
-                                })
-                                .when(deck.is_master, |this| {
-                                    this.child(micro_badge(
-                                        s.prolink_master_badge,
-                                        p.control_bg(),
-                                        p.steel_secondary(),
-                                        Some(p.hairline()),
-                                        1.5,
-                                    ))
-                                })
-                                .when(!deck.on_air, |this| {
-                                    this.child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(3.5))
-                                            .bg(to_gpui_rgb(p.well_bg()))
-                                            .border_1()
-                                            .border_color(to_gpui_rgb(p.preview))
-                                            .rounded(px(2.0))
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .child(led_dot(true, p.preview, p))
-                                            .child(
-                                                div()
-                                                    .text_size(px(8.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(to_gpui_rgb(p.preview))
-                                                    .child(s.prolink_cue_badge),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui_rgb(p.silver_primary()))
-                                        .truncate()
-                                        .child(SharedString::from(format!(
-                                            "{} — {}",
-                                            deck.track_title, deck.artist
-                                        ))),
-                                ),
-                        )
-                        // Row 2 right-aligned crisp tabular telemetry (or clean second sub-row)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(9.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_gpui_rgb(p.steel_secondary()))
-                                .child(meta_row),
-                        ),
-                )
-                .child(
-                    cdj_waveform_canvas(deck, arena.beat_phase, p)
-                        .w_full()
-                        .flex_1()
-                        .min_h(px(32.0)),
-                )
-        };
-
-        let body: AnyElement = match active_proto {
-            ShowSyncProtocol::ProDjLink | ShowSyncProtocol::StageLinQ => {
-                let is_slq = active_proto == ShowSyncProtocol::StageLinQ;
-                let mixer_label = if is_slq { "X1850 CH1–4" } else { "DJM-A9 CH1–4" };
-                let ch_levels = [0.92_f32, 0.22, 0.10, 0.08];
-                let mut mixer_bars = h_flex().w_full().h(px(38.0)).items_end().gap(px(3.0)).pt(px(2.0));
-                for (i, lvl) in ch_levels.into_iter().enumerate() {
-                    mixer_bars = mixer_bars.child(
-                        v_flex()
-                            .flex_1()
-                            .h_full()
-                            .items_center()
-                            .gap(px(1.5))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(26.0))
-                                    .bg(to_gpui_rgb(p.well_bg()))
-                                    .border_1()
-                                    .border_color(to_gpui_rgb(p.hairline()))
-                                    .rounded(px(1.5))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(gpui::relative(lvl))
-                                            .bg(to_gpui_rgb(if i == 0 {
-                                                p.destructive
-                                            } else {
-                                                p.steel_secondary()
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(8.0))
-                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                    .child(SharedString::from(format!("{}", i + 1))),
-                            ),
-                    );
-                }
-
-                h_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(4.0))
-                    .p(px(4.0))
-                    .child(deck_card(&booth.decks[0], is_slq))
-                    .child(deck_card(&booth.decks[1], is_slq))
-                    .child(
-                        v_flex()
-                            .w(px(240.0))
-                            .h_full()
-                            .flex_shrink_0()
-                            .bg(to_gpui_rgb(p.panel_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .gap(px(3.0))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.silver_primary()))
-                                            .child(if is_slq {
-                                                "SC6000-3/4 · UDP:51337"
-                                            } else {
-                                                "CDJ-3/4 · UDP:50001"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                                            .child(mixer_label),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_1()
-                                    .gap(px(5.0))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(9.0))
-                                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                                    .child("D3 STANDBY · USB-A"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(9.0))
-                                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                                    .child("D4 LINKED · 128.0"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(8.5))
-                                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                                    .child("SYNC · C1 ARMED"),
-                                            ),
-                                    )
-                                    .child(div().w(px(76.0)).h_full().child(mixer_bars)),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            ShowSyncProtocol::AbletonLink => h_flex()
-                .w_full()
-                .flex_1()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .child(
-                    v_flex()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.silver_primary()))
-                                .child(s.link_banner_title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(to_gpui_rgb(p.steel_secondary()))
-                                .child(s.link_peers_label),
-                        ),
-                )
-                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(54.0)))
-                .into_any_element(),
-            ShowSyncProtocol::SmpteLtc => h_flex()
-                .w_full()
-                .flex_1()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.silver_primary()))
-                                .child(SharedString::from(format!("TC  {smpte_tc}"))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(to_gpui_rgb(p.steel_secondary()))
-                                .child(s.smpte_lock_label),
-                        ),
-                )
-                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(54.0)))
-                .into_any_element(),
-        };
-
-        v_flex()
-            .w_full()
-            .h(px(102.0))
-            .flex_shrink_0()
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_y_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .child(header)
-            .child(body)
-    }
-
-    // -------------------------------------------------------------------------
-    // 5. BOTTOM DOCK COL 1: PGM & PVW MONITORS + 28-SEG STEREO VU
-    // -------------------------------------------------------------------------
-    fn render_monitors_pane(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-
-        let fft_l = (0.35 + 0.55 * (arena.beat_phase * std::f32::consts::TAU).cos().abs())
-            * arena.layer_strips[0].audio_level.max(0.25);
-        let fft_r = (0.30 + 0.58 * (self.elapsed_sec * 4.2).sin().abs())
-            * arena.layer_strips[2].audio_level.max(0.25);
-
-        let prog_box = div()
-            .relative()
-            .flex_1()
-            .h_full()
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_1()
-            .border_color(to_gpui_rgb(if arena.blackout {
-                p.destructive
-            } else {
-                p.hairline()
-            }))
-            .rounded(px(2.5))
-            .overflow_hidden()
-            // 2px Broadcast Crimson top tally bar on PROGRAM
-            .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.destructive)))
-            .when_some(self.gpu.program_image.clone(), |this, img_arc| {
-                this.child(
-                    img(ImageSource::Render(img_arc))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
-            .when(arena.blackout, |this| {
-                this.child(div().absolute().top(px(6.0)).left(px(5.0)).child(micro_badge(
-                    s.blackout_active,
-                    p.destructive,
-                    p.destructive_foreground,
-                    None,
-                    2.0,
-                )))
-            })
-            .when(arena.show_test_card, |this| {
-                this.child(div().absolute().top(px(6.0)).right(px(5.0)).child(micro_badge(
-                    s.test_card_badge,
-                    p.preview,
-                    p.preview_foreground,
-                    None,
-                    2.0,
-                )))
-            });
+        let pvw_right = flat_btn(
+            "pvw-take-btn",
+            s.trigger_btn,
+            p.arena_amber(),
+            p.arena_active_clip_text(),
+            p.arena_seam(),
+        )
+        .h(px(15.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.workspace.start_take_transition();
+            cx.notify();
+        }))
+        .into_any_element();
 
         let pvw_box = div()
             .relative()
             .w_full()
             .flex_1()
             .min_h_0()
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(2.5))
+            .bg(to_gpui_rgb(Color::hex(0x050505)))
+            .flex()
+            .items_center()
+            .justify_center()
             .overflow_hidden()
-            // 2px Muted Steel Blue top tally bar on PREVIEW
-            .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.preview)))
             .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
                 this.child(
                     img(ImageSource::Render(img_arc))
@@ -2777,1863 +2867,2706 @@ impl VoidCastStudioView {
 
         v_flex()
             .size_full()
-            .bg(to_gpui_rgb(p.panel_bg()))
-            .child(panel_header_bar(
-                Some("icons/monitor.svg"),
-                s.output_monitor,
-                Some(
-                    h_flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(led_dot(!arena.blackout, p.destructive, p))
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .text_color(to_gpui_rgb(p.steel_secondary()))
-                                .child("1920×1080 60fps"),
-                        )
-                        .child(micro_badge(
-                            s.armed_badge,
-                            p.well_bg(),
-                            p.steel_secondary(),
-                            Some(p.hairline()),
-                            2.0,
-                        ))
-                        .into_any_element(),
-                ),
+            .bg(to_gpui_rgb(p.arena_panel()))
+            .border_r_2()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(arena_panel_header(
+                format!("{} · {}×{} 60fps", s.output_monitor, arena.comp_width, arena.comp_height),
+                Some(pgm_right),
                 p,
             ))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(5.0))
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(4.0))
-                            .child(prog_box)
-                            .child(stereo_vu_canvas(fft_l, fft_r, p).w(px(24.0)).h_full()),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.5))
-                                    .child(led_dot(true, p.preview, p))
-                                    .child(icon_svg("icons/eye.svg", px(11.0), p.steel_secondary()))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.silver_primary()))
-                                            .child(s.preview_monitor),
-                                    ),
-                            )
-                            .child(
-                                hardware_keycap(
-                                    "pvw-take-btn",
-                                    if arena.take_active { "TAKE..." } else { s.trigger_btn },
-                                    Some("icons/play.svg"),
-                                    p.primary,
-                                    true,
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.start_take_transition();
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .child(pvw_box),
-            )
+            .child(pgm_box)
+            .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.arena_seam())))
+            .child(arena_panel_header(s.preview_monitor, Some(pvw_right), p))
+            .child(pvw_box)
     }
 
-    // -------------------------------------------------------------------------
-    // SHARED: 8-KNOB ROTARY DASHBOARD (D1..D8 MACHINED ENCODERS)
-    // -------------------------------------------------------------------------
-    fn render_knob_dashboard(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    // ---- Col 2: Composition / Layer / Knobs Parameter Tree ----
+    fn render_col2_inspector(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let view = cx.entity().clone();
-        let fft_mod = (0.5 + 0.5 * (arena.beat_phase * std::f32::consts::TAU).sin()).clamp(0.0, 1.0);
-
-        let mut row1 = h_flex().w_full().flex_1().min_h_0().gap(px(3.5));
-        let mut row2 = h_flex().w_full().flex_1().min_h_0().gap(px(3.5));
-        for idx in 0..8usize {
-            let k = &arena.knobs[idx];
-            let v_chg = view.clone();
-            let v_rst = view.clone();
-            let def_v = k.default_value;
-            // Strict 3-color semantic budget: warm terracotta for direct dials, muted steel blue if modulated
-            let accent = if k.mod_source != ModSource::None && k.value > 0.01 {
-                p.preview
-            } else {
-                p.primary
-            };
-            let knob = rotary_knob_widget(
-                RotaryKnobSpec {
-                    elem_id: if compact { "oa" } else { "au" },
-                    idx,
-                    label: s.knob_names[idx].into(),
-                    cc_tag: k.cc_label.into(),
-                    value: k.value,
-                    mod_source: k.mod_source,
-                    mod_level: fft_mod,
-                    accent,
-                    show_midi_badge: arena.show_midi_map,
-                },
-                p,
-                move |val, _, cx| {
-                    v_chg.update(cx, |this, cx| {
-                        this.workspace.arena.knobs[idx].value = val;
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    v_rst.update(cx, |this, cx| {
-                        this.workspace.arena.knobs[idx].value = def_v;
-                        cx.notify();
-                    });
-                },
-            )
-            .flex_1()
-            .h_full();
-
-            if idx < 4 {
-                row1 = row1.child(knob);
-            } else {
-                row2 = row2.child(knob);
-            }
-        }
-
-        v_flex()
-            .w_full()
-            .gap(px(3.0))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(icon_svg("icons/sliders.svg", px(10.5), p.steel_tertiary()))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                            .child(s.knobs_title),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .h(px(if compact { 126.0 } else { 108.0 }))
-                    .gap(px(3.5))
-                    .child(row1)
-                    .child(row2),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // 6. BOTTOM DOCK COL 2: INSPECTOR + 8-KNOB DASHBOARD + WGSL FX STACK
-    // -------------------------------------------------------------------------
-    fn render_inspector_pane(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
+        let sel_layer = arena.selected_layer.min(4);
+        let strip = &arena.layer_strips[sel_layer];
+        let layer_op = self
+            .workspace
+            .clip_matrix
+            .layer_opacity
+            .get(sel_layer)
+            .copied()
+            .unwrap_or(1.0);
         let view = cx.entity().clone();
 
-        let tab_idx = match arena.inspector_tab {
-            ArenaInspectorTab::Layer => 0,
-            ArenaInspectorTab::Composition => 1,
-            ArenaInspectorTab::NodeGraph => 2,
+        let make_tab = |tab: ArenaInspectorTab, label: &'static str, id: &'static str| {
+            let active = arena.inspector_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(to_gpui_rgb(if active {
+                    p.arena_panel()
+                } else {
+                    p.arena_header()
+                }))
+                .border_r_1()
+                .border_b_1()
+                .border_color(to_gpui_rgb(if active {
+                    p.arena_teal_bright()
+                } else {
+                    p.arena_seam()
+                }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.arena.inspector_tab = tab;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(to_gpui_rgb(if active {
+                            p.arena_text()
+                        } else {
+                            p.arena_muted()
+                        }))
+                        .child(label),
+                )
         };
 
-        let v_tab = view.clone();
-        let tab_bar = TabBar::new("insp-tabs")
-            .underline()
-            .xsmall()
-            .selected_index(tab_idx)
-            .on_click(move |ix, _, cx| {
-                v_tab.update(cx, |this, cx| {
-                    this.workspace.arena.inspector_tab = match *ix {
-                        0 => ArenaInspectorTab::Layer,
-                        1 => ArenaInspectorTab::Composition,
-                        _ => ArenaInspectorTab::NodeGraph,
-                    };
-                    cx.notify();
-                });
-            })
-            .child(Tab::new().label(s.tab_layer))
-            .child(Tab::new().label(s.tab_composition))
-            .child(Tab::new().label(s.tab_node_graph));
+        let tab_bar = h_flex()
+            .w_full()
+            .h(px(20.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(make_tab(ArenaInspectorTab::Composition, s.tab_composition, "insp-tab-comp"))
+            .child(make_tab(ArenaInspectorTab::Layer, s.tab_layer, "insp-tab-layer"))
+            .child(make_tab(ArenaInspectorTab::Knobs, s.tab_knobs, "insp-tab-knobs"));
 
         let body: AnyElement = match arena.inspector_tab {
-            ArenaInspectorTab::Layer => {
-                let layer_idx = arena.selected_layer.min(4);
-                let strip = &arena.layer_strips[layer_idx];
-                let layer_op = self
-                    .workspace
-                    .clip_matrix
-                    .layer_opacity
-                    .get(layer_idx)
-                    .copied()
-                    .unwrap_or(1.0);
-                let fft_mod = (0.5 + 0.5 * (arena.beat_phase * std::f32::consts::TAU).sin()).clamp(0.0, 1.0);
-
+            ArenaInspectorTab::Composition => {
+                let (mst_midi, mst_armed) = self.midi_badge_for(MidiTarget::MasterOpacity);
+                let (xf_midi, xf_armed) = self.midi_badge_for(MidiTarget::Crossfader);
                 let v1 = view.clone();
                 let v1r = view.clone();
-                let v1m = view.clone();
-                let sl_op = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "insp-l-op",
-                        drag_id: ParamDragId::LayerOpacity(layer_idx),
-                        label: s.opacity_label.into(),
-                        value_text: SharedString::from(format!("{:.0}%", layer_op * 100.0)),
-                        norm: layer_op,
-                        fill_color: p.primary,
-                        danger_mode: false,
-                        bipolar: false,
-                        mod_source: strip.mod_opacity,
-                        mod_level: fft_mod,
-                        track_height_px: 13.0,
-                        label_width_px: 58.0,
-                        value_width_px: 38.0,
-                        show_mod_badge: true,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v1.update(cx, |this, cx| {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(layer_idx as u16, val);
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v1r.update(cx, |this, cx| {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(layer_idx as u16, 1.0);
-                            cx.notify();
-                        });
-                    },
-                    Some(Box::new(move |_, cx| {
-                        v1m.update(cx, |this, cx| {
-                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_opacity;
-                            *m = m.cycle();
-                            cx.notify();
-                        });
-                    })),
-                );
-
                 let v2 = view.clone();
                 let v2r = view.clone();
-                let sl_px = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "insp-l-px",
-                        drag_id: ParamDragId::LayerPosX(layer_idx),
-                        label: s.position_x_label.into(),
-                        value_text: SharedString::from(format!("{:+.2}", strip.pos_x)),
-                        norm: (strip.pos_x + 0.5).clamp(0.0, 1.0),
-                        fill_color: p.preview,
-                        danger_mode: false,
-                        bipolar: true,
-                        mod_source: ModSource::None,
-                        mod_level: 0.0,
-                        track_height_px: 13.0,
-                        label_width_px: 58.0,
-                        value_width_px: 38.0,
-                        show_mod_badge: false,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v2.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].pos_x = val - 0.5;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v2r.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].pos_x = 0.0;
-                            cx.notify();
-                        });
-                    },
-                    None,
-                );
-
                 let v3 = view.clone();
                 let v3r = view.clone();
-                let v3m = view.clone();
-                let sl_sc = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "insp-l-sc",
-                        drag_id: ParamDragId::LayerScale(layer_idx),
-                        label: s.scale_label.into(),
-                        value_text: SharedString::from(format!("{:.2}×", strip.scale)),
-                        norm: ((strip.scale - 0.25) / 2.25).clamp(0.0, 1.0),
-                        fill_color: p.preview,
-                        danger_mode: false,
-                        bipolar: false,
-                        mod_source: strip.mod_scale,
-                        mod_level: fft_mod,
-                        track_height_px: 13.0,
-                        label_width_px: 58.0,
-                        value_width_px: 38.0,
-                        show_mod_badge: true,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v3.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].scale = 0.25 + val * 2.25;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v3r.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].scale = 1.0;
-                            cx.notify();
-                        });
-                    },
-                    Some(Box::new(move |_, cx| {
-                        v3m.update(cx, |this, cx| {
-                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_scale;
-                            *m = m.cycle();
-                            cx.notify();
-                        });
-                    })),
-                );
-
                 let v4 = view.clone();
                 let v4r = view.clone();
-                let v4m = view.clone();
-                let sl_rot = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "insp-l-rot",
-                        drag_id: ParamDragId::LayerRotZ(layer_idx),
-                        label: s.rotation_z_label.into(),
-                        value_text: SharedString::from(format!("{:+.0}°", strip.rotation_deg)),
-                        norm: ((strip.rotation_deg + 180.0) / 360.0).clamp(0.0, 1.0),
-                        fill_color: p.preview,
-                        danger_mode: false,
-                        bipolar: true,
-                        mod_source: strip.mod_rotation,
-                        mod_level: fft_mod,
-                        track_height_px: 13.0,
-                        label_width_px: 58.0,
-                        value_width_px: 38.0,
-                        show_mod_badge: true,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v4.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].rotation_deg =
-                                (val - 0.5) * 360.0;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v4r.update(cx, |this, cx| {
-                            this.workspace.arena.layer_strips[layer_idx].rotation_deg = 0.0;
-                            cx.notify();
-                        });
-                    },
-                    Some(Box::new(move |_, cx| {
-                        v4m.update(cx, |this, cx| {
-                            let m = &mut this.workspace.arena.layer_strips[layer_idx].mod_rotation;
-                            *m = m.cycle();
-                            cx.notify();
-                        });
-                    })),
-                );
 
-                let mut fx_list = v_flex().w_full().gap(px(2.5));
-                for (fx_idx, fx) in arena.effects_stack.iter().enumerate() {
-                    let active = !fx.bypassed;
-                    let fx_title = match fx.kind_id {
-                        0 => s.fx_chroma_grade,
-                        1 => s.fx_rgb_shift,
-                        4 => s.fx_stage_bloom,
-                        2 => s.fx_vignette,
-                        _ => fx.name,
-                    };
-
-                    let vf_mix = view.clone();
-                    let vf_mix_r = view.clone();
-                    let mix_slider = recessed_slider(
+                v_flex()
+                    .w_full()
+                    .p(px(6.0))
+                    .gap(px(4.0))
+                    .child(recessed_slider(
                         RecessedSliderSpec {
-                            elem_id: &format!("fx-mix-{fx_idx}"),
-                            drag_id: ParamDragId::EffectOpacity(fx_idx),
-                            label: s.fx_opacity_label.into(),
-                            value_text: SharedString::from(format!("{:.0}%", fx.opacity * 100.0)),
-                            norm: fx.opacity,
-                            fill_color: if active { p.primary } else { p.hairline() },
-                            danger_mode: false,
+                            elem_id: "comp-mst-op",
+                            drag_id: ParamDragId::MasterOpacity,
+                            label: s.comp_master_opacity.into(),
+                            value_text: format!("{}%", (arena.master_opacity * 100.0).round() as u32).into(),
+                            norm: arena.master_opacity,
+                            fill_color: p.arena_teal(),
+                            danger_mode: arena.master_opacity < 0.995,
                             bipolar: false,
-                            mod_source: fx.mod_source,
-                            mod_level: fft_mod,
-                            track_height_px: 13.0,
-                            label_width_px: 44.0,
-                            value_width_px: 34.0,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 82.0,
+                            value_width_px: 48.0,
                             show_mod_badge: false,
+                            midi_badge: mst_midi,
+                            midi_armed: mst_armed,
                         },
                         p,
                         s,
                         move |val, _, cx| {
-                            vf_mix.update(cx, |this, cx| {
-                                if let Some(slot) = this.workspace.arena.effects_stack.get_mut(fx_idx) {
-                                    slot.opacity = val;
+                            v1.update(cx, |this, cx| {
+                                if !this.maybe_arm_midi(MidiTarget::MasterOpacity) {
+                                    this.workspace.arena.master_opacity = val;
                                 }
                                 cx.notify();
                             });
                         },
                         move |_, cx| {
-                            vf_mix_r.update(cx, |this, cx| {
-                                if let Some(slot) = this.workspace.arena.effects_stack.get_mut(fx_idx) {
-                                    slot.opacity = 0.85;
-                                }
+                            v1r.update(cx, |this, cx| {
+                                this.workspace.arena.master_opacity = 1.0;
                                 cx.notify();
                             });
                         },
                         None,
-                    );
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "comp-xfader",
+                            drag_id: ParamDragId::Crossfader,
+                            label: s.crossfader_label.into(),
+                            value_text: format!("{}%", (arena.crossfader * 100.0).round() as u32).into(),
+                            norm: arena.crossfader,
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: true,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 82.0,
+                            value_width_px: 48.0,
+                            show_mod_badge: false,
+                            midi_badge: xf_midi,
+                            midi_armed: xf_armed,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            v2.update(cx, |this, cx| {
+                                if !this.maybe_arm_midi(MidiTarget::Crossfader) {
+                                    this.workspace.arena.crossfader = val;
+                                }
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            v2r.update(cx, |this, cx| {
+                                this.workspace.arena.crossfader = 0.5;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "comp-width",
+                            drag_id: ParamDragId::SliceOffsetX,
+                            label: s.comp_width_label.into(),
+                            value_text: format!("{}", arena.comp_width).into(),
+                            norm: ((arena.comp_width as f32 - 640.0) / (3840.0 - 640.0)).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: false,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 82.0,
+                            value_width_px: 48.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            v3.update(cx, |this, cx| {
+                                this.workspace.arena.comp_width = (640.0 + val * 3200.0).round() as u32;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            v3r.update(cx, |this, cx| {
+                                this.workspace.arena.comp_width = 1920;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "comp-height",
+                            drag_id: ParamDragId::SliceOffsetY,
+                            label: s.comp_height_label.into(),
+                            value_text: format!("{}", arena.comp_height).into(),
+                            norm: ((arena.comp_height as f32 - 360.0) / (2160.0 - 360.0)).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: false,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 82.0,
+                            value_width_px: 48.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            v4.update(cx, |this, cx| {
+                                this.workspace.arena.comp_height = (360.0 + val * 1800.0).round() as u32;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            v4r.update(cx, |this, cx| {
+                                this.workspace.arena.comp_height = 1080;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .into_any_element()
+            }
+            ArenaInspectorTab::Knobs => {
+                let mut grid = v_flex().w_full().p(px(6.0)).gap(px(6.0));
+                for row_idx in 0..2usize {
+                    let mut row = h_flex().w_full().gap(px(6.0));
+                    for col_idx in 0..4usize {
+                        let k_idx = row_idx * 4 + col_idx;
+                        let knob = &arena.knobs[k_idx];
+                        let vk = view.clone();
+                        let vkr = view.clone();
+                        let (k_midi, _) = self.midi_badge_for(MidiTarget::DashboardKnob(k_idx));
+                        row = row.child(
+                            rotary_knob_widget(
+                                RotaryKnobSpec {
+                                    elem_id: &format!("dial-{k_idx}"),
+                                    idx: k_idx,
+                                    label: s.knob_names[k_idx].into(),
+                                    cc_tag: k_midi.unwrap_or_else(|| knob.cc_label.into()),
+                                    value: knob.value,
+                                    mod_source: knob.mod_source,
+                                    mod_level: 0.5,
+                                    accent: p.arena_teal_bright(),
+                                    show_midi_badge: arena.show_midi_map,
+                                },
+                                p,
+                                move |val, _, cx| {
+                                    vk.update(cx, |this, cx| {
+                                        if !this.maybe_arm_midi(MidiTarget::DashboardKnob(k_idx)) {
+                                            this.workspace.arena.knobs[k_idx].value = val;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    vkr.update(cx, |this, cx| {
+                                        let def = this.workspace.arena.knobs[k_idx].default_value;
+                                        this.workspace.arena.knobs[k_idx].value = def;
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                            .flex_1()
+                            .h(px(86.0)),
+                        );
+                    }
+                    grid = grid.child(row);
+                }
+                grid.into_any_element()
+            }
+            ArenaInspectorTab::Layer | ArenaInspectorTab::NodeGraph => {
+                let mut tree = v_flex().w_full();
 
-                    let mut card = v_flex()
+                // 1. Dashboard (4 compact full-bar sliders)
+                tree = tree.child(
+                    arena_section_header(
+                        "sec-hdr-dash",
+                        s.layer_section_dashboard,
+                        arena.sec_dashboard,
+                        Some("D1–D4".into()),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.sec_dashboard = !this.workspace.arena.sec_dashboard;
+                        cx.notify();
+                    })),
+                );
+                if arena.sec_dashboard {
+                    let mut dash_box = v_flex().w_full().px(px(6.0)).py(px(4.0)).gap(px(2.0));
+                    for k_idx in 0..4usize {
+                        let knob = &arena.knobs[k_idx];
+                        let (k_midi, k_armed) = self.midi_badge_for(MidiTarget::DashboardKnob(k_idx));
+                        let vk = view.clone();
+                        let vkr = view.clone();
+                        let vkm = view.clone();
+                        dash_box = dash_box.child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: &format!("dash-dial-{k_idx}"),
+                                drag_id: ParamDragId::Knob(k_idx),
+                                label: s.knob_names[k_idx].into(),
+                                value_text: format!("{}%", (knob.value * 100.0).round() as u32).into(),
+                                norm: knob.value,
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: false,
+                                mod_source: knob.mod_source,
+                                mod_level: (arena.beat_phase * std::f32::consts::TAU).sin() * 0.5 + 0.5,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: k_midi,
+                                midi_armed: k_armed,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vk.update(cx, |this, cx| {
+                                    if !this.maybe_arm_midi(MidiTarget::DashboardKnob(k_idx)) {
+                                        this.workspace.arena.knobs[k_idx].value = val;
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vkr.update(cx, |this, cx| {
+                                    let def = this.workspace.arena.knobs[k_idx].default_value;
+                                    this.workspace.arena.knobs[k_idx].value = def;
+                                    cx.notify();
+                                });
+                            },
+                            Some(Box::new(move |_, cx| {
+                                vkm.update(cx, |this, cx| {
+                                    let m = this.workspace.arena.knobs[k_idx].mod_source;
+                                    this.workspace.arena.knobs[k_idx].mod_source = m.cycle();
+                                    cx.notify();
+                                });
+                            })),
+                        ));
+                    }
+                    tree = tree.child(dash_box);
+                }
+
+                // 2. 视频变换 (Transform)
+                tree = tree.child(
+                    arena_section_header(
+                        "sec-hdr-xform",
+                        s.layer_section_transform,
+                        arena.sec_transform,
+                        Some(ui_layer_name(sel_layer, s).into()),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.sec_transform = !this.workspace.arena.sec_transform;
+                        cx.notify();
+                    })),
+                );
+                if arena.sec_transform {
+                    let (op_midi, op_armed) = self.midi_badge_for(MidiTarget::LayerOpacity(sel_layer));
+                    let vop = view.clone();
+                    let vopr = view.clone();
+                    let vopm = view.clone();
+                    let vsc = view.clone();
+                    let vscr = view.clone();
+                    let vscm = view.clone();
+                    let vpx = view.clone();
+                    let vpxr = view.clone();
+                    let vpy = view.clone();
+                    let vpyr = view.clone();
+                    let vrot = view.clone();
+                    let vrotr = view.clone();
+                    let vrotm = view.clone();
+
+                    let blend_row = h_flex()
                         .w_full()
-                        .bg(to_gpui_rgb(p.well_bg()))
-                        .border_1()
-                        .border_color(to_gpui_rgb(p.hairline()))
-                        .rounded(px(2.0))
-                        .px(px(5.0))
-                        .py(px(2.5))
-                        .gap(px(2.0))
+                        .h(px(18.0))
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().w(px(11.0)))
+                        .child(
+                            div()
+                                .w(px(82.0))
+                                .text_size(px(10.5))
+                                .text_color(to_gpui_rgb(p.arena_text()))
+                                .child(s.blend_mode_label),
+                        )
+                        .child(
+                            flat_btn(
+                                "xform-blend-btn",
+                                format!("{} ▾", localized_blend_label(strip.blend, s)),
+                                p.arena_well(),
+                                p.arena_text(),
+                                Color::hex(0x0c0c0c),
+                            )
+                            .flex_1()
+                            .h(px(16.0))
+                            .justify_between()
+                            .px(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.workspace.cycle_layer_blend(sel_layer);
+                                cx.notify();
+                            })),
+                        );
+
+                    let wh_row = h_flex()
+                        .w_full()
+                        .h(px(17.0))
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().w(px(11.0)))
+                        .child(
+                            div()
+                                .w(px(82.0))
+                                .text_size(px(10.5))
+                                .text_color(to_gpui_rgb(p.arena_text()))
+                                .child(format!("{} / {}", s.comp_width_label, s.comp_height_label)),
+                        )
                         .child(
                             h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
+                                .flex_1()
+                                .gap(px(3.0))
                                 .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("fx-exp-{fx_idx}")))
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(slot) =
-                                                this.workspace.arena.effects_stack.get_mut(fx_idx)
-                                            {
-                                                slot.expanded = !slot.expanded;
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(icon_svg(
-                                            if fx.expanded {
-                                                "icons/chevron-down.svg"
-                                            } else {
-                                                "icons/chevron-right.svg"
-                                            },
-                                            px(10.0),
-                                            p.steel_secondary(),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgb(if active {
-                                                    p.foreground
-                                                } else {
-                                                    p.muted_foreground
-                                                }))
-                                                .child(fx_title),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(9.0))
-                                                .text_color(to_gpui_rgb(p.muted_foreground))
-                                                .child(fx.param_summary),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("fx-tog-{fx_idx}")))
-                                                .p(px(2.5))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(slot) =
-                                                        this.workspace.arena.effects_stack.get_mut(fx_idx)
-                                                    {
-                                                        slot.bypassed = !slot.bypassed;
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(led_dot(active, p.primary, p)),
-                                        ),
-                                ),
-                        );
-
-                    if fx.expanded {
-                        card = card.child(mix_slider);
-                    }
-                    fx_list = fx_list.child(card);
-                }
-
-                v_flex()
-                    .id("insp-layer-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(4.0))
-                    .overflow_y_scrollbar()
-                    .child(self.render_knob_dashboard(false, cx))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child(s.video_transform),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.preview))
-                                    .child(ui_layer_name(layer_idx, s)),
-                            ),
-                    )
-                    .child(sl_op)
-                    .child(sl_sc)
-                    .child(sl_px)
-                    .child(sl_rot)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(s.effects_stack_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                    .child(SharedString::from(format!(
-                                        "{} FX",
-                                        arena.effects_stack.len()
-                                    ))),
-                            ),
-                    )
-                    .child(fx_list)
-                    .into_any_element()
-            }
-            ArenaInspectorTab::Composition => {
-                let v_m = view.clone();
-                let v_mr = view.clone();
-                let sl_master = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "comp-tab-m",
-                        drag_id: ParamDragId::MasterOpacity,
-                        label: s.comp_master_opacity.into(),
-                        value_text: SharedString::from(format!("{:.0}%", arena.master_opacity * 100.0)),
-                        norm: arena.master_opacity,
-                        fill_color: p.primary,
-                        danger_mode: arena.master_opacity < 0.995,
-                        bipolar: false,
-                        mod_source: ModSource::None,
-                        mod_level: 0.0,
-                        track_height_px: 16.0,
-                        label_width_px: 110.0,
-                        value_width_px: 44.0,
-                        show_mod_badge: false,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v_m.update(cx, |this, cx| {
-                            this.workspace.arena.master_opacity = val;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v_mr.update(cx, |this, cx| {
-                            this.workspace.arena.master_opacity = 1.0;
-                            cx.notify();
-                        });
-                    },
-                    None,
-                );
-
-                let snap = self.telemetry.latest();
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .gap(px(8.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child(s.comp_master_canvas),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .child("3840 × 2160 @ 60Hz"),
-                            ),
-                    )
-                    .child(sl_master)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child(s.comp_vram_budget),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                    .child(SharedString::from(format!(
-                                        "{} / {} MB",
-                                        snap.vram_used_mb, snap.vram_limit_mb
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.0))
-                            .child(micro_badge(
-                                s.comp_failsafe_pill,
-                                p.well_bg(),
-                                p.steel_secondary(),
-                                Some(p.hairline()),
-                                2.0,
-                            ))
-                            .child(micro_badge(
-                                s.comp_preflight_pill,
-                                p.well_bg(),
-                                p.silver_primary(),
-                                Some(p.hairline()),
-                                2.0,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            ArenaInspectorTab::NodeGraph => {
-                let mut node_chips = h_flex().w_full().gap(px(4.0)).flex_wrap();
-                for n in &self.workspace.node_graph.nodes {
-                    let nid = n.id;
-                    let sel = self.workspace.node_graph.selected_node == Some(nid);
-                    node_chips = node_chips.child(
-                        compact_btn(
-                            format!("ng-sel-{nid}"),
-                            n.title.clone(),
-                            if sel { p.preview } else { p.well_bg() },
-                            if sel { p.preview_foreground } else { p.secondary_foreground },
-                            if sel { p.preview } else { p.hairline() },
-                            2.0,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.workspace.node_graph.selected_node = Some(nid);
-                            cx.notify();
-                        })),
-                    );
-                }
-
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                    .child(s.ng_pull_eval),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                    .child(s.ng_lazy_skipped),
-                            ),
-                    )
-                    .child(
-                        node_graph_canvas(&self.workspace.node_graph, arena.beat_phase, p)
-                            .w_full()
-                            .flex_1()
-                            .min_h(px(140.0)),
-                    )
-                    .child(node_chips)
-                    .into_any_element()
-            }
-        };
-
-        v_flex()
-            .size_full()
-            .bg(to_gpui_rgb(p.panel_bg()))
-            .p(px(5.0))
-            .gap(px(4.0))
-            .child(tab_bar)
-            .child(body)
-    }
-
-    // -------------------------------------------------------------------------
-    // 7. BOTTOM DOCK COL 3: CLIP TRANSPORT + WAVEFORM + TRIGGER PROPERTIES
-    // -------------------------------------------------------------------------
-    fn render_clip_transport_pane(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-        let view = cx.entity().clone();
-
-        let clip_title: SharedString = if let Some((l, c)) = arena.selected_clip {
-            if let Some(slot) = self.workspace.clip_matrix.slot(l, c) {
-                if let Some(fx) = slot.effect_clip {
-                    fx_clip_title(fx, s).into()
-                } else if let Some(sh) = slot.shader_kind {
-                    shader_full_title(sh, s).into()
-                } else {
-                    format!("L{}-C{} ({})", l + 1, c + 1, s.no_clip_selected).into()
-                }
-            } else {
-                s.no_clip_selected.into()
-            }
-        } else {
-            s.no_clip_selected.into()
-        };
-
-        let cur_sec = arena.clip_playhead * 8.0;
-        let timecode_str = format!("{:02}:{:05.2} / 00:08.00", 0, cur_sec);
-
-        let transport_bar = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .id("tr-prev")
-                            .p(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(keycap_gradient(p))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
-                                cx.notify();
-                            }))
-                            .child(icon_svg("icons/skip-back.svg", px(11.0), p.silver_primary())),
-                    )
-                    .child(
-                        div()
-                            .id("tr-rev")
-                            .p(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(keycap_gradient(p))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.clip_reverse {
-                                p.preview
-                            } else {
-                                p.hairline()
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.clip_reverse = !this.workspace.arena.clip_reverse;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/chevron-left.svg",
-                                px(11.0),
-                                if arena.clip_reverse { p.preview } else { p.silver_primary() },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("tr-play")
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(keycap_gradient(p))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.clip_playing {
-                                p.primary
-                            } else {
-                                p.hairline()
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.clip_playing = !this.workspace.arena.clip_playing;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                if arena.clip_playing {
-                                    "icons/pause.svg"
-                                } else {
-                                    "icons/play.svg"
-                                },
-                                px(11.0),
-                                if arena.clip_playing { p.primary } else { p.silver_primary() },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("tr-next")
-                            .p(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(keycap_gradient(p))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.clip_playhead = this.workspace.arena.clip_out_norm;
-                                cx.notify();
-                            }))
-                            .child(icon_svg("icons/skip-forward.svg", px(11.0), p.silver_primary())),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(p.silver_primary()))
-                    .child(timecode_str),
-            );
-
-        let mode_buttons = h_flex()
-            .w_full()
-            .gap(px(2.5))
-            .child(
-                compact_btn(
-                    "pm-loop",
-                    s.play_mode_loop,
-                    if arena.clip_play_mode == ClipPlayMode::Loop { p.control_bg() } else { p.well_bg() },
-                    if arena.clip_play_mode == ClipPlayMode::Loop {
-                        p.silver_primary()
-                    } else {
-                        p.steel_secondary()
-                    },
-                    if arena.clip_play_mode == ClipPlayMode::Loop { p.preview } else { p.hairline() },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.clip_play_mode = ClipPlayMode::Loop;
-                    this.workspace.arena.clip_playing = true;
-                    cx.notify();
-                })),
-            )
-            .child(
-                compact_btn(
-                    "pm-bounce",
-                    s.play_mode_bounce,
-                    if arena.clip_play_mode == ClipPlayMode::Bounce { p.control_bg() } else { p.well_bg() },
-                    if arena.clip_play_mode == ClipPlayMode::Bounce {
-                        p.silver_primary()
-                    } else {
-                        p.steel_secondary()
-                    },
-                    if arena.clip_play_mode == ClipPlayMode::Bounce { p.preview } else { p.hairline() },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.clip_play_mode = ClipPlayMode::Bounce;
-                    this.workspace.arena.clip_playing = true;
-                    cx.notify();
-                })),
-            )
-            .child(
-                compact_btn(
-                    "pm-oneshot",
-                    s.play_mode_oneshot,
-                    if arena.clip_play_mode == ClipPlayMode::OneShot { p.control_bg() } else { p.well_bg() },
-                    if arena.clip_play_mode == ClipPlayMode::OneShot {
-                        p.silver_primary()
-                    } else {
-                        p.steel_secondary()
-                    },
-                    if arena.clip_play_mode == ClipPlayMode::OneShot { p.preview } else { p.hairline() },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.clip_play_mode = ClipPlayMode::OneShot;
-                    this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
-                    this.workspace.arena.clip_playing = true;
-                    cx.notify();
-                })),
-            )
-            .child(
-                compact_btn(
-                    "pm-pause",
-                    s.play_mode_pause,
-                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
-                        p.control_bg()
-                    } else {
-                        p.well_bg()
-                    },
-                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
-                        p.primary
-                    } else {
-                        p.steel_secondary()
-                    },
-                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
-                        p.primary
-                    } else {
-                        p.hairline()
-                    },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workspace.arena.clip_playing = !this.workspace.arena.clip_playing;
-                    if !this.workspace.arena.clip_playing {
-                        this.workspace.arena.clip_play_mode = ClipPlayMode::Pause;
-                    } else if this.workspace.arena.clip_play_mode == ClipPlayMode::Pause {
-                        this.workspace.arena.clip_play_mode = ClipPlayMode::Loop;
-                    }
-                    cx.notify();
-                })),
-            );
-
-        let loopr_opts: [(u8, &str); 4] = [(1, "1/4"), (2, "1/2"), (3, "1"), (4, "2")];
-        let mut loopr_row = h_flex().w_full().items_center().gap(px(2.5)).child(
-            div()
-                .w(px(52.0))
-                .text_size(px(10.0))
-                .text_color(to_gpui_rgb(p.steel_secondary()))
-                .child(s.beat_loopr_label),
-        );
-        for (code, lbl) in loopr_opts {
-            let active = arena.beat_loopr == Some(code);
-            loopr_row = loopr_row.child(
-                compact_btn(
-                    format!("loopr-{code}"),
-                    lbl,
-                    if active { p.control_bg() } else { p.well_bg() },
-                    if active { p.primary } else { p.steel_secondary() },
-                    if active { p.primary } else { p.hairline() },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.beat_loopr = if this.workspace.arena.beat_loopr == Some(code) {
-                        None
-                    } else {
-                        Some(code)
-                    };
-                    cx.notify();
-                })),
-            );
-        }
-
-        let mut cue_row = h_flex().w_full().items_center().gap(px(2.5)).child(
-            div()
-                .w(px(52.0))
-                .text_size(px(10.0))
-                .text_color(to_gpui_rgb(p.steel_secondary()))
-                .child(s.cue_label),
-        );
-        for idx in 0..6usize {
-            let cue_pos = arena.clip_cues[idx];
-            let active = arena.active_cue as usize == idx + 1;
-            cue_row = cue_row.child(
-                compact_btn(
-                    format!("cue-btn-{idx}"),
-                    format!("{}", idx + 1),
-                    if active {
-                        p.control_bg()
-                    } else if cue_pos.is_some() {
-                        p.panel_header_bg()
-                    } else {
-                        p.well_bg()
-                    },
-                    if active {
-                        p.primary
-                    } else {
-                        p.steel_secondary()
-                    },
-                    if active {
-                        p.primary
-                    } else if cue_pos.is_some() {
-                        p.preview
-                    } else {
-                        p.hairline()
-                    },
-                    2.0,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.active_cue = (idx + 1) as u8;
-                    if let Some(pos) = this.workspace.arena.clip_cues[idx] {
-                        this.workspace.arena.clip_playhead = pos;
-                    } else {
-                        this.workspace.arena.clip_cues[idx] = Some(this.workspace.arena.clip_playhead);
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-
-        let v_sp = view.clone();
-        let v_spr = view.clone();
-        let sl_speed = recessed_slider(
-            RecessedSliderSpec {
-                elem_id: "clip-speed",
-                drag_id: ParamDragId::ClipSpeed,
-                label: s.clip_speed_label.into(),
-                value_text: SharedString::from(format!("{:.2}×", arena.clip_speed)),
-                norm: ((arena.clip_speed - 0.25) / 3.75).clamp(0.0, 1.0),
-                fill_color: p.preview,
-                danger_mode: false,
-                bipolar: false,
-                mod_source: ModSource::None,
-                mod_level: 0.0,
-                track_height_px: 15.0,
-                label_width_px: 52.0,
-                value_width_px: 42.0,
-                show_mod_badge: false,
-            },
-            p,
-            s,
-            move |val, _, cx| {
-                v_sp.update(cx, |this, cx| {
-                    this.workspace.arena.clip_speed = 0.25 + val * 3.75;
-                    cx.notify();
-                });
-            },
-            move |_, cx| {
-                v_spr.update(cx, |this, cx| {
-                    this.workspace.arena.clip_speed = 1.0;
-                    cx.notify();
-                });
-            },
-            None,
-        );
-
-        let v_in = view.clone();
-        let v_inr = view.clone();
-        let sl_in = recessed_slider(
-            RecessedSliderSpec {
-                elem_id: "clip-in",
-                drag_id: ParamDragId::ClipIn,
-                label: s.clip_in_label.into(),
-                value_text: SharedString::from(format!("{:.0}%", arena.clip_in_norm * 100.0)),
-                norm: arena.clip_in_norm,
-                fill_color: p.steel_secondary(),
-                danger_mode: false,
-                bipolar: false,
-                mod_source: ModSource::None,
-                mod_level: 0.0,
-                track_height_px: 14.0,
-                label_width_px: 52.0,
-                value_width_px: 42.0,
-                show_mod_badge: false,
-            },
-            p,
-            s,
-            move |val, _, cx| {
-                v_in.update(cx, |this, cx| {
-                    let hi = this.workspace.arena.clip_out_norm;
-                    this.workspace.arena.clip_in_norm = val.min(hi - 0.05).max(0.0);
-                    cx.notify();
-                });
-            },
-            move |_, cx| {
-                v_inr.update(cx, |this, cx| {
-                    this.workspace.arena.clip_in_norm = 0.0;
-                    cx.notify();
-                });
-            },
-            None,
-        );
-
-        let v_out = view.clone();
-        let v_outr = view.clone();
-        let sl_out = recessed_slider(
-            RecessedSliderSpec {
-                elem_id: "clip-out",
-                drag_id: ParamDragId::ClipOut,
-                label: s.clip_out_label.into(),
-                value_text: SharedString::from(format!("{:.0}%", arena.clip_out_norm * 100.0)),
-                norm: arena.clip_out_norm,
-                fill_color: p.steel_secondary(),
-                danger_mode: false,
-                bipolar: false,
-                mod_source: ModSource::None,
-                mod_level: 0.0,
-                track_height_px: 14.0,
-                label_width_px: 52.0,
-                value_width_px: 42.0,
-                show_mod_badge: false,
-            },
-            p,
-            s,
-            move |val, _, cx| {
-                v_out.update(cx, |this, cx| {
-                    let lo = this.workspace.arena.clip_in_norm;
-                    this.workspace.arena.clip_out_norm = val.max(lo + 0.05).min(1.0);
-                    cx.notify();
-                });
-            },
-            move |_, cx| {
-                v_outr.update(cx, |this, cx| {
-                    this.workspace.arena.clip_out_norm = 1.0;
-                    cx.notify();
-                });
-            },
-            None,
-        );
-
-        let trig_props = v_flex()
-            .w_full()
-            .bg(to_gpui_rgb(p.well_bg()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(2.0))
-            .px(px(6.0))
-            .py(px(4.0))
-            .gap(px(3.5))
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(s.trig_props_title),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(4.0))
-                    .child(
-                        compact_btn(
-                            "trig-style-btn",
-                            format!(
-                                "{}: {}",
-                                s.trig_style_label,
-                                match arena.trigger_style {
-                                    TriggerStyle::Normal => s.trig_style_normal,
-                                    TriggerStyle::Piano => s.trig_style_piano,
-                                }
-                            ),
-                            p.control_bg(),
-                            p.secondary_foreground,
-                            p.hairline(),
-                            2.0,
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.trigger_style =
-                                match this.workspace.arena.trigger_style {
-                                    TriggerStyle::Normal => TriggerStyle::Piano,
-                                    TriggerStyle::Piano => TriggerStyle::Normal,
-                                };
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        compact_btn(
-                            "trig-snap-btn",
-                            format!(
-                                "{}: {}",
-                                s.trig_snap_label,
-                                match arena.beat_snap {
-                                    BeatSnapMode::OneBeat => s.trig_snap_1beat,
-                                    BeatSnapMode::OneBar => s.trig_snap_1bar,
-                                }
-                            ),
-                            p.control_bg(),
-                            p.silver_primary(),
-                            p.hairline(),
-                            2.0,
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.beat_snap = match this.workspace.arena.beat_snap {
-                                BeatSnapMode::OneBeat => BeatSnapMode::OneBar,
-                                BeatSnapMode::OneBar => BeatSnapMode::OneBeat,
-                            };
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        compact_btn(
-                            "trig-auto-btn",
-                            format!(
-                                "{}: {}",
-                                s.trig_auto_label,
-                                match arena.autopilot {
-                                    AutopilotMode::Off => s.trig_auto_off,
-                                    AutopilotMode::Next => s.trig_auto_next,
-                                }
-                            ),
-                            if arena.autopilot == AutopilotMode::Next {
-                                p.control_bg()
-                            } else {
-                                p.well_bg()
-                            },
-                            if arena.autopilot == AutopilotMode::Next {
-                                p.primary
-                            } else {
-                                p.steel_secondary()
-                            },
-                            if arena.autopilot == AutopilotMode::Next {
-                                p.primary
-                            } else {
-                                p.hairline()
-                            },
-                            2.0,
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.autopilot = match this.workspace.arena.autopilot {
-                                AutopilotMode::Off => AutopilotMode::Next,
-                                AutopilotMode::Next => AutopilotMode::Off,
-                            };
-                            cx.notify();
-                        })),
-                    ),
-            );
-
-        v_flex()
-            .size_full()
-            .bg(to_gpui_rgb(p.panel_bg()))
-            .p(px(5.0))
-            .justify_between()
-            .gap(px(4.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.foreground))
-                            .truncate()
-                            .child(clip_title),
-                    )
-                    .child(micro_badge(
-                        s.bpm_sync_pill,
-                        p.well_bg(),
-                        p.steel_secondary(),
-                        Some(p.hairline()),
-                        1.5,
-                    )),
-            )
-            .child(clip_timeline_canvas(arena, p).w_full().h(px(44.0)))
-            .child(transport_bar)
-            .child(mode_buttons)
-            .child(cue_row)
-            .child(loopr_row)
-            .child(sl_speed)
-            .child(sl_in)
-            .child(sl_out)
-            .child(trig_props)
-    }
-
-    // -------------------------------------------------------------------------
-    // 8. BOTTOM DOCK COL 4: CATEGORIZED BROWSER + USER MIDI MAP + ADV OUTPUT
-    // -------------------------------------------------------------------------
-    fn render_browser_pane(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-        let view = cx.entity().clone();
-
-        let tab_idx = match arena.browser_tab {
-            ArenaBrowserTab::Effects => 0,
-            ArenaBrowserTab::Sources => 1,
-            ArenaBrowserTab::MidiMap => 2,
-            ArenaBrowserTab::Outputs => 3,
-        };
-
-        let v_tab = view.clone();
-        let tab_bar = TabBar::new("browser-tabs")
-            .underline()
-            .xsmall()
-            .selected_index(tab_idx)
-            .on_click(move |ix, _, cx| {
-                v_tab.update(cx, |this, cx| {
-                    this.workspace.arena.browser_tab = match *ix {
-                        0 => ArenaBrowserTab::Effects,
-                        1 => ArenaBrowserTab::Sources,
-                        2 => ArenaBrowserTab::MidiMap,
-                        _ => ArenaBrowserTab::Outputs,
-                    };
-                    cx.notify();
-                });
-            })
-            .child(Tab::new().label(s.tab_effects))
-            .child(Tab::new().label(s.tab_sources))
-            .child(Tab::new().label(s.tab_midi_map))
-            .child(Tab::new().label(s.tab_outputs));
-
-        let query = self.search_input.read(cx).value().to_ascii_lowercase();
-
-        let body: AnyElement = match arena.browser_tab {
-            ArenaBrowserTab::Outputs => {
-                let slice = self.workspace.slices.first().copied().unwrap_or(crate::workspace::OutputSlice {
-                    id: 0,
-                    offset_x_px: 0.0,
-                    offset_y_px: 0.0,
-                    width_px: 3840.0,
-                    height_px: 2160.0,
-                });
-                let v_eb = view.clone();
-                let v_ebr = view.clone();
-                let sl_blend = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "adv-edge-blend",
-                        drag_id: ParamDragId::EdgeBlend,
-                        label: s.adv_edge_blend.into(),
-                        value_text: SharedString::from(format!("{:.0}%", arena.edge_blend_pct * 100.0)),
-                        norm: (arena.edge_blend_pct / 0.45).clamp(0.0, 1.0),
-                        fill_color: p.preview,
-                        danger_mode: false,
-                        bipolar: false,
-                        mod_source: ModSource::None,
-                        mod_level: 0.0,
-                        track_height_px: 14.0,
-                        label_width_px: 64.0,
-                        value_width_px: 38.0,
-                        show_mod_badge: false,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v_eb.update(cx, |this, cx| {
-                            this.workspace.arena.edge_blend_pct = val * 0.45;
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v_ebr.update(cx, |this, cx| {
-                            this.workspace.arena.edge_blend_pct = 0.18;
-                            cx.notify();
-                        });
-                    },
-                    None,
-                );
-
-                let v_ox = view.clone();
-                let v_oxr = view.clone();
-                let sl_ox = recessed_slider(
-                    RecessedSliderSpec {
-                        elem_id: "adv-offset-x",
-                        drag_id: ParamDragId::SliceOffsetX,
-                        label: s.adv_slice_offset_x.into(),
-                        value_text: SharedString::from(format!("{:+.1}px", slice.offset_x_px)),
-                        norm: ((slice.offset_x_px + 80.0) / 160.0).clamp(0.0, 1.0),
-                        fill_color: p.primary,
-                        danger_mode: false,
-                        bipolar: true,
-                        mod_source: ModSource::None,
-                        mod_level: 0.0,
-                        track_height_px: 14.0,
-                        label_width_px: 64.0,
-                        value_width_px: 44.0,
-                        show_mod_badge: false,
-                    },
-                    p,
-                    s,
-                    move |val, _, cx| {
-                        v_ox.update(cx, |this, cx| {
-                            if let Some(sl) = this.workspace.slices.first_mut() {
-                                sl.offset_x_px = (val - 0.5) * 160.0;
-                            }
-                            cx.notify();
-                        });
-                    },
-                    move |_, cx| {
-                        v_oxr.update(cx, |this, cx| {
-                            if let Some(sl) = this.workspace.slices.first_mut() {
-                                sl.offset_x_px = 0.0;
-                            }
-                            cx.notify();
-                        });
-                    },
-                    None,
-                );
-
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(4.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .child(s.adv_output_title),
-                            )
-                            .child(
-                                compact_btn(
-                                    "adv-reset-warp",
-                                    s.menu_new_slice,
-                                    p.well_bg(),
-                                    p.secondary_foreground,
-                                    p.hairline(),
-                                    2.0,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.workspace.reset_slice_warp();
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .child(slice_mapping_canvas(slice, arena, p).w_full().flex_1().min_h(px(110.0)))
-                    .child(sl_blend)
-                    .child(sl_ox)
-                    .into_any_element()
-            }
-            ArenaBrowserTab::MidiMap => {
-                let mut rows = v_flex()
-                    .id("midi-map-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(3.0))
-                    .overflow_y_scrollbar();
-                for (idx, entry) in arena.midi_mappings.iter().enumerate() {
-                    let is_learning = arena
-                        .midi_learn_armed
-                        .as_deref()
-                        .map(|t| t == entry.target)
-                        .unwrap_or(false);
-                    rows = rows.child(
-                        h_flex()
-                            .w_full()
-                            .bg(to_gpui_rgb(p.well_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if is_learning {
-                                p.primary
-                            } else {
-                                p.hairline()
-                            }))
-                            .rounded(px(2.0))
-                            .px(px(5.0))
-                            .py(px(3.5))
-                            .justify_between()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_gpui_rgb(p.foreground))
-                                            .truncate()
-                                            .child(entry.target),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .text_color(to_gpui_rgb(p.muted_foreground))
-                                            .child(SharedString::from(format!(
-                                                "{} · {} · {}",
-                                                entry.binding, entry.mode, entry.range
-                                            ))),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(3.0))
-                                    .child(
-                                        compact_btn(
-                                            format!("midi-lrn-{idx}"),
-                                            s.midi_learn_btn,
-                                            if is_learning { p.control_bg() } else { p.panel_bg() },
-                                            if is_learning {
-                                                p.primary
-                                            } else {
-                                                p.silver_primary()
-                                            },
-                                            if is_learning { p.primary } else { p.hairline() },
-                                            2.0,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let tgt = this.workspace.arena.midi_mappings[idx].target;
-                                            this.workspace.arena.midi_learn_armed =
-                                                Some(tgt.to_string());
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        compact_btn(
-                                            format!("midi-clr-{idx}"),
-                                            s.midi_clear_btn,
-                                            p.control_bg(),
-                                            p.muted_foreground,
-                                            p.hairline(),
-                                            2.0,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.workspace.arena.midi_mappings[idx].binding =
-                                                "—".to_string();
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
-                    );
-                }
-
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(if arena.midi_learn_armed.is_some() {
-                                p.primary
-                            } else {
-                                p.steel_secondary()
-                            }))
-                            .child(s.midi_learn_waiting),
-                    )
-                    .child(rows)
-                    .into_any_element()
-            }
-            ArenaBrowserTab::Effects | ArenaBrowserTab::Sources => {
-                let mut cat_pills = h_flex().w_full().gap(px(2.5));
-                for c_idx in 0..4u8 {
-                    let sel = arena.browser_category == c_idx;
-                    cat_pills = cat_pills.child(
-                        compact_btn(
-                            format!("br-cat-{c_idx}"),
-                            s.browser_cat_names[usize::from(c_idx)],
-                            if sel { p.control_bg() } else { p.well_bg() },
-                            if sel { p.silver_primary() } else { p.steel_secondary() },
-                            if sel { p.preview } else { p.hairline() },
-                            2.0,
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.workspace.arena.browser_category = c_idx;
-                            cx.notify();
-                        })),
-                    );
-                }
-
-                let mut list = v_flex()
-                    .id("browser-list-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(2.5))
-                    .overflow_y_scrollbar();
-
-                let mut footer_desc: SharedString = "".into();
-                let mut mount_target: (bool, u8, &'static str) = (false, 0, "");
-
-                if arena.browser_tab == ArenaBrowserTab::Effects {
-                    for (idx, (name, cost, _cat, desc)) in s.browser_effects.iter().enumerate() {
-                        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-                            continue;
-                        }
-                        let kind_id = idx as u8;
-                        let is_enabled = arena
-                            .effects_stack
-                            .iter()
-                            .any(|fx| fx.kind_id == kind_id && !fx.bypassed);
-                        let is_sel = arena.selected_browser_idx == idx;
-                        if is_sel {
-                            footer_desc = (*desc).into();
-                            mount_target = (true, kind_id, *name);
-                        }
-                        list = list.child(
-                            h_flex()
-                                .id(SharedString::from(format!("br-fx-{idx}")))
-                                .w_full()
-                                .h(px(25.0))
-                                .bg(to_gpui_rgb(if is_sel { p.control_bg() } else { p.well_bg() }))
-                                .border_1()
-                                .border_color(to_gpui_rgb(if is_sel {
-                                    p.preview
-                                } else {
-                                    p.hairline()
-                                }))
-                                .rounded(px(2.0))
-                                .px(px(6.0))
-                                .justify_between()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.workspace.arena.selected_browser_idx = idx;
-                                    this.workspace.toggle_or_add_effect(kind_id, name, cost);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(icon_svg(
-                                            "icons/sparkles.svg",
-                                            px(10.5),
-                                            if is_enabled { p.primary } else { p.steel_tertiary() },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgb(p.silver_primary()))
-                                                .child(*name),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(9.0))
-                                                .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                                .child(*cost),
-                                        )
-                                        .child(led_dot(is_enabled, p.primary, p)),
-                                ),
-                        );
-                    }
-                } else {
-                    for (idx, (name, cost, _cat, desc)) in s.browser_sources.iter().enumerate() {
-                        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-                            continue;
-                        }
-                        let shader_id = idx as u8;
-                        let thumb_opt = self.gpu.starter_thumbs[idx].clone();
-                        let is_sel = arena.selected_browser_idx == idx;
-                        if is_sel {
-                            footer_desc = (*desc).into();
-                            mount_target = (false, shader_id, *name);
-                        }
-                        list = list.child(
-                            h_flex()
-                                .id(SharedString::from(format!("br-src-{idx}")))
-                                .w_full()
-                                .h(px(27.0))
-                                .bg(to_gpui_rgb(if is_sel { p.control_bg() } else { p.well_bg() }))
-                                .border_1()
-                                .border_color(to_gpui_rgb(if is_sel {
-                                    p.preview
-                                } else {
-                                    p.hairline()
-                                }))
-                                .rounded(px(2.0))
-                                .px(px(5.0))
-                                .gap(px(6.0))
-                                .justify_between()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.workspace.arena.selected_browser_idx = idx;
-                                    this.mount_source_to_slot(shader_id, name);
-                                    cx.notify();
-                                }))
-                                .when_some(thumb_opt, |this, frame_img| {
-                                    this.child(
-                                        img(ImageSource::Render(frame_img))
-                                            .w(px(36.0))
-                                            .h(px(20.0))
-                                            .rounded(px(1.5))
-                                            .object_fit(ObjectFit::Cover),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
+                                    div()
                                         .flex_1()
-                                        .min_w_0()
+                                        .h(px(16.0))
+                                        .bg(to_gpui_rgb(p.arena_well()))
+                                        .border_1()
+                                        .border_color(to_gpui_rgb(Color::hex(0x0c0c0c)))
+                                        .px(px(5.0))
+                                        .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgb(p.silver_primary()))
-                                                .truncate()
-                                                .child(*name),
-                                        ),
+                                        .justify_end()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgb(p.arena_text()))
+                                        .child(format!("{}", arena.comp_width)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(9.0))
-                                        .text_color(to_gpui_rgb(p.steel_tertiary()))
-                                        .child(*cost),
+                                        .flex_1()
+                                        .h(px(16.0))
+                                        .bg(to_gpui_rgb(p.arena_well()))
+                                        .border_1()
+                                        .border_color(to_gpui_rgb(Color::hex(0x0c0c0c)))
+                                        .px(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgb(p.arena_text()))
+                                        .child(format!("{}", arena.comp_height)),
                                 ),
                         );
-                    }
+
+                    let xform_box = v_flex()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .gap(px(1.5))
+                        .child(blend_row)
+                        .child(wh_row)
+                        .child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: "lyr-xform-op",
+                                drag_id: ParamDragId::LayerOpacity(sel_layer),
+                                label: s.opacity_label.into(),
+                                value_text: format!("{}%", (layer_op * 100.0).round() as u32).into(),
+                                norm: layer_op,
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: false,
+                                mod_source: strip.mod_opacity,
+                                mod_level: (arena.beat_phase * std::f32::consts::TAU).sin() * 0.5 + 0.5,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: op_midi,
+                                midi_armed: op_armed,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vop.update(cx, |this, cx| {
+                                    if !this.maybe_arm_midi(MidiTarget::LayerOpacity(sel_layer)) {
+                                        let _ = this.workspace.clip_matrix.set_layer_opacity(sel_layer as u16, val);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vopr.update(cx, |this, cx| {
+                                    let _ = this.workspace.clip_matrix.set_layer_opacity(sel_layer as u16, 1.0);
+                                    cx.notify();
+                                });
+                            },
+                            Some(Box::new(move |_, cx| {
+                                vopm.update(cx, |this, cx| {
+                                    let m = this.workspace.arena.layer_strips[sel_layer].mod_opacity;
+                                    this.workspace.arena.layer_strips[sel_layer].mod_opacity = m.cycle();
+                                    cx.notify();
+                                });
+                            })),
+                        ))
+                        .child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: "lyr-xform-sc",
+                                drag_id: ParamDragId::LayerScale(sel_layer),
+                                label: s.scale_label.into(),
+                                value_text: format!("{:.0}%", strip.scale * 100.0).into(),
+                                norm: ((strip.scale - 0.25) / 2.75).clamp(0.0, 1.0),
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: false,
+                                mod_source: strip.mod_scale,
+                                mod_level: 0.5,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: None,
+                                midi_armed: false,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vsc.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].scale = 0.25 + val * 2.75;
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vscr.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].scale = 1.0;
+                                    cx.notify();
+                                });
+                            },
+                            Some(Box::new(move |_, cx| {
+                                vscm.update(cx, |this, cx| {
+                                    let m = this.workspace.arena.layer_strips[sel_layer].mod_scale;
+                                    this.workspace.arena.layer_strips[sel_layer].mod_scale = m.cycle();
+                                    cx.notify();
+                                });
+                            })),
+                        ))
+                        .child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: "lyr-xform-px",
+                                drag_id: ParamDragId::LayerPosX(sel_layer),
+                                label: s.position_x_label.into(),
+                                value_text: format!("{:+.1}", strip.pos_x * 960.0).into(),
+                                norm: (strip.pos_x + 0.5).clamp(0.0, 1.0),
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: true,
+                                mod_source: ModSource::None,
+                                mod_level: 0.0,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: None,
+                                midi_armed: false,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vpx.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].pos_x = val - 0.5;
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vpxr.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].pos_x = 0.0;
+                                    cx.notify();
+                                });
+                            },
+                            None,
+                        ))
+                        .child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: "lyr-xform-py",
+                                drag_id: ParamDragId::LayerPosY(sel_layer),
+                                label: s.position_y_label.into(),
+                                value_text: format!("{:+.1}", strip.pos_y * 540.0).into(),
+                                norm: (strip.pos_y + 0.5).clamp(0.0, 1.0),
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: true,
+                                mod_source: ModSource::None,
+                                mod_level: 0.0,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: None,
+                                midi_armed: false,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vpy.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].pos_y = val - 0.5;
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vpyr.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].pos_y = 0.0;
+                                    cx.notify();
+                                });
+                            },
+                            None,
+                        ))
+                        .child(recessed_slider(
+                            RecessedSliderSpec {
+                                elem_id: "lyr-xform-rot",
+                                drag_id: ParamDragId::LayerRotZ(sel_layer),
+                                label: s.rotation_z_label.into(),
+                                value_text: format!("{:.1}°", strip.rotation_deg).into(),
+                                norm: ((strip.rotation_deg + 180.0) / 360.0).clamp(0.0, 1.0),
+                                fill_color: p.arena_teal(),
+                                danger_mode: false,
+                                bipolar: true,
+                                mod_source: strip.mod_rotation,
+                                mod_level: 0.5,
+                                track_height_px: 17.0,
+                                label_width_px: 82.0,
+                                value_width_px: 48.0,
+                                show_mod_badge: false,
+                                midi_badge: None,
+                                midi_armed: false,
+                            },
+                            p,
+                            s,
+                            move |val, _, cx| {
+                                vrot.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].rotation_deg =
+                                        val * 360.0 - 180.0;
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                vrotr.update(cx, |this, cx| {
+                                    this.workspace.arena.layer_strips[sel_layer].rotation_deg = 0.0;
+                                    cx.notify();
+                                });
+                            },
+                            Some(Box::new(move |_, cx| {
+                                vrotm.update(cx, |this, cx| {
+                                    let m = this.workspace.arena.layer_strips[sel_layer].mod_rotation;
+                                    this.workspace.arena.layer_strips[sel_layer].mod_rotation = m.cycle();
+                                    cx.notify();
+                                });
+                            })),
+                        ));
+                    tree = tree.child(xform_box);
                 }
 
-                let (is_fx_mount, mount_id, mount_name) = mount_target;
-                let footer_bar = h_flex()
-                    .w_full()
-                    .bg(to_gpui_rgb(p.well_bg()))
-                    .border_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .rounded(px(2.0))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .justify_between()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(9.5))
-                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                            .truncate()
-                            .child(footer_desc),
+                // 3. 特效堆栈 (Effects Stack)
+                tree = tree.child(
+                    arena_section_header(
+                        "sec-hdr-fx",
+                        s.layer_section_fx,
+                        arena.sec_fx,
+                        Some(format!("{} FX", arena.effects_stack.len()).into()),
+                        p,
                     )
-                    .child(
-                        compact_btn(
-                            "br-mount-btn",
-                            s.browser_mount_btn,
-                            p.control_bg(),
-                            p.silver_primary(),
-                            p.hairline(),
-                            2.0,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_fx_mount {
-                                this.workspace.toggle_or_add_effect(mount_id, mount_name, "FX");
-                            } else {
-                                this.mount_source_to_slot(mount_id, mount_name);
-                            }
-                            cx.notify();
-                        })),
-                    );
-
-                v_flex()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(4.0))
-                    .child(Input::new(&self.search_input).xsmall())
-                    .child(cat_pills)
-                    .child(list)
-                    .child(footer_bar)
-                    .into_any_element()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.sec_fx = !this.workspace.arena.sec_fx;
+                        cx.notify();
+                    })),
+                );
+                if arena.sec_fx {
+                    let mut fx_box = v_flex().w_full().px(px(6.0)).py(px(4.0)).gap(px(3.0));
+                    for (fx_idx, fx) in arena.effects_stack.iter().enumerate().take(3) {
+                        let fx_title = match fx.kind_id {
+                            0 => s.fx_chroma_grade,
+                            1 => s.fx_rgb_shift,
+                            4 => s.fx_stage_bloom,
+                            _ => s.fx_vignette,
+                        };
+                        let v_tog = view.clone();
+                        let v_op = view.clone();
+                        let v_opr = view.clone();
+                        let v_par = view.clone();
+                        let v_parr = view.clone();
+                        let fx_hdr = h_flex()
+                            .w_full()
+                            .h(px(17.0))
+                            .items_center()
+                            .justify_between()
+                            .bg(to_gpui_rgb(p.arena_header()))
+                            .px(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgb(if fx.bypassed {
+                                        p.arena_muted()
+                                    } else {
+                                        p.arena_text()
+                                    }))
+                                    .child(fx_title),
+                            )
+                            .child(
+                                flat_btn(
+                                    format!("fx-tog-{fx_idx}"),
+                                    if fx.bypassed {
+                                        s.fx_bypassed_label
+                                    } else {
+                                        s.fx_active_label
+                                    },
+                                    if fx.bypassed {
+                                        p.arena_control()
+                                    } else {
+                                        p.arena_teal()
+                                    },
+                                    if fx.bypassed {
+                                        p.arena_muted()
+                                    } else {
+                                        p.arena_active_clip_text()
+                                    },
+                                    p.arena_seam(),
+                                )
+                                .h(px(14.0))
+                                .on_click(move |_, _, cx| {
+                                    v_tog.update(cx, |this, cx| {
+                                        if let Some(slot) =
+                                            this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                        {
+                                            slot.bypassed = !slot.bypassed;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                        let p_norm = (fx.param_value / 4.0).clamp(0.0, 1.0);
+                        fx_box = fx_box
+                            .child(fx_hdr)
+                            .child(recessed_slider(
+                                RecessedSliderSpec {
+                                    elem_id: &format!("fx-mix-{fx_idx}"),
+                                    drag_id: ParamDragId::EffectOpacity(fx_idx),
+                                    label: s.fx_opacity_label.into(),
+                                    value_text: format!("{}%", (fx.opacity * 100.0).round() as u32).into(),
+                                    norm: fx.opacity,
+                                    fill_color: p.arena_teal(),
+                                    danger_mode: false,
+                                    bipolar: false,
+                                    mod_source: fx.mod_source,
+                                    mod_level: 0.5,
+                                    track_height_px: 17.0,
+                                    label_width_px: 82.0,
+                                    value_width_px: 48.0,
+                                    show_mod_badge: false,
+                                    midi_badge: None,
+                                    midi_armed: false,
+                                },
+                                p,
+                                s,
+                                move |val, _, cx| {
+                                    v_op.update(cx, |this, cx| {
+                                        if let Some(slot) =
+                                            this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                        {
+                                            slot.opacity = val;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    v_opr.update(cx, |this, cx| {
+                                        if let Some(slot) =
+                                            this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                        {
+                                            slot.opacity = 0.75;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                None,
+                            ))
+                            .child(recessed_slider(
+                                RecessedSliderSpec {
+                                    elem_id: &format!("fx-param-{fx_idx}"),
+                                    drag_id: ParamDragId::EffectParam(fx_idx),
+                                    label: s.fx_amount_label.into(),
+                                    value_text: format!("{:.2}", fx.param_value).into(),
+                                    norm: p_norm,
+                                    fill_color: p.arena_teal(),
+                                    danger_mode: false,
+                                    bipolar: false,
+                                    mod_source: ModSource::None,
+                                    mod_level: 0.0,
+                                    track_height_px: 17.0,
+                                    label_width_px: 82.0,
+                                    value_width_px: 48.0,
+                                    show_mod_badge: false,
+                                    midi_badge: None,
+                                    midi_armed: false,
+                                },
+                                p,
+                                s,
+                                move |val, _, cx| {
+                                    v_par.update(cx, |this, cx| {
+                                        if let Some(slot) =
+                                            this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                        {
+                                            slot.param_value = val * 4.0;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    v_parr.update(cx, |this, cx| {
+                                        if let Some(slot) =
+                                            this.workspace.arena.effects_stack.get_mut(fx_idx)
+                                        {
+                                            slot.param_value = 1.0;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                None,
+                            ));
+                    }
+                    tree = tree.child(fx_box);
+                }
+                tree.into_any_element()
             }
         };
 
         v_flex()
             .size_full()
-            .bg(to_gpui_rgb(p.panel_bg()))
-            .p(px(5.0))
-            .gap(px(4.0))
+            .bg(to_gpui_rgb(p.arena_panel()))
+            .border_r_2()
+            .border_color(to_gpui_rgb(p.arena_seam()))
             .child(tab_bar)
-            .child(body)
+            .child(
+                div()
+                    .id("col2-insp-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(body),
+            )
     }
 
-    // -------------------------------------------------------------------------
-    // 9. BOTTOM QUIET MONOCHROME BROADCAST STATUS BAR (22px)
-    // -------------------------------------------------------------------------
-    fn render_hardware_status_bar(&self, on_air: bool) -> Div {
+    // ---- Col 3: Clip Inspector & Real Media Loader ----
+    fn render_col3_clip_inspector(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.tr();
         let arena = &self.workspace.arena;
-        let snap = self.telemetry.latest();
-        let tc = format_smpte(arena.pro_link.smpte_frames_total, arena.pro_link.smpte_fps);
+        let view = cx.entity().clone();
 
-        let left_text = if on_air {
-            format!(
-                "{}  |  Pro DJ Link · StageLinQ · Link · SMPTE {}  |  {}",
-                s.on_air_lock_strip, tc, s.midi_status_footer
-            )
-        } else {
-            format!(
-                "Pro DJ Link · StageLinQ · Link · SMPTE {}  |  {}",
-                tc, s.midi_status_footer
-            )
+        let sel_slot = arena
+            .selected_clip
+            .and_then(|(l, c)| self.workspace.clip_matrix.slot(l, c));
+
+        let clip_name: SharedString = match sel_slot {
+            Some(sl) if sl.media_path.is_some() => sl.label.clone().into(),
+            Some(sl) if sl.effect_clip.is_some() => fx_clip_title(sl.effect_clip.unwrap(), s).into(),
+            Some(sl) if sl.shader_kind.is_some() => shader_full_title(sl.shader_kind.unwrap(), s).into(),
+            _ => s.no_clip_selected.into(),
         };
 
-        let gpu_short = self.gpu.adapter_name().replace("NVIDIA GeForce ", "");
-        let right_text = format!(
-            "1920×1080 · {:.1} fps · {} 丢帧 · {}  |  {} · {}",
-            snap.fps,
-            snap.dropped_frames,
-            s.status_output_ready,
-            self.gpu.backend_name().to_uppercase(),
-            gpu_short,
+        let meta_badge: SharedString = match sel_slot {
+            Some(sl) if sl.media_codec.is_some() => {
+                let c = sl.media_codec.as_deref().unwrap_or("MEDIA");
+                if let Some((w, h)) = sl.media_dims {
+                    format!("{c} {w}×{h}").into()
+                } else {
+                    c.to_string().into()
+                }
+            }
+            Some(sl) if sl.shader_kind.is_some() => {
+                shader_beat_tag(sl.shader_kind.unwrap(), s).into()
+            }
+            _ => "—".into(),
+        };
+
+        let hdr_right = h_flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child(meta_badge),
+            )
+            .child(
+                flat_btn(
+                    "clip-open-local-file",
+                    s.open_local_file,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(15.0))
+                .text_size(px(9.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.prompt_open_local_file(cx);
+                })),
+            )
+            .into_any_element();
+
+        let header = arena_panel_header(format!("片段 · {clip_name}"), Some(hdr_right), p);
+
+        // Transport & Playback Section
+        let mut content = v_flex().w_full();
+        content = content.child(
+            arena_section_header(
+                "clip-sec-transport",
+                s.clip_section_transport,
+                arena.sec_clip_transport,
+                Some(s.bpm_sync_pill.into()),
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace.arena.sec_clip_transport = !this.workspace.arena.sec_clip_transport;
+                cx.notify();
+            })),
         );
+
+        if arena.sec_clip_transport {
+            let mode_labels = [s.bpm_sync_pill, "时间轴", "SMPTE"];
+            let mut mode_row = h_flex().w_full().gap(px(2.0));
+            for (m_idx, lbl) in mode_labels.into_iter().enumerate() {
+                let active = arena.clip_timeline_mode as usize == m_idx;
+                mode_row = mode_row.child(
+                    flat_btn(
+                        format!("clip-tl-mode-{m_idx}"),
+                        lbl,
+                        if active { p.arena_teal() } else { p.arena_control() },
+                        if active {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(17.0))
+                    .text_size(px(9.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.clip_timeline_mode = m_idx as u8;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            let vs = view.clone();
+            let scrubber = interactive_clip_timeline(arena, p, move |val, _, cx| {
+                vs.update(cx, |this, cx| {
+                    this.workspace.arena.clip_playhead = val;
+                    cx.notify();
+                });
+            });
+
+            let clip_dur = 8.0_f32;
+            let cur_time = format_mm_ss(arena.clip_playhead * clip_dur);
+            let total_time = format_mm_ss(clip_dur);
+
+            let transport_row = h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            arena_square_btn("tr-back", 18.0, p.arena_control(), p.arena_seam())
+                                .child(icon_svg("icons/skip-back.svg", px(10.0), p.arena_text()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.arena.clip_playhead =
+                                        this.workspace.arena.clip_in_norm;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            arena_square_btn(
+                                "tr-rev",
+                                18.0,
+                                if arena.clip_reverse {
+                                    p.arena_teal()
+                                } else {
+                                    p.arena_control()
+                                },
+                                p.arena_seam(),
+                            )
+                            .child(icon_svg(
+                                "icons/chevron-left.svg",
+                                px(10.0),
+                                if arena.clip_reverse {
+                                    p.arena_active_clip_text()
+                                } else {
+                                    p.arena_text()
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.clip_reverse =
+                                    !this.workspace.arena.clip_reverse;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            arena_square_btn(
+                                "tr-play",
+                                18.0,
+                                if arena.clip_playing {
+                                    p.arena_teal()
+                                } else {
+                                    p.arena_control()
+                                },
+                                p.arena_seam(),
+                            )
+                            .child(icon_svg(
+                                "icons/play.svg",
+                                px(10.0),
+                                if arena.clip_playing {
+                                    p.arena_active_clip_text()
+                                } else {
+                                    p.arena_text()
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.clip_playing = true;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            arena_square_btn(
+                                "tr-pause",
+                                18.0,
+                                if !arena.clip_playing {
+                                    p.arena_amber()
+                                } else {
+                                    p.arena_control()
+                                },
+                                p.arena_seam(),
+                            )
+                            .child(icon_svg(
+                                "icons/pause.svg",
+                                px(10.0),
+                                if !arena.clip_playing {
+                                    p.arena_active_clip_text()
+                                } else {
+                                    p.arena_text()
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.clip_playing = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(9.5))
+                        .text_color(to_gpui_rgb(p.arena_text()))
+                        .child(SharedString::from(format!("{cur_time}.40 / {total_time}.00"))),
+                );
+
+            let play_modes = [
+                (ClipPlayMode::Loop, s.play_mode_loop),
+                (ClipPlayMode::Bounce, s.play_mode_bounce),
+                (ClipPlayMode::OneShot, s.play_mode_oneshot),
+                (ClipPlayMode::Pause, s.play_mode_pause),
+            ];
+            let mut pm_row = h_flex().w_full().gap(px(2.0));
+            for (pm, lbl) in play_modes {
+                let active = arena.clip_play_mode == pm;
+                pm_row = pm_row.child(
+                    flat_btn(
+                        format!("pm-{lbl}"),
+                        lbl,
+                        if active { p.arena_teal() } else { p.arena_control() },
+                        if active {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(17.0))
+                    .text_size(px(9.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.clip_play_mode = pm;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            let v_spd = view.clone();
+            let v_spdr = view.clone();
+            let spd_slider = recessed_slider(
+                RecessedSliderSpec {
+                    elem_id: "clip-speed",
+                    drag_id: ParamDragId::ClipSpeed,
+                    label: s.clip_speed_label.into(),
+                    value_text: format!("{:.2}×", arena.clip_speed).into(),
+                    norm: ((arena.clip_speed - 0.1) / 3.9).clamp(0.0, 1.0),
+                    fill_color: p.arena_teal(),
+                    danger_mode: false,
+                    bipolar: false,
+                    mod_source: ModSource::None,
+                    mod_level: 0.0,
+                    track_height_px: 17.0,
+                    label_width_px: 64.0,
+                    value_width_px: 44.0,
+                    show_mod_badge: false,
+                    midi_badge: None,
+                    midi_armed: false,
+                },
+                p,
+                s,
+                move |val, _, cx| {
+                    v_spd.update(cx, |this, cx| {
+                        this.workspace.arena.clip_speed = 0.1 + val * 3.9;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    v_spdr.update(cx, |this, cx| {
+                        this.workspace.arena.clip_speed = 1.0;
+                        cx.notify();
+                    });
+                },
+                None,
+            );
+
+            // Cue 1..6 + Loopr 1/4..2
+            let mut cue_row = h_flex().w_full().gap(px(2.0)).items_center();
+            cue_row = cue_row.child(
+                div()
+                    .w(px(52.0))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.cue_label),
+            );
+            for idx in 0..6usize {
+                let has_cue = arena.clip_cues[idx].is_some();
+                let is_cur = arena.active_cue == idx as u8;
+                cue_row = cue_row.child(
+                    flat_btn(
+                        format!("clip-cue-{idx}"),
+                        format!("{}", idx + 1),
+                        if is_cur {
+                            p.arena_teal()
+                        } else if has_cue {
+                            p.arena_control_hover()
+                        } else {
+                            p.arena_well()
+                        },
+                        if is_cur {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(16.0))
+                    .font_family("Consolas")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(pos) = this.workspace.arena.clip_cues[idx] {
+                            this.workspace.arena.clip_playhead = pos;
+                        } else {
+                            this.workspace.arena.clip_cues[idx] =
+                                Some(this.workspace.arena.clip_playhead);
+                        }
+                        this.workspace.arena.active_cue = idx as u8;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            let loopr_opts = [(1u8, "1/4"), (2, "1/2"), (3, "1"), (4, "2")];
+            let mut loopr_row = h_flex().w_full().gap(px(2.0)).items_center();
+            loopr_row = loopr_row.child(
+                div()
+                    .w(px(52.0))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.beat_loopr_label),
+            );
+            for (val, lbl) in loopr_opts {
+                let active = arena.beat_loopr == Some(val);
+                loopr_row = loopr_row.child(
+                    flat_btn(
+                        format!("loopr-{val}"),
+                        lbl,
+                        if active { p.arena_teal() } else { p.arena_control() },
+                        if active {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(16.0))
+                    .font_family("Consolas")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.beat_loopr = if this.workspace.arena.beat_loopr == Some(val) {
+                            None
+                        } else {
+                            Some(val)
+                        };
+                        cx.notify();
+                    })),
+                );
+            }
+
+            // Trigger / Snap / Autopilot compact strip
+            let trig_row = h_flex()
+                .w_full()
+                .gap(px(3.0))
+                .child(
+                    flat_btn(
+                        "trig-style",
+                        format!(
+                            "{}: {}",
+                            s.trig_style_label,
+                            if arena.trigger_style == TriggerStyle::Normal {
+                                s.trig_style_normal
+                            } else {
+                                s.trig_style_piano
+                            }
+                        ),
+                        p.arena_control(),
+                        p.arena_text(),
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(17.0))
+                    .text_size(px(9.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.trigger_style =
+                            if this.workspace.arena.trigger_style == TriggerStyle::Normal {
+                                TriggerStyle::Piano
+                            } else {
+                                TriggerStyle::Normal
+                            };
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    flat_btn(
+                        "trig-snap",
+                        format!(
+                            "{}: {}",
+                            s.trig_snap_label,
+                            if arena.beat_snap == BeatSnapMode::OneBeat {
+                                s.trig_snap_1beat
+                            } else {
+                                s.trig_snap_1bar
+                            }
+                        ),
+                        p.arena_control(),
+                        p.arena_text(),
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(17.0))
+                    .text_size(px(9.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.beat_snap =
+                            if this.workspace.arena.beat_snap == BeatSnapMode::OneBeat {
+                                BeatSnapMode::OneBar
+                            } else {
+                                BeatSnapMode::OneBeat
+                            };
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    flat_btn(
+                        "trig-auto",
+                        format!(
+                            "{}: {}",
+                            s.trig_auto_label,
+                            if arena.autopilot == AutopilotMode::Off {
+                                s.trig_auto_off
+                            } else {
+                                s.trig_auto_next
+                            }
+                        ),
+                        p.arena_control(),
+                        p.arena_text(),
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(17.0))
+                    .text_size(px(9.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.arena.autopilot =
+                            if this.workspace.arena.autopilot == AutopilotMode::Off {
+                                AutopilotMode::Next
+                            } else {
+                                AutopilotMode::Off
+                            };
+                        cx.notify();
+                    })),
+                );
+
+            content = content.child(
+                v_flex()
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .gap(px(3.0))
+                    .child(mode_row)
+                    .child(scrubber)
+                    .child(transport_row)
+                    .child(pm_row)
+                    .child(spd_slider)
+                    .child(cue_row)
+                    .child(loopr_row)
+                    .child(trig_row),
+            );
+        }
+
+        // Clip Video Section
+        content = content.child(
+            arena_section_header(
+                "clip-sec-video",
+                s.clip_section_video,
+                arena.sec_clip_video,
+                None,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace.arena.sec_clip_video = !this.workspace.arena.sec_clip_video;
+                cx.notify();
+            })),
+        );
+
+        if arena.sec_clip_video {
+            let mut fit_row = h_flex().w_full().gap(px(2.0)).items_center();
+            fit_row = fit_row.child(
+                div()
+                    .w(px(64.0))
+                    .text_size(px(10.0))
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(s.clip_fit_label),
+            );
+            for (f_idx, lbl) in s.clip_fit_modes.into_iter().enumerate() {
+                let active = arena.clip_fit_mode as usize == f_idx;
+                fit_row = fit_row.child(
+                    flat_btn(
+                        format!("clip-fit-{f_idx}"),
+                        lbl,
+                        if active { p.arena_teal() } else { p.arena_control() },
+                        if active {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                        p.arena_seam(),
+                    )
+                    .flex_1()
+                    .h(px(16.0))
+                    .text_size(px(9.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.clip_fit_mode = f_idx as u8;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            let vco = view.clone();
+            let vcor = view.clone();
+            let vcs = view.clone();
+            let vcsr = view.clone();
+            let vcx = view.clone();
+            let vcxr = view.clone();
+            let vcy = view.clone();
+            let vcyr = view.clone();
+            let vcr = view.clone();
+            let vcrr = view.clone();
+
+            content = content.child(
+                v_flex()
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .gap(px(2.0))
+                    .child(fit_row)
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "clip-vid-op",
+                            drag_id: ParamDragId::ClipOpacity,
+                            label: s.opacity_label.into(),
+                            value_text: format!("{}%", (arena.clip_opacity * 100.0).round() as u32).into(),
+                            norm: arena.clip_opacity,
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: false,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 64.0,
+                            value_width_px: 44.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vco.update(cx, |this, cx| {
+                                this.workspace.arena.clip_opacity = val;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vcor.update(cx, |this, cx| {
+                                this.workspace.arena.clip_opacity = 1.0;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "clip-vid-sc",
+                            drag_id: ParamDragId::ClipScale,
+                            label: s.scale_label.into(),
+                            value_text: format!("{:.0}%", arena.clip_scale * 100.0).into(),
+                            norm: ((arena.clip_scale - 0.25) / 2.75).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: false,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 64.0,
+                            value_width_px: 44.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vcs.update(cx, |this, cx| {
+                                this.workspace.arena.clip_scale = 0.25 + val * 2.75;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vcsr.update(cx, |this, cx| {
+                                this.workspace.arena.clip_scale = 1.0;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "clip-vid-px",
+                            drag_id: ParamDragId::ClipPosX,
+                            label: s.position_x_label.into(),
+                            value_text: format!("{:+.1}", arena.clip_pos_x * 960.0).into(),
+                            norm: (arena.clip_pos_x + 0.5).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: true,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 64.0,
+                            value_width_px: 44.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vcx.update(cx, |this, cx| {
+                                this.workspace.arena.clip_pos_x = val - 0.5;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vcxr.update(cx, |this, cx| {
+                                this.workspace.arena.clip_pos_x = 0.0;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "clip-vid-py",
+                            drag_id: ParamDragId::ClipPosY,
+                            label: s.position_y_label.into(),
+                            value_text: format!("{:+.1}", arena.clip_pos_y * 540.0).into(),
+                            norm: (arena.clip_pos_y + 0.5).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: true,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 64.0,
+                            value_width_px: 44.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vcy.update(cx, |this, cx| {
+                                this.workspace.arena.clip_pos_y = val - 0.5;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vcyr.update(cx, |this, cx| {
+                                this.workspace.arena.clip_pos_y = 0.0;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    ))
+                    .child(recessed_slider(
+                        RecessedSliderSpec {
+                            elem_id: "clip-vid-rot",
+                            drag_id: ParamDragId::ClipRotZ,
+                            label: s.rotation_z_label.into(),
+                            value_text: format!("{:.1}°", arena.clip_rot_deg).into(),
+                            norm: ((arena.clip_rot_deg + 180.0) / 360.0).clamp(0.0, 1.0),
+                            fill_color: p.arena_teal(),
+                            danger_mode: false,
+                            bipolar: true,
+                            mod_source: ModSource::None,
+                            mod_level: 0.0,
+                            track_height_px: 17.0,
+                            label_width_px: 64.0,
+                            value_width_px: 44.0,
+                            show_mod_badge: false,
+                            midi_badge: None,
+                            midi_armed: false,
+                        },
+                        p,
+                        s,
+                        move |val, _, cx| {
+                            vcr.update(cx, |this, cx| {
+                                this.workspace.arena.clip_rot_deg = val * 360.0 - 180.0;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            vcrr.update(cx, |this, cx| {
+                                this.workspace.arena.clip_rot_deg = 0.0;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    )),
+            );
+        }
+
+        v_flex()
+            .size_full()
+            .bg(to_gpui_rgb(p.arena_panel()))
+            .border_r_2()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(header)
+            .child(
+                div()
+                    .id("col3-clip-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(content),
+            )
+    }
+
+    // ---- Col 4: Files | Effects | Sources | MIDI | Advanced Output Browser ----
+    fn render_col4_browser(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+
+        let make_tab = |tab: ArenaBrowserTab, label: &'static str, id: &'static str| {
+            let active = arena.browser_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(to_gpui_rgb(if active {
+                    p.arena_panel()
+                } else {
+                    p.arena_header()
+                }))
+                .border_r_1()
+                .border_b_1()
+                .border_color(to_gpui_rgb(if active {
+                    p.arena_teal_bright()
+                } else {
+                    p.arena_seam()
+                }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.arena.browser_tab = tab;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(to_gpui_rgb(if active {
+                            p.arena_text()
+                        } else {
+                            p.arena_muted()
+                        }))
+                        .truncate()
+                        .child(label),
+                )
+        };
+
+        let tab_bar = h_flex()
+            .w_full()
+            .h(px(20.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(make_tab(ArenaBrowserTab::Files, s.tab_files, "br-tab-files"))
+            .child(make_tab(ArenaBrowserTab::Effects, s.tab_effects, "br-tab-fx"))
+            .child(make_tab(ArenaBrowserTab::Sources, s.tab_sources, "br-tab-src"))
+            .child(make_tab(ArenaBrowserTab::MidiMap, s.tab_midi, "br-tab-midi"))
+            .child(make_tab(ArenaBrowserTab::Outputs, s.tab_outputs, "br-tab-out"));
+
+        let body: AnyElement = match arena.browser_tab {
+            ArenaBrowserTab::Files => self.render_browser_files(cx),
+            ArenaBrowserTab::Effects => self.render_browser_effects(cx),
+            ArenaBrowserTab::Sources => self.render_browser_sources(cx),
+            ArenaBrowserTab::MidiMap => self.render_browser_midi(cx),
+            ArenaBrowserTab::Outputs => self.render_browser_outputs(cx),
+        };
+
+        v_flex()
+            .size_full()
+            .bg(to_gpui_rgb(p.arena_panel()))
+            .child(tab_bar)
+            .child(
+                div()
+                    .id("col4-browser-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(body),
+            )
+    }
+
+    fn render_browser_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let roots = LocalFileBrowser::quick_roots();
+        let cur_dir = self.file_browser.current_dir().display().to_string();
+        let entries = self.file_browser.entries();
+
+        let mut root_bar = h_flex().w_full().gap(px(2.0)).flex_wrap();
+        let samples_dir = PathBuf::from("assets/samples");
+        if samples_dir.is_dir() {
+            root_bar = root_bar.child(
+                flat_btn(
+                    "fb-root-samples",
+                    s.file_samples_btn,
+                    p.arena_teal(),
+                    p.arena_active_clip_text(),
+                    p.arena_seam(),
+                )
+                .h(px(16.0))
+                .text_size(px(9.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.file_browser.navigate_to("assets/samples");
+                    cx.notify();
+                })),
+            );
+        }
+        for (idx, rt) in roots.into_iter().take(5).enumerate() {
+            let path = rt.path.clone();
+            root_bar = root_bar.child(
+                flat_btn(
+                    format!("fb-root-{idx}"),
+                    rt.label,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(16.0))
+                .text_size(px(9.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.file_browser.navigate_to(&path);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let nav_bar = h_flex()
+            .w_full()
+            .gap(px(3.0))
+            .items_center()
+            .child(
+                flat_btn("fb-up", s.file_up_btn, p.arena_control(), p.arena_text(), p.arena_seam())
+                    .h(px(17.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.file_browser.navigate_up();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                flat_btn(
+                    "fb-refresh",
+                    s.file_refresh_btn,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(17.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.file_browser.refresh();
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(17.0))
+                    .bg(to_gpui_rgb(p.arena_well()))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .px(px(5.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgb(p.arena_muted()))
+                            .truncate()
+                            .child(cur_dir),
+                    ),
+            );
+
+        let mut list = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()));
+
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(8.0))
+                    .text_size(px(10.0))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.file_empty_hint),
+            );
+        } else {
+            for (idx, entry) in entries.iter().enumerate() {
+                let is_dir = entry.kind == FileEntryKind::Dir;
+                let icon = match entry.kind {
+                    FileEntryKind::Dir => "icons/folder.svg",
+                    FileEntryKind::Image => "icons/image.svg",
+                    FileEntryKind::Video | FileEntryKind::Hap => "icons/film.svg",
+                };
+                let kind_col = match entry.kind {
+                    FileEntryKind::Dir => p.arena_muted(),
+                    FileEntryKind::Image => p.arena_teal_bright(),
+                    FileEntryKind::Video | FileEntryKind::Hap => p.arena_amber(),
+                };
+                let size_str: SharedString = if is_dir {
+                    "DIR".into()
+                } else {
+                    format_bytes(entry.size_bytes).into()
+                };
+                let path = entry.path.clone();
+                let is_even = idx % 2 == 0;
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("fb-entry-{idx}")))
+                        .w_full()
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .bg(to_gpui_rgb(if is_even {
+                            p.arena_well()
+                        } else {
+                            Color::hex(0x171717)
+                        }))
+                        .border_b_1()
+                        .border_color(to_gpui_rgb(p.arena_seam()))
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_dir {
+                                let _ = this.file_browser.navigate_to(&path);
+                            } else {
+                                this.load_file_into_slot(&path, true);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .child(icon_svg(icon, px(11.0), kind_col))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui_rgb(p.arena_text()))
+                                        .truncate()
+                                        .child(entry.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.0))
+                                .text_color(to_gpui_rgb(p.arena_muted()))
+                                .flex_shrink_0()
+                                .child(size_str),
+                        ),
+                );
+            }
+        }
+
+        let mut wrap = v_flex()
+            .w_full()
+            .p(px(5.0))
+            .gap(px(4.0))
+            .child(root_bar)
+            .child(nav_bar)
+            .child(list);
+
+        if let Some(err) = &self.last_media_error {
+            wrap = wrap.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .bg(to_gpui_rgb(Color::hex(0x2a0d10)))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.arena_red()))
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(err.clone()),
+            );
+        }
+        wrap.into_any_element()
+    }
+
+    fn render_browser_effects(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let query = self.search_input.read(cx).value().to_string().to_lowercase();
+
+        let search_row = Input::new(&self.search_input).xsmall().w_full();
+        let mut list = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()));
+
+        for (idx, (name, cat, _cat_id, desc)) in s.browser_effects.iter().enumerate() {
+            if !query.is_empty()
+                && !name.to_lowercase().contains(&query)
+                && !desc.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let active = arena
+                .effects_stack
+                .iter()
+                .any(|fx| fx.kind_id == idx as u8 && !fx.bypassed);
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("br-fx-{idx}")))
+                    .w_full()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .bg(to_gpui_rgb(if active {
+                        Color::hex(0x1a3834)
+                    } else if idx % 2 == 0 {
+                        p.arena_well()
+                    } else {
+                        Color::hex(0x171717)
+                    }))
+                    .border_b_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .justify_between()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.toggle_or_add_effect(idx as u8, name, cat);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(to_gpui_rgb(if active {
+                                p.arena_teal_bright()
+                            } else {
+                                p.arena_text()
+                            }))
+                            .truncate()
+                            .child(*name),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgb(p.arena_muted()))
+                            .child(*cat),
+                    ),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .p(px(5.0))
+            .gap(px(4.0))
+            .child(search_row)
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_browser_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let query = self.search_input.read(cx).value().to_string().to_lowercase();
+
+        let search_row = Input::new(&self.search_input).xsmall().w_full();
+        let mut list = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()));
+
+        for (sh_id, (name, beat, _cat_id, desc)) in s.browser_sources.iter().enumerate() {
+            if !query.is_empty()
+                && !name.to_lowercase().contains(&query)
+                && !desc.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("br-src-{sh_id}")))
+                    .w_full()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .bg(to_gpui_rgb(if sh_id % 2 == 0 {
+                        p.arena_well()
+                    } else {
+                        Color::hex(0x171717)
+                    }))
+                    .border_b_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .justify_between()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mount_source_to_slot(sh_id as u8, name);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(to_gpui_rgb(p.arena_text()))
+                            .truncate()
+                            .child(*name),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                            .child(*beat),
+                    ),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .p(px(5.0))
+            .gap(px(4.0))
+            .child(search_row)
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_browser_midi(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let in_ports = self.midi_host.list_input_ports();
+        let out_ports = self.midi_host.list_output_ports();
+
+        let learn_bar = h_flex()
+            .w_full()
+            .gap(px(4.0))
+            .items_center()
+            .child(
+                flat_btn(
+                    "midi-panel-learn",
+                    s.midi_map_btn,
+                    if arena.show_midi_map {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.show_midi_map {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    p.arena_seam(),
+                )
+                .flex_1()
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
+                    if !this.workspace.arena.show_midi_map {
+                        this.midi_router.cancel_learn();
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                flat_btn(
+                    "midi-panel-clear",
+                    s.midi_clear_btn,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.midi_router.cancel_learn();
+                    cx.notify();
+                })),
+            );
+
+        let mut in_list = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .bg(to_gpui_rgb(p.arena_header()))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(s.midi_in_ports_label),
+            );
+        if in_ports.is_empty() {
+            in_list = in_list.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(3.0))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.midi_no_ports),
+            );
+        } else {
+            for (idx, name) in in_ports.into_iter().enumerate() {
+                let connected = self.midi_host.active_input_name() == Some(name.as_str());
+                in_list = in_list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("midi-in-{idx}")))
+                        .px(px(5.0))
+                        .h(px(18.0))
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.midi_host.open_input_port(idx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(to_gpui_rgb(if connected {
+                                    p.arena_teal_bright()
+                                } else {
+                                    p.arena_text()
+                                }))
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(led_dot(connected, p.arena_teal_bright(), p)),
+                );
+            }
+        }
+
+        let mut out_list = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .bg(to_gpui_rgb(p.arena_header()))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(s.midi_out_ports_label),
+            );
+        if out_ports.is_empty() {
+            out_list = out_list.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(3.0))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.midi_no_ports),
+            );
+        } else {
+            for (idx, name) in out_ports.into_iter().enumerate() {
+                let connected = self.midi_host.active_output_name() == Some(name.as_str());
+                out_list = out_list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("midi-out-{idx}")))
+                        .px(px(5.0))
+                        .h(px(18.0))
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.midi_host.open_output_port(idx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(to_gpui_rgb(if connected {
+                                    p.arena_teal_bright()
+                                } else {
+                                    p.arena_text()
+                                }))
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(led_dot(connected, p.arena_teal_bright(), p)),
+                );
+            }
+        }
+
+        // Bindings summary
+        let mut binds_box = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .bg(to_gpui_rgb(p.arena_header()))
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.arena_text()))
+                    .child(format!(
+                        "ACTIVE BINDINGS ({})",
+                        self.midi_router.bindings().len()
+                    )),
+            );
+        for b in self.midi_router.bindings().iter().take(6) {
+            let tag = self
+                .midi_router
+                .describe_binding(&b.target)
+                .unwrap_or_default();
+            binds_box = binds_box.child(
+                h_flex()
+                    .px(px(5.0))
+                    .h(px(17.0))
+                    .border_b_1()
+                    .border_color(to_gpui_rgb(p.arena_seam()))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgb(p.arena_text()))
+                            .child(format!("{:?}", b.target)),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                            .child(tag),
+                    ),
+            );
+        }
+
+        // Live MIDI Log
+        let mut log_box = v_flex()
+            .w_full()
+            .bg(to_gpui_rgb(p.arena_well()))
+            .border_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .p(px(4.0))
+            .gap(px(1.0))
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.midi_live_log_label),
+            );
+        for line in self.midi_router.recent_log().iter().rev().take(4) {
+            log_box = log_box.child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child(line.clone()),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .p(px(5.0))
+            .gap(px(4.0))
+            .child(learn_bar)
+            .child(in_list)
+            .child(out_list)
+            .child(binds_box)
+            .child(log_box)
+            .into_any_element()
+    }
+
+    fn render_browser_outputs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let slice = self.workspace.slices.first().copied().unwrap_or(OutputSlice {
+            id: 0,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            width_px: 1920.0,
+            height_px: 1080.0,
+        });
+        let view = cx.entity().clone();
+        let displays = enumerate_displays(cx);
+
+        let top_controls = h_flex()
+            .w_full()
+            .gap(px(4.0))
+            .child(
+                flat_btn(
+                    "adv-warp-toggle",
+                    s.adv_warp_enable,
+                    if arena.slice_warp_enabled {
+                        p.arena_teal()
+                    } else {
+                        p.arena_control()
+                    },
+                    if arena.slice_warp_enabled {
+                        p.arena_active_clip_text()
+                    } else {
+                        p.arena_text()
+                    },
+                    if arena.slice_warp_enabled {
+                        p.arena_teal_bright()
+                    } else {
+                        p.arena_seam()
+                    },
+                )
+                .flex_1()
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.slice_warp_enabled =
+                        !this.workspace.arena.slice_warp_enabled;
+                    cx.notify();
+                })),
+            )
+            .child(
+                flat_btn(
+                    "adv-warp-reset",
+                    s.adv_warp_reset,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(18.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspace.arena.slice_corners =
+                        [[0.09, 0.11], [0.92, 0.04], [0.96, 0.93], [0.04, 0.89]];
+                    this.workspace.arena.edge_blend_4 = [0.14, 0.14, 0.04, 0.04];
+                    cx.notify();
+                })),
+            );
+
+        let vw = view.clone();
+        let warp_canvas = div().w_full().h(px(138.0)).child(interactive_slice_warp_canvas(
+            slice,
+            arena,
+            p,
+            move |corner_idx, pos, _, cx| {
+                vw.update(cx, |this, cx| {
+                    if corner_idx < 4 {
+                        this.workspace.arena.slice_corners[corner_idx] = pos;
+                        this.workspace.arena.slice_warp_enabled = true;
+                    }
+                    cx.notify();
+                });
+            },
+        ));
+
+        let edge_labels = [
+            s.adv_edge_left,
+            s.adv_edge_right,
+            s.adv_edge_top,
+            s.adv_edge_bottom,
+        ];
+        let mut blend_sliders = v_flex().w_full().gap(px(2.0));
+        for (idx, lbl) in edge_labels.into_iter().enumerate() {
+            let val = arena.edge_blend_4[idx];
+            let ve = view.clone();
+            let ver = view.clone();
+            blend_sliders = blend_sliders.child(recessed_slider(
+                RecessedSliderSpec {
+                    elem_id: &format!("adv-edge-{idx}"),
+                    drag_id: ParamDragId::EdgeBlendEdge(idx),
+                    label: lbl.into(),
+                    value_text: format!("{:.0}%", val * 100.0).into(),
+                    norm: (val / 0.45).clamp(0.0, 1.0),
+                    fill_color: p.arena_teal(),
+                    danger_mode: false,
+                    bipolar: false,
+                    mod_source: ModSource::None,
+                    mod_level: 0.0,
+                    track_height_px: 17.0,
+                    label_width_px: 76.0,
+                    value_width_px: 44.0,
+                    show_mod_badge: false,
+                    midi_badge: None,
+                    midi_armed: false,
+                },
+                p,
+                s,
+                move |n, _, cx| {
+                    ve.update(cx, |this, cx| {
+                        this.workspace.arena.edge_blend_4[idx] = n * 0.45;
+                        this.workspace.arena.slice_warp_enabled = true;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    ver.update(cx, |this, cx| {
+                        this.workspace.arena.edge_blend_4[idx] = 0.0;
+                        cx.notify();
+                    });
+                },
+                None,
+            ));
+        }
+
+        let mut targets_row = h_flex().w_full().gap(px(3.0)).flex_wrap();
+        for d in displays {
+            let d_idx = d.index;
+            targets_row = targets_row.child(
+                flat_btn(
+                    format!("adv-disp-{d_idx}"),
+                    d.label,
+                    p.arena_control(),
+                    p.arena_text(),
+                    p.arena_seam(),
+                )
+                .h(px(18.0))
+                .text_size(px(9.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.stage_output.open_window(Some(d_idx), true, cx);
+                    cx.notify();
+                })),
+            );
+        }
+        targets_row = targets_row.child(
+            flat_btn(
+                "adv-disp-win",
+                s.adv_window_btn,
+                if self.stage_output.is_open() {
+                    p.arena_teal()
+                } else {
+                    p.arena_control()
+                },
+                if self.stage_output.is_open() {
+                    p.arena_active_clip_text()
+                } else {
+                    p.arena_text()
+                },
+                p.arena_seam(),
+            )
+            .h(px(18.0))
+            .text_size(px(9.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.stage_output.is_open() {
+                    this.stage_output.close();
+                } else {
+                    let _ = this.stage_output.open_window(None, false, cx);
+                }
+                cx.notify();
+            })),
+        );
+
+        v_flex()
+            .w_full()
+            .p(px(5.0))
+            .gap(px(4.0))
+            .child(top_controls)
+            .child(warp_canvas)
+            .child(blend_sliders)
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgb(p.arena_muted()))
+                    .child(s.adv_targets_label),
+            )
+            .child(targets_row)
+            .into_any_element()
+    }
+
+    // =========================================================================
+    // 5. BOTTOM COLLAPSIBLE DJ BOOTH SYNC STRIP (58px, #161616)
+    // =========================================================================
+    fn render_dj_booth_strip(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.theme.palette;
+        let s = self.tr();
+        let arena = &self.workspace.arena;
+        let snap = &self.net_snapshot;
+
+        let prolink_up = snap.ports.prolink_50001.is_listening();
+        let slq_up = snap.ports.stagelinq_51337.is_listening();
+        let osc_up = snap.ports.osc_7000.is_listening();
+        let dmx_up = snap.ports.artnet_6454.is_listening();
+
+        let left_status = v_flex()
+            .w(px(360.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(to_gpui_rgb(Color::hex(0x161616)))
+            .border_r_1()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .px(px(6.0))
+            .py(px(4.0))
+            .justify_between()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.arena_text()))
+                            .child(s.dj_strip_title),
+                    )
+                    .child(
+                        flat_btn(
+                            "dj-loopback-burst",
+                            s.dj_send_loopback,
+                            p.arena_control(),
+                            p.arena_teal_bright(),
+                            p.arena_seam(),
+                        )
+                        .h(px(16.0))
+                        .text_size(px(9.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.net_sync.send_loopback_demo_burst();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(px(3.0))
+                            .items_center()
+                            .child(led_dot(prolink_up, p.arena_teal_bright(), p))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(8.5))
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(format!("ProDJ:50001 ({})", snap.prolink_packets)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(3.0))
+                            .items_center()
+                            .child(led_dot(slq_up, p.arena_teal_bright(), p))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(8.5))
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(format!("SLQ:51337 ({})", snap.stagelinq_packets)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(3.0))
+                            .items_center()
+                            .child(led_dot(osc_up, p.arena_amber(), p))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(8.5))
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(format!("OSC ({})", snap.osc_packets)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(3.0))
+                            .items_center()
+                            .child(led_dot(dmx_up, p.arena_amber(), p))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(8.5))
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(format!("DMX ({})", snap.artnet_packets)),
+                            ),
+                    ),
+            );
+
+        let deck_a = &arena.pro_link.decks[0];
+        let deck_b = &arena.pro_link.decks[1];
+        let live_d1 = &snap.decks[0];
+        let live_d2 = if snap.decks[2].online {
+            &snap.decks[2]
+        } else {
+            &snap.decks[1]
+        };
+
+        let deck_card = |ui_deck: &crate::workspace::DjDeckStatus,
+                         live: &crate::real_net_sync::LiveDjDeck,
+                         fallback_name: &'static str| {
+            let title: SharedString = if !live.track_title.is_empty() {
+                live.track_title.clone().into()
+            } else if live.online && !live.model.is_empty() {
+                format!("{} · {}", live.model, ui_deck.track_title).into()
+            } else {
+                ui_deck.track_title.into()
+            };
+            let deck_tag: SharedString = if live.protocol == NetDeckProtocol::StageLinQ {
+                "SC6000".into()
+            } else if !live.model.is_empty() {
+                live.model.clone().into()
+            } else {
+                fallback_name.into()
+            };
+            let bpm = if live.effective_bpm > 10.0 {
+                live.effective_bpm
+            } else {
+                ui_deck.bpm
+            };
+            let on_air = live.on_air || ui_deck.on_air;
+
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .bg(to_gpui_rgb(p.arena_well()))
+                .border_1()
+                .border_color(to_gpui_rgb(if on_air {
+                    p.arena_red()
+                } else {
+                    p.arena_seam()
+                }))
+                .p(px(3.0))
+                .gap(px(2.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(14.0))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .bg(to_gpui_rgb(if on_air {
+                                            p.arena_red()
+                                        } else {
+                                            p.arena_control()
+                                        }))
+                                        .font_family("Consolas")
+                                        .text_size(px(8.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(to_gpui_rgb(Color::hex(0xfafafa)))
+                                        .child(deck_tag),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgb(p.arena_text()))
+                                        .truncate()
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.0))
+                                .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                                .flex_shrink_0()
+                                .child(format!("{bpm:.2} BPM · B{}", ui_deck.beat_in_bar)),
+                        ),
+                )
+                .child(cdj_waveform_canvas(ui_deck, arena.beat_phase, p).w_full().flex_1())
+        };
 
         h_flex()
             .w_full()
-            .h(px(22.0))
+            .h(px(58.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.well_bg()))
+            .bg(to_gpui_rgb(Color::hex(0x161616)))
             .border_t_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .px(px(8.0))
-            .justify_between()
-            .items_center()
+            .border_color(to_gpui_rgb(p.arena_seam()))
+            .child(left_status)
             .child(
-                div()
-                    .text_size(px(9.5))
-                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                    .child(left_text),
-            )
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                    .child(right_text),
+                h_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .p(px(4.0))
+                    .gap(px(6.0))
+                    .child(deck_card(deck_a, live_d1, "CDJ-1"))
+                    .child(deck_card(deck_b, live_d2, "CDJ-2")),
             )
     }
 
@@ -4646,15 +5579,21 @@ impl VoidCastStudioView {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .items_center()
-                    .py(px(3.0))
+                    .py(px(2.0))
                     .border_b_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .child(micro_badge(k, p.well_bg(), p.primary, Some(p.hairline()), 2.0))
+                    .border_color(to_gpui_rgb(p.arena_seam()))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(to_gpui_rgb(p.foreground))
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(to_gpui_rgb(p.arena_text()))
                             .child(desc),
                     ),
             );
@@ -4664,7 +5603,7 @@ impl VoidCastStudioView {
             .id("shortcuts-modal-backdrop")
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x00000099))
+            .bg(to_gpui_hsla_alpha(Color::hex(0x000000), 0.72))
             .flex()
             .items_center()
             .justify_center()
@@ -4674,1202 +5613,65 @@ impl VoidCastStudioView {
             }))
             .child(
                 v_flex()
-                    .id("shortcuts-modal-card")
-                    .w(px(420.0))
-                    .bg(to_gpui_rgb(p.panel_bg()))
+                    .w(px(380.0))
+                    .bg(to_gpui_rgb(p.arena_panel()))
                     .border_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .rounded(px(3.0))
-                    .p(px(14.0))
-                    .gap(px(10.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .child(s.shortcuts_title),
+                    .border_color(to_gpui_rgb(p.arena_teal_bright()))
+                    .child(arena_panel_header(
+                        s.shortcuts_title,
+                        Some(
+                            flat_btn(
+                                "sc-close",
+                                s.close_label,
+                                p.arena_control(),
+                                p.arena_text(),
+                                p.arena_seam(),
                             )
-                            .child(
-                                compact_btn(
-                                    "shortcuts-close",
-                                    s.close_label,
-                                    p.control_bg(),
-                                    p.secondary_foreground,
-                                    p.hairline(),
-                                    2.0,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.arena.show_shortcuts = false;
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .child(rows),
+                            .h(px(15.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.show_shortcuts = false;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ),
+                        p,
+                    ))
+                    .child(div().p(px(10.0)).child(rows)),
             )
     }
 
-    // -------------------------------------------------------------------------
-    // 10. FULL AUTHORING WORKSPACE (1600 x 960 ULTRA-DENSE FOH COCKPIT)
-    // -------------------------------------------------------------------------
-    fn render_authoring_workspace(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_workspace(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
+        let is_on_air = self.workspace.mode == StudioMode::OnAir;
 
-        let bottom_dock = h_resizable("studio-h-split")
-            .child(
-                resizable_panel()
-                    .size(px(345.0))
-                    .size_range(px(260.0)..px(480.0))
-                    .child(self.render_monitors_pane(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(450.0))
-                    .size_range(px(340.0)..px(600.0))
-                    .child(self.render_inspector_pane(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(415.0))
-                    .size_range(px(310.0)..px(560.0))
-                    .child(self.render_clip_transport_pane(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(390.0))
-                    .size_range(px(280.0)..px(560.0))
-                    .child(self.render_browser_pane(cx)),
-            );
-
-        let main_split = v_resizable("studio-v-split")
-            .child(
-                resizable_panel()
-                    .size(px(442.0))
-                    .size_range(px(320.0)..px(560.0))
-                    .child(self.render_clip_matrix_panel(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(434.0))
-                    .size_range(px(280.0)..px(540.0))
-                    .child(
-                        v_flex()
-                            .size_full()
-                            .child(self.render_show_sync_booth_strip(cx))
-                            .child(div().flex_1().w_full().min_h_0().child(bottom_dock)),
-                    ),
-            );
-
-        v_flex()
-            .id("authoring-root")
+        let mut root = v_flex()
+            .id("arena-workspace-root")
+            .font_family("Noto Sans SC")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(to_gpui_rgb(p.background))
-            .text_color(to_gpui_rgb(p.foreground))
+            .bg(to_gpui_rgb(p.arena_seam()))
+            .text_color(to_gpui_rgb(p.arena_text()))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_global_key(ev, window, cx);
             }))
-            .child(self.render_top_bar(cx))
-            .child(div().flex_1().w_full().min_h_0().child(main_split))
-            .child(self.render_hardware_status_bar(false))
-            .when(self.workspace.arena.show_shortcuts, |this| {
-                this.child(self.render_shortcuts_overlay(cx))
-            })
-    }
+            .child(self.render_top_menu_bar(cx));
 
-    // -------------------------------------------------------------------------
-    // 11. DEDICATED ON-AIR PERFORMANCE CONSOLE (DENSE FOH VISION-MIXER COCKPIT)
-    // -------------------------------------------------------------------------
-    fn render_on_air_console(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let p = self.theme.palette;
-        let s = self.tr();
-        let arena = &self.workspace.arena;
-        let hotfix = self.workspace.hotfix;
-        let snap = self.telemetry.latest();
-        let view = cx.entity().clone();
-
-        let tc = format_smpte(arena.pro_link.smpte_frames_total, arena.pro_link.smpte_fps);
-        let deck0 = &arena.pro_link.decks[0];
-
-        let header = h_flex()
-            .w_full()
-            .h(px(32.0))
-            .flex_shrink_0()
-            .bg(panel_header_gradient(p))
-            .border_b_1()
-            .border_color(to_gpui_rgb(p.panel_seam()))
-            .px(px(10.0))
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when_some(self.logo_image.clone(), |this, logo| {
-                        this.child(
-                            img(ImageSource::Render(logo))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    })
-                    .child(micro_badge(
-                        s.on_air_tally,
-                        p.destructive,
-                        p.destructive_foreground,
-                        None,
-                        2.0,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.silver_primary()))
-                            .child(SharedString::from(format!("TC {tc}"))),
-                    )
-                    .child(micro_badge(
-                        SharedString::from(format!(
-                            "{:.2} BPM · BAR {}.{}",
-                            deck0.bpm, deck0.bar_num, deck0.beat_in_bar
-                        )),
-                        p.well_bg(),
-                        p.steel_secondary(),
-                        Some(p.hairline()),
-                        2.0,
-                    ))
-                    .child(micro_badge(
-                        SharedString::from(format!(
-                            "{} · {:.1} fps · {}",
-                            self.gpu.adapter_name().replace("NVIDIA GeForce ", ""),
-                            snap.fps,
-                            s.on_air_lock_badge
-                        )),
-                        p.well_bg(),
-                        p.steel_secondary(),
-                        Some(p.hairline()),
-                        2.0,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .id("onair-midi-tog")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if arena.show_midi_map { p.control_bg() } else { p.panel_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if arena.show_midi_map { p.preview } else { p.hairline() }))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/midi.svg",
-                                px(11.0),
-                                if arena.show_midi_map { p.preview } else { p.steel_secondary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if arena.show_midi_map {
-                                        p.preview
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.midi_map_btn),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("onair-hotfix-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(if hotfix.open { p.control_bg() } else { p.panel_bg() }))
-                            .border_1()
-                            .border_color(to_gpui_rgb(if hotfix.open { p.primary } else { p.hairline() }))
-                            .rounded(px(2.5))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.workspace.hotfix.open {
-                                    this.workspace.hotfix.open = false;
-                                } else {
-                                    this.workspace.open_hotfix_overlay();
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/sliders.svg",
-                                px(11.0),
-                                if hotfix.open { p.primary } else { p.steel_secondary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(if hotfix.open {
-                                        p.silver_primary()
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.hotfix_overlay_btn),
-                            ),
-                    )
-                    .child(
-                        compact_btn(
-                            "onair-lang",
-                            self.locale.toggle_label(),
-                            p.panel_bg(),
-                            p.steel_secondary(),
-                            p.hairline(),
-                            2.5,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_locale(window, cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .id("onair-exit")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .bg(to_gpui_rgb(p.well_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.5))
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.exit_on_air();
-                                cx.notify();
-                            }))
-                            .child(icon_svg("icons/unlock.svg", px(10.5), p.steel_secondary()))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                    .child(s.exit_on_air),
-                            ),
-                    ),
-            );
-
-        let fft_l = (0.35 + 0.55 * (arena.beat_phase * std::f32::consts::TAU).cos().abs())
-            * arena.layer_strips[0].audio_level.max(0.25);
-        let fft_r = (0.30 + 0.58 * (self.elapsed_sec * 4.2).sin().abs())
-            * arena.layer_strips[2].audio_level.max(0.25);
-
-        // Center Hardware Vision-Mixer T-Bar + CUT/TAKE/FTB/FREEZE + 4 Piano Strobe Keycaps
-        let v_tbar = view.clone();
-        let v_tbar_r = view.clone();
-        let tbar_fader = vertical_fader_widget(
-            VerticalFaderSpec {
-                elem_id: "onair-tbar",
-                drag_id: ParamDragId::TBar,
-                norm_val: arena.crossfader,
-                fill_color: p.primary,
-                is_tbar: true,
-            },
-            p,
-            move |val, _, cx| {
-                v_tbar.update(cx, |this, cx| {
-                    this.workspace.arena.crossfader = val;
-                    cx.notify();
-                });
-            },
-            move |_, cx| {
-                v_tbar_r.update(cx, |this, cx| {
-                    this.workspace.arena.crossfader = 0.5;
-                    cx.notify();
-                });
-            },
-        );
-
-        let piano_pads = v_flex()
-            .flex_1()
-            .h_full()
-            .gap(px(5.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_1()
-                    .gap(px(5.0))
-                    .child(
-                        hardware_keycap(
-                            "piano-blind",
-                            s.piano_pad_names[0],
-                            Some("icons/zap.svg"),
-                            p.silver_primary(),
-                            arena.piano_flash.blind,
-                            p,
-                        )
-                        .flex_1()
-                        .h_full()
-                        .min_h(px(48.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.piano_flash.blind =
-                                !this.workspace.arena.piano_flash.blind;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        hardware_keycap(
-                            "piano-strobe",
-                            s.piano_pad_names[1],
-                            Some("icons/sparkles.svg"),
-                            p.primary,
-                            arena.piano_flash.strobe,
-                            p,
-                        )
-                        .flex_1()
-                        .h_full()
-                        .min_h(px(48.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.piano_flash.strobe =
-                                !this.workspace.arena.piano_flash.strobe;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_1()
-                    .gap(px(5.0))
-                    .child(
-                        hardware_keycap(
-                            "piano-glitch",
-                            s.piano_pad_names[2],
-                            Some("icons/radio.svg"),
-                            p.preview,
-                            arena.piano_flash.glitch,
-                            p,
-                        )
-                        .flex_1()
-                        .h_full()
-                        .min_h(px(48.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.piano_flash.glitch =
-                                !this.workspace.arena.piano_flash.glitch;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        hardware_keycap(
-                            "piano-invert",
-                            s.piano_pad_names[3],
-                            Some("icons/repeat.svg"),
-                            p.steel_secondary(),
-                            arena.piano_flash.invert,
-                            p,
-                        )
-                        .flex_1()
-                        .h_full()
-                        .min_h(px(48.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.piano_flash.invert =
-                                !this.workspace.arena.piano_flash.invert;
-                            cx.notify();
-                        })),
-                    ),
-            );
-
-        let pvw_title: SharedString = arena
-            .preview_shader
-            .map(|sh| shader_full_title(sh, s))
-            .unwrap_or("—")
-            .into();
-
-        // Row 2: Broadcast Dual-View + Center T-Bar & Machined Broadcast Switcher (~272px)
-        let upper_dual_view = h_flex()
-            .w_full()
-            .h(px(272.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .child(
-                // Left (~36%): Preview Monitor
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .bg(to_gpui_rgb(p.panel_bg()))
-                    .border_r_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .p(px(5.0))
-                    .gap(px(4.0))
-                    .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.preview)))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.5))
-                                    .child(led_dot(true, p.preview, p))
-                                    .child(icon_svg("icons/eye.svg", px(11.0), p.preview))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.silver_primary()))
-                                            .child(s.preview_hero_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(pvw_title.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .bg(to_gpui_rgb(p.well_bg()))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.5))
-                            .overflow_hidden()
-                            .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
-                                this.child(
-                                    img(ImageSource::Render(img_arc))
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                // Center (~28%): Twin-Rail T-Bar + CUT / TAKE / FTB / FREEZE + 4 Piano Keycaps
-                h_flex()
-                    .w(px(440.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(to_gpui_rgb(p.panel_bg()))
-                    .border_r_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
-                    .p(px(7.0))
-                    .gap(px(8.0))
-                    .child(
-                        // Twin-rail T-Bar column
-                        v_flex()
-                            .w(px(64.0))
-                            .h_full()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(SharedString::from(format!("A {:.0}%", arena.crossfader * 100.0))),
-                            )
-                            .child(tbar_fader)
-                            .child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                    .child("T-BAR"),
-                            ),
-                    )
-                    .child(
-                        // Broadcast Switcher Keycaps + Piano Strobe stack
-                        v_flex()
-                            .flex_1()
-                            .h_full()
-                            .gap(px(5.0))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(5.0))
-                                    .child(
-                                        hardware_keycap(
-                                            "onair-cut",
-                                            s.cut_btn,
-                                            Some("icons/zap.svg"),
-                                            p.silver_primary(),
-                                            false,
-                                            p,
-                                        )
-                                        .w(px(92.0))
-                                        .min_h(px(48.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some((l, c)) = this.workspace.arena.selected_clip {
-                                                let _ = this.workspace.trigger_clip_live(l, c);
-                                            }
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        hardware_keycap(
-                                            "onair-take",
-                                            s.take_big_btn,
-                                            Some("icons/play.svg"),
-                                            p.primary,
-                                            true,
-                                            p,
-                                        )
-                                        .flex_1()
-                                        .min_h(px(48.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.start_take_transition();
-                                            cx.notify();
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(5.0))
-                                    .child(
-                                        hardware_keycap(
-                                            "onair-blackout",
-                                            s.blackout_big_btn,
-                                            Some("icons/power.svg"),
-                                            p.destructive,
-                                            arena.blackout,
-                                            p,
-                                        )
-                                        .flex_1()
-                                        .min_h(px(48.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.arena.blackout =
-                                                !this.workspace.arena.blackout;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        hardware_keycap(
-                                            "onair-freeze",
-                                            s.freeze_big_btn,
-                                            Some("icons/lock.svg"),
-                                            p.preview,
-                                            arena.freeze_hold,
-                                            p,
-                                        )
-                                        .flex_1()
-                                        .min_h(px(48.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.arena.freeze_hold =
-                                                !this.workspace.arena.freeze_hold;
-                                            cx.notify();
-                                        })),
-                                    ),
-                            )
-                            .child(piano_pads),
-                    ),
-            )
-            .child(
-                // Right (~36%): Program Monitor + 28-seg Stereo VU
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .bg(to_gpui_rgb(p.panel_bg()))
-                    .p(px(5.0))
-                    .gap(px(4.0))
-                    .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.destructive)))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.5))
-                                    .child(led_dot(!arena.blackout, p.destructive, p))
-                                    .child(icon_svg("icons/monitor.svg", px(11.0), p.silver_primary()))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.silver_primary()))
-                                            .child(s.program_hero_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(SharedString::from(format!(
-                                        "1920×1080 · {:.1} fps",
-                                        snap.fps
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .h_full()
-                                    .bg(to_gpui_rgb(p.well_bg()))
-                                    .border_1()
-                                    .border_color(to_gpui_rgb(if arena.blackout {
-                                        p.destructive
-                                    } else {
-                                        p.hairline()
-                                    }))
-                                    .rounded(px(2.5))
-                                    .overflow_hidden()
-                                    .when_some(self.gpu.program_image.clone(), |this, img_arc| {
-                                        this.child(
-                                            img(ImageSource::Render(img_arc))
-                                                .size_full()
-                                                .object_fit(ObjectFit::Contain),
-                                        )
-                                    })
-                                    .when(arena.blackout, |this| {
-                                        this.child(
-                                            div().absolute().top(px(5.0)).left(px(5.0)).child(
-                                                micro_badge(
-                                                    s.blackout_active,
-                                                    p.destructive,
-                                                    p.destructive_foreground,
-                                                    None,
-                                                    2.0,
-                                                ),
-                                            ),
-                                        )
-                                    })
-                                    .when(arena.freeze_hold, |this| {
-                                        this.child(
-                                            div().absolute().top(px(5.0)).right(px(5.0)).child(
-                                                micro_badge(
-                                                    s.freeze_active,
-                                                    p.preview,
-                                                    p.preview_foreground,
-                                                    None,
-                                                    2.0,
-                                                ),
-                                            ),
-                                        )
-                                    }),
-                            )
-                            .child(stereo_vu_canvas(fft_l, fft_r, p).w(px(28.0)).h_full()),
-                    ),
-            );
-
-        // Row 3: Dense Live Performance Surface:
-        // Left (~54%): Quick Scene Triggers C1..C6 + 4x6 Live GPU Clip Matrix
-        let mut scene_col_bar = h_flex().w_full().gap(px(3.5));
-        for col in 0..6u16 {
-            let active = arena.active_column == Some(col);
-            scene_col_bar = scene_col_bar.child(
-                div()
-                    .id(SharedString::from(format!("onair-scol-{col}")))
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(keycap_gradient(p))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if active { p.primary } else { p.hairline() }))
-                    .rounded(px(2.5))
-                    .overflow_hidden()
-                    .px(px(4.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.arena.selected_cue = usize::from(col);
-                        let _ = this.workspace.trigger_arena_column(col);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(if active {
-                                p.silver_primary()
-                            } else {
-                                p.steel_secondary()
-                            }))
-                            .truncate()
-                            .child(s.cue_names[usize::from(col)]),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(4.0))
-                            .right(px(4.0))
-                            .bottom(px(2.0))
-                            .h(px(2.0))
-                            .rounded(px(1.0))
-                            .bg(if active {
-                                to_gpui_hsla_alpha(p.primary, 1.0)
-                            } else {
-                                to_gpui_hsla_alpha(p.hairline(), 0.5)
-                            }),
-                    ),
-            );
+        if is_on_air {
+            root = root.child(self.render_on_air_tally_strip(cx));
         }
 
-        let mut live_grid = v_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-        for &layer_idx in WORKSPACE_LAYER_INDICES.iter().rev() {
-            let layer_u16 = layer_idx as u16;
-            let mut row = h_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-            for col in 0..6u16 {
-                row = row.child(self.render_clip_cell(layer_u16, col, true, cx));
-            }
-            live_grid = live_grid.child(row);
+        root = root
+            .child(self.render_clip_matrix_section(cx))
+            .child(div().flex_1().w_full().min_h_0().child(self.render_lower_dock(cx)));
+
+        if self.workspace.arena.show_dj_booth {
+            root = root.child(self.render_dj_booth_strip(cx));
         }
 
-        // Right (~25%): 5 Machined Vertical Hardware Channel Faders (L1..L4, MST)
-        let mut fader_cols = h_flex().w_full().flex_1().min_h_0().gap(px(4.0));
-        let fader_defs: [(&str, Option<usize>); 5] = [
-            ("L1", Some(0)),
-            ("L2", Some(1)),
-            ("L3", Some(3)),
-            ("L4", Some(4)),
-            (s.master_fader_short, None),
-        ];
-        for (col_idx, (flabel, model_layer_opt)) in fader_defs.into_iter().enumerate() {
-            let is_mst = model_layer_opt.is_none();
-            let val = if let Some(l_idx) = model_layer_opt {
-                self.workspace
-                    .clip_matrix
-                    .layer_opacity
-                    .get(l_idx)
-                    .copied()
-                    .unwrap_or(1.0)
-            } else {
-                arena.master_opacity
-            };
-            let pct = (val * 100.0).round() as u32;
-            let fill = if is_mst {
-                if val < 0.995 { p.destructive } else { p.primary }
-            } else if model_layer_opt == Some(4) {
-                p.steel_secondary()
-            } else {
-                p.primary
-            };
-            let bypassed = if let Some(l_idx) = model_layer_opt {
-                arena.layer_strips[l_idx].bypassed
-            } else {
-                arena.global_bypass
-            };
-
-            let v_f = view.clone();
-            let v_fr = view.clone();
-            let drag_id = if let Some(l_idx) = model_layer_opt {
-                ParamDragId::LayerOpacity(l_idx)
-            } else {
-                ParamDragId::MasterOpacity
-            };
-            let vf = vertical_fader_widget(
-                VerticalFaderSpec {
-                    elem_id: &format!("oa-vf-{col_idx}"),
-                    drag_id,
-                    norm_val: val,
-                    fill_color: fill,
-                    is_tbar: false,
-                },
-                p,
-                move |nv, _, cx| {
-                    v_f.update(cx, |this, cx| {
-                        if let Some(l_idx) = model_layer_opt {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(l_idx as u16, nv);
-                        } else {
-                            this.workspace.arena.master_opacity = nv;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    v_fr.update(cx, |this, cx| {
-                        if let Some(l_idx) = model_layer_opt {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(l_idx as u16, 1.0);
-                        } else {
-                            this.workspace.arena.master_opacity = 1.0;
-                        }
-                        cx.notify();
-                    });
-                },
-            );
-
-            fader_cols = fader_cols.child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(p.silver_primary()))
-                            .child(SharedString::from(format!("{pct}%"))),
-                    )
-                    .child(vf)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("oa-vbyp-{col_idx}")))
-                            .w_full()
-                            .py(px(2.5))
-                            .px(px(2.0))
-                            .bg(keycap_gradient(p))
-                            .border_1()
-                            .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(3.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(l_idx) = model_layer_opt {
-                                    this.workspace.arena.layer_strips[l_idx].bypassed =
-                                        !this.workspace.arena.layer_strips[l_idx].bypassed;
-                                } else {
-                                    this.workspace.arena.global_bypass =
-                                        !this.workspace.arena.global_bypass;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon_svg(
-                                "icons/power.svg",
-                                px(9.5),
-                                if !bypassed { p.silver_primary() } else { p.steel_tertiary() },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.silver_primary()))
-                                    .child(flabel),
-                            ),
-                    )
-                    .when(arena.show_midi_map, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(8.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.preview))
-                                .child(SharedString::from(if is_mst {
-                                    "CC14".to_string()
-                                } else {
-                                    format!("CC0{}", col_idx + 1)
-                                })),
-                        )
-                    }),
-            );
-        }
-
-        // Cue Stack compact column + 8-Knob Live FX
-        let mut cue_rows = v_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-        for (idx, cue) in arena.cue_stack.iter().enumerate() {
-            let is_cur = arena.selected_cue == idx;
-            let is_next = (arena.selected_cue + 1) % 6 == idx;
-            cue_rows = cue_rows.child(
-                h_flex()
-                    .id(SharedString::from(format!("oa-cue-{idx}")))
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(22.0))
-                    .bg(to_gpui_rgb(if is_cur { p.control_bg() } else { p.well_bg() }))
-                    .border_1()
-                    .border_color(to_gpui_rgb(if is_cur {
-                        p.primary
-                    } else if is_next {
-                        p.preview
-                    } else {
-                        p.hairline()
-                    }))
-                    .rounded(px(2.0))
-                    .px(px(6.0))
-                    .justify_between()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.arena.selected_cue = idx;
-                        let col = this.workspace.arena.cue_stack[idx].column;
-                        let _ = this.workspace.trigger_arena_column(col);
-                        cx.notify();
-                    }))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .child(led_dot(is_cur, p.destructive, p))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(if is_cur {
-                                        p.silver_primary()
-                                    } else if is_next {
-                                        p.preview
-                                    } else {
-                                        p.steel_secondary()
-                                    }))
-                                    .child(s.cue_names[idx]),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .text_color(to_gpui_rgb(if is_cur {
-                                p.primary
-                            } else {
-                                p.steel_tertiary()
-                            }))
-                            .child(SharedString::from(if is_cur {
-                                "ON-AIR".to_string()
-                            } else if is_next {
-                                "NEXT".to_string()
-                            } else {
-                                format!("{}ms", cue.transition_ms)
-                            })),
-                    ),
-            );
-        }
-
-        let lower_deck = h_flex()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .bg(to_gpui_rgb(p.panel_bg()))
-            .p(px(6.0))
-            .gap(px(8.0))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap(px(4.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.steel_secondary()))
-                                    .child(s.live_bank_title),
-                            )
-                            .child(micro_badge(
-                                match self.locale {
-                                    Locale::ZhCn => "4×6 矩阵",
-                                    Locale::EnUs => "4×6 MATRIX",
-                                },
-                                p.well_bg(),
-                                p.steel_secondary(),
-                                Some(p.hairline()),
-                                1.5,
-                            )),
-                    )
-                    .child(scene_col_bar)
-                    .child(live_grid),
-            )
-            .child(
-                v_flex()
-                    .w(px(345.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .gap(px(4.0))
-                    .child(self.render_knob_dashboard(true, cx))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                            .pt(px(2.0))
-                            .child(s.cue_stack_title),
-                    )
-                    .child(cue_rows),
-            )
-            .child(
-                v_flex()
-                    .w(px(330.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.steel_secondary()))
-                            .child(s.vertical_mixer_title),
-                    )
-                    .child(fader_cols),
-            );
-
-        let mut root = v_flex()
-            .id("onair-root")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .bg(to_gpui_rgb(p.app_base()))
-            .text_color(to_gpui_rgb(p.silver_primary()))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                this.handle_global_key(ev, window, cx);
-            }))
-            .child(header);
-
-        if hotfix.open {
-            let slice = self.workspace.slices.first().copied().unwrap_or(crate::workspace::OutputSlice {
-                id: 0,
-                offset_x_px: 0.0,
-                offset_y_px: 0.0,
-                width_px: 3840.0,
-                height_px: 2160.0,
-            });
-            let mut bar = h_flex()
-                .w_full()
-                .h(px(36.0))
-                .flex_shrink_0()
-                .bg(to_gpui_rgb(p.panel_header_bg()))
-                .border_b_1()
-                .border_color(to_gpui_rgb(p.primary))
-                .px(px(10.0))
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(to_gpui_rgb(p.silver_primary()))
-                        .child(s.hotfix_banner_text),
-                );
-            if hotfix.operator_confirmed {
-                bar = bar.child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_rgb(p.silver_primary()))
-                                .child(SharedString::from(format!(
-                                    "{}: dx={:+.1} dy={:+.1}px",
-                                    s.hotfix_nudge_label, slice.offset_x_px, slice.offset_y_px
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .id("nudge-l")
-                                .p(px(5.0))
-                                .rounded(px(2.0))
-                                .bg(keycap_gradient(p))
-                                .border_1()
-                                .border_color(to_gpui_rgb(p.hairline()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.workspace.nudge_slice_mapping(0, -1.0, 0.0);
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("icons/chevron-left.svg", px(11.0), p.silver_primary())),
-                        )
-                        .child(
-                            div()
-                                .id("nudge-u")
-                                .p(px(5.0))
-                                .rounded(px(2.0))
-                                .bg(keycap_gradient(p))
-                                .border_1()
-                                .border_color(to_gpui_rgb(p.hairline()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.workspace.nudge_slice_mapping(0, 0.0, -1.0);
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("icons/chevron-up.svg", px(11.0), p.silver_primary())),
-                        )
-                        .child(
-                            div()
-                                .id("nudge-d")
-                                .p(px(5.0))
-                                .rounded(px(2.0))
-                                .bg(keycap_gradient(p))
-                                .border_1()
-                                .border_color(to_gpui_rgb(p.hairline()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.workspace.nudge_slice_mapping(0, 0.0, 1.0);
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("icons/chevron-down.svg", px(11.0), p.silver_primary())),
-                        )
-                        .child(
-                            div()
-                                .id("nudge-r")
-                                .p(px(5.0))
-                                .rounded(px(2.0))
-                                .bg(keycap_gradient(p))
-                                .border_1()
-                                .border_color(to_gpui_rgb(p.hairline()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.workspace.nudge_slice_mapping(0, 1.0, 0.0);
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("icons/chevron-right.svg", px(11.0), p.silver_primary())),
-                        )
-                        .child(micro_badge(
-                            s.hotfix_confirmed_badge,
-                            p.control_bg(),
-                            p.primary,
-                            Some(p.primary),
-                            2.0,
-                        )),
-                );
-            } else {
-                bar = bar.child(
-                    hardware_keycap(
-                        "onair-hotfix-confirm",
-                        s.hotfix_confirm_btn,
-                        Some("icons/unlock.svg"),
-                        p.primary,
-                        true,
-                        p,
-                    )
-                    .h(px(26.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.confirm_hotfix_overlay();
-                        cx.notify();
-                    })),
-                );
-            }
-            root = root.child(bar);
-        }
-
-        root.child(self.render_show_sync_booth_strip(cx))
-            .child(upper_dual_view)
-            .child(lower_deck)
-            .child(self.render_hardware_status_bar(true))
+        root.when(self.workspace.arena.show_shortcuts, |this| {
+            this.child(self.render_shortcuts_overlay(cx))
+        })
     }
 }
 
@@ -5896,20 +5698,22 @@ impl Render for VoidCastStudioView {
                 self.elapsed_sec,
                 self.workspace.arena.freeze_hold,
             );
+            if self.stage_output.is_open() {
+                if let Some(frame) = self.gpu.program_image.clone() {
+                    self.stage_output.push_frame(frame);
+                }
+            }
         }
         self.gpu.flush_dropped_images(window);
 
         if self.show_splash {
             return self.render_splash_screen(cx).into_any_element();
         }
-        if self.workspace.mode == StudioMode::OnAir {
-            return self.render_on_air_console(cx).into_any_element();
-        }
-        self.render_authoring_workspace(cx).into_any_element()
+        self.render_workspace(cx).into_any_element()
     }
 }
 
-/// Launches the native GPU ShadCN Studio desktop window (`1600x960`) via `gpui` + `gpui-component`.
+/// Launches the native Resolume Arena 7 GPU Studio desktop window (`1600x960`).
 pub fn launch_native_studio(
     theme: StudioTheme,
     workspace: StudioWorkspace,
@@ -5925,41 +5729,41 @@ pub fn launch_native_studio(
     gpui::Application::new()
         .with_assets(StudioAssets)
         .run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        sync_gpui_component_theme(&theme, cx);
-        let bounds =
-            WindowBounds::Windowed(gpui::Bounds::centered(None, size(px(1600.), px(960.)), cx));
-        let _ = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(window_title.clone())),
+            gpui_component::init(cx);
+            sync_gpui_component_theme(&theme, cx);
+            let bounds =
+                WindowBounds::Windowed(gpui::Bounds::centered(None, size(px(1600.), px(960.)), cx));
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(bounds),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from(window_title.clone())),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                win_icon::apply_current_thread_window_icons();
-                window.activate_window();
-                let view = cx.new(|cx| {
-                    VoidCastStudioView::new(
-                        StudioLaunchConfig {
-                            theme,
-                            workspace: workspace.clone(),
-                            telemetry: telemetry.clone(),
-                            gpu,
-                            startup,
-                            locale,
-                            capture_path: capture_path.clone(),
-                        },
-                        window,
-                        cx,
-                    )
-                });
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        );
-    });
+                },
+                move |window, cx| {
+                    win_icon::apply_current_thread_window_icons();
+                    window.activate_window();
+                    let view = cx.new(|cx| {
+                        VoidCastStudioView::new(
+                            StudioLaunchConfig {
+                                theme,
+                                workspace: workspace.clone(),
+                                telemetry: telemetry.clone(),
+                                gpu,
+                                startup,
+                                locale,
+                                capture_path: capture_path.clone(),
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            );
+        });
 }
 
 #[cfg(test)]

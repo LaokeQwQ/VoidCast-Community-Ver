@@ -550,6 +550,150 @@ impl StudioPalette {
             Color::hex(0x57554e)
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Resolume Arena 7 Native Industrial Chrome Tokens
+    // -------------------------------------------------------------------------
+
+    /// Structural 2px splitters & 1px cell grid seams (`#0b0b0b`).
+    #[inline]
+    pub const fn arena_seam(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x0b0b0b)
+        } else {
+            Color::hex(0xc6c2b4)
+        }
+    }
+
+    /// Recessed slider tracks, empty clip slots, and monitor wells (`#131313`).
+    #[inline]
+    pub const fn arena_well(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x131313)
+        } else {
+            Color::hex(0xefede4)
+        }
+    }
+
+    /// Flush dock panel background — authentic Resolume charcoal (`#1e1e1e`).
+    #[inline]
+    pub const fn arena_panel(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x1e1e1e)
+        } else {
+            Color::hex(0xe8e5db)
+        }
+    }
+
+    /// Flat 20px dock panel title bar background (`#292929`).
+    #[inline]
+    pub const fn arena_header(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x292929)
+        } else {
+            Color::hex(0xddd9cd)
+        }
+    }
+
+    /// Top 22px native menu bar & matrix footer background (`#242424`).
+    #[inline]
+    pub const fn arena_menu_bar(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x242424)
+        } else {
+            Color::hex(0xe2dfd4)
+        }
+    }
+
+    /// Inactive clip cell bottom title strip (`#262626`).
+    #[inline]
+    pub const fn arena_clip_title(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x262626)
+        } else {
+            Color::hex(0xdad6ca)
+        }
+    }
+
+    /// Flat industrial control button background (`#2f2f2f`).
+    #[inline]
+    pub const fn arena_control(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x2f2f2f)
+        } else {
+            Color::hex(0xd5d1c4)
+        }
+    }
+
+    /// Hovered flat industrial control button (`#3c3c3c`).
+    #[inline]
+    pub const fn arena_control_hover(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x3c3c3c)
+        } else {
+            Color::hex(0xc9c4b6)
+        }
+    }
+
+    /// Iconic Resolume Arena seafoam-teal (`#2f9e8f`) for slider fills, active clips, toggles & playheads.
+    #[inline]
+    pub const fn arena_teal(&self) -> Color {
+        Color::hex(0x2f9e8f)
+    }
+
+    /// Bright leading edge & focus border (`#45c4b0`).
+    #[inline]
+    pub const fn arena_teal_bright(&self) -> Color {
+        Color::hex(0x45c4b0)
+    }
+
+    /// VoidCast signature subtle amber accent for Preview/Secondary highlight (`#d97757`).
+    #[inline]
+    pub const fn arena_amber(&self) -> Color {
+        self.primary
+    }
+
+    /// Broadcast red strictly for ON-AIR tally & CDJ ON-AIR flag (`#dc2626`).
+    #[inline]
+    pub const fn arena_red(&self) -> Color {
+        self.destructive
+    }
+
+    /// Crisp industrial primary label (`#dcdcdc`).
+    #[inline]
+    pub const fn arena_text(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0xdcdcdc)
+        } else {
+            self.foreground
+        }
+    }
+
+    /// Muted secondary label (`#8e8e8e`).
+    #[inline]
+    pub const fn arena_muted(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x8e8e8e)
+        } else {
+            self.muted_foreground
+        }
+    }
+
+    /// Dim tertiary label (`#5c5c5c`).
+    #[inline]
+    pub const fn arena_dim(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x5c5c5c)
+        } else {
+            Color::hex(0x828077)
+        }
+    }
+
+    /// Crisp dark text on `#2f9e8f` teal active clip title strip (`#0f0f0f`).
+    #[inline]
+    pub const fn arena_active_clip_text(&self) -> Color {
+        Color::hex(0x0f0f0f)
+    }
 }
 
 /// Subtle vertical linear gradient for panel headers (`#25252b -> #1c1c21`).
@@ -597,9 +741,8 @@ pub fn to_gpui_hsla(c: Color) -> gpui::Hsla {
     gpui::Hsla::from(to_gpui_rgb(c))
 }
 
-/// Synchronizes `gpui-component` global theme tokens with VoidCast's [`StudioTheme`]
-/// so `Resizable`, `TabBar`, `PopupMenu`, `Tooltip`, and `Scrollbar` share the
-/// exact 1px `#2e2e2a` Pro-Studio ShadCN chrome.
+/// Synchronizes `gpui-component` global theme tokens with VoidCast's Resolume Arena 7 [`StudioTheme`]
+/// so `Resizable`, `TabBar`, `PopupMenu`, `Tooltip`, and `Scrollbar` share flush `0px` industrial chrome.
 #[cfg(feature = "gpui-ui")]
 pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     let p = studio.palette;
@@ -609,42 +752,42 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     };
     let theme = gpui_component::Theme::global_mut(cx);
     theme.mode = mode;
-    theme.radius = gpui::px(studio.pro_control_radius_px());
-    theme.radius_lg = gpui::px(studio.pro_dock_radius_px());
+    theme.radius = gpui::px(1.0);
+    theme.radius_lg = gpui::px(0.0);
     theme.tile_radius = gpui::px(0.0);
     theme.shadow = false;
-    theme.colors.background = to_gpui_hsla(p.app_base());
-    theme.colors.border = to_gpui_hsla(p.hairline());
-    theme.colors.drag_border = to_gpui_hsla(p.preview);
-    theme.colors.popover = to_gpui_hsla(p.panel_header_bg());
-    theme.colors.popover_foreground = to_gpui_hsla(p.silver_primary());
-    theme.colors.foreground = to_gpui_hsla(p.silver_primary());
-    theme.colors.muted = to_gpui_hsla(p.panel_bg());
-    theme.colors.muted_foreground = to_gpui_hsla(p.steel_secondary());
-    theme.colors.primary = to_gpui_hsla(p.primary);
-    theme.colors.primary_foreground = to_gpui_hsla(p.primary_foreground);
-    theme.colors.primary_hover = to_gpui_hsla(p.primary);
-    theme.colors.primary_active = to_gpui_hsla(p.primary);
-    theme.colors.secondary = to_gpui_hsla(p.control_bg());
-    theme.colors.secondary_foreground = to_gpui_hsla(p.silver_primary());
-    theme.colors.secondary_hover = to_gpui_hsla(p.panel_specular());
-    theme.colors.secondary_active = to_gpui_hsla(p.panel_specular());
-    theme.colors.accent = to_gpui_hsla(p.control_bg());
-    theme.colors.accent_foreground = to_gpui_hsla(p.silver_primary());
-    theme.colors.tab_bar = to_gpui_hsla(p.panel_header_bg());
-    theme.colors.tab_bar_segmented = to_gpui_hsla(p.well_bg());
+    theme.colors.background = to_gpui_hsla(p.arena_panel());
+    theme.colors.border = to_gpui_hsla(p.arena_seam());
+    theme.colors.drag_border = to_gpui_hsla(p.arena_teal_bright());
+    theme.colors.popover = to_gpui_hsla(p.arena_header());
+    theme.colors.popover_foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.muted = to_gpui_hsla(p.arena_panel());
+    theme.colors.muted_foreground = to_gpui_hsla(p.arena_muted());
+    theme.colors.primary = to_gpui_hsla(p.arena_teal());
+    theme.colors.primary_foreground = to_gpui_hsla(p.arena_active_clip_text());
+    theme.colors.primary_hover = to_gpui_hsla(p.arena_teal_bright());
+    theme.colors.primary_active = to_gpui_hsla(p.arena_teal());
+    theme.colors.secondary = to_gpui_hsla(p.arena_control());
+    theme.colors.secondary_foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.secondary_hover = to_gpui_hsla(p.arena_control_hover());
+    theme.colors.secondary_active = to_gpui_hsla(p.arena_control_hover());
+    theme.colors.accent = to_gpui_hsla(p.arena_control());
+    theme.colors.accent_foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.tab_bar = to_gpui_hsla(p.arena_header());
+    theme.colors.tab_bar_segmented = to_gpui_hsla(p.arena_well());
     theme.colors.tab = gpui::transparent_black();
-    theme.colors.tab_foreground = to_gpui_hsla(p.steel_secondary());
-    theme.colors.tab_active = to_gpui_hsla(p.panel_bg());
-    theme.colors.tab_active_foreground = to_gpui_hsla(p.silver_primary());
-    theme.colors.input = to_gpui_hsla(p.well_bg());
-    theme.colors.caret = to_gpui_hsla(p.primary);
-    theme.colors.scrollbar = to_gpui_hsla(p.app_base());
-    theme.colors.scrollbar_thumb = to_gpui_hsla(p.hairline());
-    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.steel_secondary());
-    theme.colors.danger = to_gpui_hsla(p.destructive);
+    theme.colors.tab_foreground = to_gpui_hsla(p.arena_muted());
+    theme.colors.tab_active = to_gpui_hsla(p.arena_panel());
+    theme.colors.tab_active_foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.input = to_gpui_hsla(p.arena_well());
+    theme.colors.caret = to_gpui_hsla(p.arena_teal_bright());
+    theme.colors.scrollbar = to_gpui_hsla(p.arena_well());
+    theme.colors.scrollbar_thumb = to_gpui_hsla(p.arena_control());
+    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.arena_control_hover());
+    theme.colors.danger = to_gpui_hsla(p.arena_red());
     theme.colors.danger_foreground = to_gpui_hsla(p.destructive_foreground);
-    theme.colors.ring = to_gpui_hsla(p.preview);
+    theme.colors.ring = to_gpui_hsla(p.arena_teal_bright());
 }
 
 #[cfg(test)]

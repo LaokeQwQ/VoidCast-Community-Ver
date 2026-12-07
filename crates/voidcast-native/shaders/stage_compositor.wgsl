@@ -41,10 +41,34 @@ struct StageUniforms {
     // x = width, y = height, z = inv_width, w = inv_height
     resolution: vec4<f32>,
     layers: array<LayerUniform, 4>,
+    // 4-corner inverse projective homography rows:
+    // row0.xyz = row0, row0.w = warp_enabled (0/1)
+    warp_row0: vec4<f32>,
+    // row1.xyz = row1, row1.w = edge_blend gamma (default 2.2)
+    warp_row1: vec4<f32>,
+    // row2.xyz = row2, row2.w = reserved
+    warp_row2: vec4<f32>,
+    // x = left, y = right, z = top, w = bottom feather widths in [0..0.5]
+    warp_edge: vec4<f32>,
 }
 
 @group(0) @binding(0)
 var<uniform> u: StageUniforms;
+
+@group(0) @binding(1)
+var layer_tex_0: texture_2d<f32>;
+
+@group(0) @binding(2)
+var layer_tex_1: texture_2d<f32>;
+
+@group(0) @binding(3)
+var layer_tex_2: texture_2d<f32>;
+
+@group(0) @binding(4)
+var layer_tex_3: texture_2d<f32>;
+
+@group(0) @binding(5)
+var layer_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -1179,6 +1203,16 @@ fn apply_spatial_fx_uv(uv_in: vec2<f32>) -> vec2<f32> {
     return uv;
 }
 
+fn sample_layer_texture(idx: u32, luv: vec2<f32>) -> vec4<f32> {
+    let cuv = clamp(luv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    switch idx {
+        case 0u: { return textureSampleLevel(layer_tex_0, layer_sampler, cuv, 0.0); }
+        case 1u: { return textureSampleLevel(layer_tex_1, layer_sampler, cuv, 0.0); }
+        case 2u: { return textureSampleLevel(layer_tex_2, layer_sampler, cuv, 0.0); }
+        default: { return textureSampleLevel(layer_tex_3, layer_sampler, cuv, 0.0); }
+    }
+}
+
 fn eval_composite(uv_raw: vec2<f32>) -> vec3<f32> {
     let uv = apply_spatial_fx_uv(uv_raw);
     let t = u.time_fft.x;
@@ -1215,10 +1249,18 @@ fn eval_composite(uv_raw: vec2<f32>) -> vec3<f32> {
             continue;
         }
 
-        let layer_time = t + layer.xform_b.y * 4.0;
-        let seed = layer.xform_b.w;
-        let src = eval_shader(layer.flags_u.y, luv, layer_time, beat, low, mid, high, seed);
-        canvas = apply_blend(canvas, src, eff_alpha, layer.flags_u.z);
+        if (layer.flags_u.x == 2u) {
+            let texel = sample_layer_texture(i, luv);
+            let tex_alpha = eff_alpha * texel.a;
+            if (tex_alpha > 0.0001) {
+                canvas = apply_blend(canvas, texel.rgb, tex_alpha, layer.flags_u.z);
+            }
+        } else {
+            let layer_time = t + layer.xform_b.y * 4.0;
+            let seed = layer.xform_b.w;
+            let src = eval_shader(layer.flags_u.y, luv, layer_time, beat, low, mid, high, seed);
+            canvas = apply_blend(canvas, src, eff_alpha, layer.flags_u.z);
+        }
     }
 
     let t_mix = clamp(u.mix_ctrl.w, 0.0, 1.0);
@@ -1237,13 +1279,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    var col = eval_composite(in.uv);
+    var stage_uv = in.uv;
+    var edge_att = 1.0;
+
+    if (u.warp_row0.w > 0.5) {
+        let p = vec3<f32>(in.uv.x, in.uv.y, 1.0);
+        let w_u = dot(u.warp_row0.xyz, p);
+        let w_v = dot(u.warp_row1.xyz, p);
+        let w_w = dot(u.warp_row2.xyz, p);
+        if (w_w <= 1e-5) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        stage_uv = vec2<f32>(w_u / w_w, w_v / w_w);
+        if (stage_uv.x < 0.0 || stage_uv.x > 1.0 || stage_uv.y < 0.0 || stage_uv.y > 1.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let gamma = max(u.warp_row1.w, 0.1);
+        if (u.warp_edge.x > 0.0001) {
+            edge_att *= pow(smoothstep(0.0, u.warp_edge.x, stage_uv.x), gamma);
+        }
+        if (u.warp_edge.y > 0.0001) {
+            edge_att *= pow(smoothstep(0.0, u.warp_edge.y, 1.0 - stage_uv.x), gamma);
+        }
+        if (u.warp_edge.z > 0.0001) {
+            edge_att *= pow(smoothstep(0.0, u.warp_edge.z, stage_uv.y), gamma);
+        }
+        if (u.warp_edge.w > 0.0001) {
+            edge_att *= pow(smoothstep(0.0, u.warp_edge.w, 1.0 - stage_uv.y), gamma);
+        }
+    }
+
+    var col = eval_composite(stage_uv);
 
     if (u.flags.y == 0u) {
         if (u.fx_a.z > 0.5 && u.fx_a.w > 0.001) {
             let dx = u.fx_a.w * u.resolution.z;
-            let r_tap = eval_composite(in.uv + vec2<f32>(dx, 0.0)).r;
-            let b_tap = eval_composite(in.uv - vec2<f32>(dx, 0.0)).b;
+            let r_tap = eval_composite(stage_uv + vec2<f32>(dx, 0.0)).r;
+            let b_tap = eval_composite(stage_uv - vec2<f32>(dx, 0.0)).b;
             col = vec3<f32>(r_tap, col.g, b_tap);
         }
 
@@ -1261,7 +1334,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         if (u.fx_b.x > 0.5) {
-            let d = length(in.uv - vec2<f32>(0.5, 0.5)) * 1.41421356;
+            let d = length(stage_uv - vec2<f32>(0.5, 0.5)) * 1.41421356;
             let rad = clamp(u.fx_b.y, 0.1, 2.0);
             let vig = 1.0 - smoothstep(rad * 0.45, rad * 1.15, d);
             col *= clamp(vig, 0.0, 1.0);
@@ -1277,6 +1350,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    col = aces_tonemap(col) * clamp(u.mix_ctrl.y, 0.0, 1.0);
+    col = aces_tonemap(col) * clamp(u.mix_ctrl.y, 0.0, 1.0) * edge_att;
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
