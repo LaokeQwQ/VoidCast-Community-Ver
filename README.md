@@ -45,11 +45,11 @@ Captured directly from the live `1600×960` native GPU **`voidcast-studio`** FOH
 
 ![VoidCast Studio Animated Splash Screen](./assets/screenshots/voidcast-splash.png)
 
-### High-Density FOH VJ Authoring Cockpit (5×8 Matrix, Pro DJ Link / StageLinQ Booth, 8-Knob MIDI Dashboard)
+### High-Density FOH VJ Authoring Cockpit (4×8 16:9 Matrix, Pro DJ Link / StageLinQ Booth, Machined Rotary Encoders)
 
 ![VoidCast Studio Authoring Mode](./assets/screenshots/voidcast-studio-authoring.png)
 
-### Live FOH On-Air Performance Cockpit (Topology Locked, Live CDJ/StageLinQ Waveforms, T-Bar, Piano Strobe, Vertical Faders)
+### Live FOH On-Air Performance Cockpit (Topology Locked, 1px CDJ/StageLinQ Waveforms, Dual-Rail T-Bar, Machined Vertical Faders)
 
 ![VoidCast Studio On-Air Locked Mode](./assets/screenshots/voidcast-studio-onair.png)
 

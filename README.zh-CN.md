@@ -45,11 +45,11 @@ VoidCast 不把媒体解码、节点计算、控制界面和视频输出全塞�
 
 ![VoidCast Studio 启动开屏动画](./assets/screenshots/voidcast-splash.png)
 
-### 高密度 FOH VJ 编排驾驶舱（5×8 矩阵、Pro DJ Link / StageLinQ 波形监控、8 旋钮 MIDI Dashboard）
+### 高密度 FOH VJ 编排驾驶舱（4×8 标准 16:9 矩阵、Pro DJ Link / StageLinQ 高精度波形监控、实体刻度旋钮）
 
 ![VoidCast Studio 编排模式](./assets/screenshots/voidcast-studio-authoring.png)
 
-### 现场演出控台（On-Air Mode · 拓扑只读锁定 · 实时 DJ 台监控 · T-Bar / Piano 爆闪 / 竖向通道推子）
+### 现场演出控台（On-Air Mode · 拓扑只读锁定 · 高精度 DJ 台波形 · 金属 T-Bar / 实体推子帽 / Piano 爆闪）
 
 ![VoidCast Studio 演播锁定模式](./assets/screenshots/voidcast-studio-onair.png)
 

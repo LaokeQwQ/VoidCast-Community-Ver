@@ -348,95 +348,230 @@ impl StudioTheme {
 }
 
 impl StudioPalette {
-    /// Deep recessed obsidian well background for monitors, sliders, and meter housings.
+    /// Deep recessed well background (`#0b0b0d` in dark mode) for monitor surrounds,
+    /// fader grooves, and waveform tracks.
     #[inline]
     pub const fn well_bg(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x0b0b0a)
+            Color::hex(0x0b0b0d)
         } else {
-            Color::hex(0xf0eee6)
+            Color::hex(0xefede4)
         }
     }
 
-    /// Subtle darker recessed surface (`#10100f` in dark mode).
+    /// App base carbon surface (`#131316` in dark mode).
+    #[inline]
+    pub const fn app_base(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x131316)
+        } else {
+            Color::hex(0xf6f4ec)
+        }
+    }
+
+    /// Subtle darker recessed surface (`#101013` in dark mode).
     #[inline]
     pub const fn inset_bg(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x10100f)
+            Color::hex(0x101013)
         } else {
-            Color::hex(0xebe9df)
+            Color::hex(0xeae7dd)
         }
     }
 
-    /// Studio panel surface (`#1b1b19` in dark mode).
+    /// Studio panel body surface (`#1a1a1e` in dark mode).
     #[inline]
     pub const fn panel_bg(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x1b1b19)
+            Color::hex(0x1a1a1e)
         } else {
             self.card
         }
     }
 
-    /// Tactile control / strip header surface (`#232320` in dark mode).
+    /// Panel header bar surface (`#212126` in dark mode).
+    #[inline]
+    pub const fn panel_header_bg(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x212126)
+        } else {
+            Color::hex(0xe2dfd4)
+        }
+    }
+
+    /// Panel header top gradient stop (`#25252b` in dark mode).
+    #[inline]
+    pub const fn panel_header_top(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x25252b)
+        } else {
+            Color::hex(0xeae7dd)
+        }
+    }
+
+    /// Panel header bottom gradient stop (`#1c1c21` in dark mode).
+    #[inline]
+    pub const fn panel_header_bottom(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x1c1c21)
+        } else {
+            Color::hex(0xdcd9cd)
+        }
+    }
+
+    /// 1px top specular highlight for panel headers (`#2f2f37` in dark mode).
+    #[inline]
+    pub const fn panel_specular(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x2f2f37)
+        } else {
+            Color::hex(0xffffff)
+        }
+    }
+
+    /// 1px bottom seam below panel headers (`#0c0c0e` in dark mode).
+    #[inline]
+    pub const fn panel_seam(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x0c0c0e)
+        } else {
+            Color::hex(0xc9c5b7)
+        }
+    }
+
+    /// Tactile hardware keycap surface (`#28282f` in dark mode).
     #[inline]
     pub const fn control_bg(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x232320)
+            Color::hex(0x28282f)
         } else {
             Color::hex(0xdfdcd0)
         }
     }
 
-    /// Ultra-subtle 1px hairline separator (`#272724` in dark mode).
+    /// Tactile hardware keycap top gradient stop (`#2e2e36` in dark mode).
+    #[inline]
+    pub const fn keycap_top(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x2e2e36)
+        } else {
+            Color::hex(0xebe8de)
+        }
+    }
+
+    /// Tactile hardware keycap bottom gradient stop (`#222228` in dark mode).
+    #[inline]
+    pub const fn keycap_bottom(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x222228)
+        } else {
+            Color::hex(0xd7d3c6)
+        }
+    }
+
+    /// 1px top specular highlight for machined keycaps (`#3b3b45` in dark mode).
+    #[inline]
+    pub const fn keycap_highlight(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x3b3b45)
+        } else {
+            Color::hex(0xfaf8f2)
+        }
+    }
+
+    /// Crisp silver primary typography (`#e4e4e8` in dark mode).
+    #[inline]
+    pub const fn silver_primary(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0xe4e4e8)
+        } else {
+            self.foreground
+        }
+    }
+
+    /// Muted steel secondary typography (`#92929d` in dark mode).
+    #[inline]
+    pub const fn steel_secondary(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x92929d)
+        } else {
+            self.muted_foreground
+        }
+    }
+
+    /// Subtle tertiary steel typography (`#5a5a65` in dark mode).
+    #[inline]
+    pub const fn steel_tertiary(&self) -> Color {
+        if self.background.r < 0x40 {
+            Color::hex(0x5a5a65)
+        } else {
+            Color::hex(0x828077)
+        }
+    }
+
+    /// Subtle structural 1px hairline separator (`#2c2c33` in dark mode).
     #[inline]
     pub const fn hairline(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x272724)
+            Color::hex(0x2c2c33)
         } else {
             self.border
         }
     }
 
-    /// Layer 1 / Background category accent (`slate`).
+    /// Neutral steel slate accent (`#8d96a5` in dark mode).
     #[inline]
     pub const fn cat_slate(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0x94a3b8)
+            Color::hex(0x8d96a5)
         } else {
             Color::hex(0x475569)
         }
     }
 
-    /// Layer 2 / Light beams category accent (`cyan`).
+    /// Muted steel blue accent (`#6a9bcc`).
     #[inline]
     pub const fn cat_cyan(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x38bdf8)
-        } else {
-            Color::hex(0x0284c7)
-        }
+        self.preview
     }
 
-    /// Layer 3 / Audio reactive category accent (`amber`).
+    /// Muted warm terracotta accent (`#d97757`).
     #[inline]
     pub const fn cat_amber(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0xf59e0b)
-        } else {
-            Color::hex(0xd97706)
-        }
+        self.primary
     }
 
-    /// Layer 4 / Global FX category accent (`violet`).
+    /// Neutral graphite secondary accent (eliminates carnival purple).
     #[inline]
     pub const fn cat_violet(&self) -> Color {
         if self.background.r < 0x40 {
-            Color::hex(0xa78bfa)
+            Color::hex(0x92929d)
         } else {
-            Color::hex(0x7c3aed)
+            Color::hex(0x57554e)
         }
     }
+}
+
+/// Subtle vertical linear gradient for panel headers (`#25252b -> #1c1c21`).
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub fn panel_header_gradient(p: StudioPalette) -> gpui::Background {
+    gpui::linear_gradient(
+        180.0,
+        gpui::linear_color_stop(to_gpui_hsla(p.panel_header_top()), 0.0),
+        gpui::linear_color_stop(to_gpui_hsla(p.panel_header_bottom()), 1.0),
+    )
+}
+
+/// Subtle vertical linear gradient for machined hardware keycaps (`#2e2e36 -> #222228`).
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub fn keycap_gradient(p: StudioPalette) -> gpui::Background {
+    gpui::linear_gradient(
+        180.0,
+        gpui::linear_color_stop(to_gpui_hsla(p.keycap_top()), 0.0),
+        gpui::linear_color_stop(to_gpui_hsla(p.keycap_bottom()), 1.0),
+    )
 }
 
 /// Converts a [`Color`] to GPUI [`gpui::Hsla`] with custom alpha (`0.0..=1.0`).
@@ -478,35 +613,35 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     theme.radius_lg = gpui::px(studio.pro_dock_radius_px());
     theme.tile_radius = gpui::px(0.0);
     theme.shadow = false;
-    theme.colors.background = to_gpui_hsla(p.background);
-    theme.colors.border = to_gpui_hsla(p.border);
+    theme.colors.background = to_gpui_hsla(p.app_base());
+    theme.colors.border = to_gpui_hsla(p.hairline());
     theme.colors.drag_border = to_gpui_hsla(p.preview);
-    theme.colors.popover = to_gpui_hsla(p.popover);
-    theme.colors.popover_foreground = to_gpui_hsla(p.foreground);
-    theme.colors.foreground = to_gpui_hsla(p.foreground);
-    theme.colors.muted = to_gpui_hsla(p.card);
-    theme.colors.muted_foreground = to_gpui_hsla(p.muted_foreground);
+    theme.colors.popover = to_gpui_hsla(p.panel_header_bg());
+    theme.colors.popover_foreground = to_gpui_hsla(p.silver_primary());
+    theme.colors.foreground = to_gpui_hsla(p.silver_primary());
+    theme.colors.muted = to_gpui_hsla(p.panel_bg());
+    theme.colors.muted_foreground = to_gpui_hsla(p.steel_secondary());
     theme.colors.primary = to_gpui_hsla(p.primary);
     theme.colors.primary_foreground = to_gpui_hsla(p.primary_foreground);
     theme.colors.primary_hover = to_gpui_hsla(p.primary);
     theme.colors.primary_active = to_gpui_hsla(p.primary);
-    theme.colors.secondary = to_gpui_hsla(p.popover);
-    theme.colors.secondary_foreground = to_gpui_hsla(p.secondary_foreground);
-    theme.colors.secondary_hover = to_gpui_hsla(p.border);
-    theme.colors.secondary_active = to_gpui_hsla(p.border);
-    theme.colors.accent = to_gpui_hsla(p.popover);
-    theme.colors.accent_foreground = to_gpui_hsla(p.foreground);
-    theme.colors.tab_bar = to_gpui_hsla(p.card);
-    theme.colors.tab_bar_segmented = to_gpui_hsla(p.background);
+    theme.colors.secondary = to_gpui_hsla(p.control_bg());
+    theme.colors.secondary_foreground = to_gpui_hsla(p.silver_primary());
+    theme.colors.secondary_hover = to_gpui_hsla(p.panel_specular());
+    theme.colors.secondary_active = to_gpui_hsla(p.panel_specular());
+    theme.colors.accent = to_gpui_hsla(p.control_bg());
+    theme.colors.accent_foreground = to_gpui_hsla(p.silver_primary());
+    theme.colors.tab_bar = to_gpui_hsla(p.panel_header_bg());
+    theme.colors.tab_bar_segmented = to_gpui_hsla(p.well_bg());
     theme.colors.tab = gpui::transparent_black();
-    theme.colors.tab_foreground = to_gpui_hsla(p.muted_foreground);
-    theme.colors.tab_active = to_gpui_hsla(p.popover);
-    theme.colors.tab_active_foreground = to_gpui_hsla(p.foreground);
-    theme.colors.input = to_gpui_hsla(p.border);
-    theme.colors.caret = to_gpui_hsla(p.preview);
-    theme.colors.scrollbar = to_gpui_hsla(p.background);
-    theme.colors.scrollbar_thumb = to_gpui_hsla(p.border);
-    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.muted_foreground);
+    theme.colors.tab_foreground = to_gpui_hsla(p.steel_secondary());
+    theme.colors.tab_active = to_gpui_hsla(p.panel_bg());
+    theme.colors.tab_active_foreground = to_gpui_hsla(p.silver_primary());
+    theme.colors.input = to_gpui_hsla(p.well_bg());
+    theme.colors.caret = to_gpui_hsla(p.primary);
+    theme.colors.scrollbar = to_gpui_hsla(p.app_base());
+    theme.colors.scrollbar_thumb = to_gpui_hsla(p.hairline());
+    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.steel_secondary());
     theme.colors.danger = to_gpui_hsla(p.destructive);
     theme.colors.danger_foreground = to_gpui_hsla(p.destructive_foreground);
     theme.colors.ring = to_gpui_hsla(p.preview);

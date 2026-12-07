@@ -20,7 +20,7 @@ use voidcast_native::renderer::{
 
 use crate::telemetry::TelemetryBank;
 use crate::workspace::{
-    BlendMode, CrossfaderBus, EffectClipKind, ModSource, StudioWorkspace,
+    BlendMode, CrossfaderBus, EffectClipKind, ModSource, StudioWorkspace, STARTER_SLOT_LAYOUT,
 };
 
 pub const THUMB_WIDTH: u32 = 256;
@@ -115,6 +115,7 @@ pub struct GpuPreviewPipeline {
     pub splash_backdrop_image: Option<Arc<RenderImage>>,
     pub starter_thumbs: [Option<Arc<RenderImage>>; 12],
     pub fx_thumbs: [Option<Arc<RenderImage>>; 5],
+    pub matrix_thumbs: [[Option<Arc<RenderImage>>; 8]; 5],
     pending_drops: Vec<Arc<RenderImage>>,
     frame_counter: u64,
     pub last_render_ms: f32,
@@ -136,7 +137,8 @@ impl GpuPreviewPipeline {
             splash_backdrop_image: None,
             starter_thumbs: std::array::from_fn(|_| None),
             fx_thumbs: std::array::from_fn(|_| None),
-            pending_drops: Vec::with_capacity(32),
+            matrix_thumbs: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            pending_drops: Vec::with_capacity(64),
             frame_counter: 0,
             last_render_ms: 0.0,
         }
@@ -469,10 +471,11 @@ impl GpuPreviewPipeline {
             .preview_shader
             .map(shader_from_id)
             .unwrap_or(StarterShader::LiquidChrome);
-        let pvw_frame = self.renderer.render_thumbnail(
+        let pvw_frame = self.renderer.render_thumbnail_variant(
             pvw_shader,
-            time_sec,
+            time_sec + 1.45,
             ws.arena.beat_phase,
+            2.15,
             PREVIEW_WIDTH,
             PREVIEW_HEIGHT,
         );
@@ -489,6 +492,18 @@ impl GpuPreviewPipeline {
             for fx_idx in 0..5u8 {
                 self.update_fx_thumb(fx_idx, time_sec, ws.arena.beat_phase);
             }
+            for (slot_idx, &(layer, col, sh_id, fx_kind)) in STARTER_SLOT_LAYOUT.iter().enumerate() {
+                if usize::from(layer) < 5 && usize::from(col) < 8 && fx_kind.is_none() {
+                    self.update_matrix_thumb(
+                        usize::from(layer),
+                        usize::from(col),
+                        sh_id,
+                        slot_idx as u32,
+                        time_sec,
+                        ws.arena.beat_phase,
+                    );
+                }
+            }
         } else {
             let idx = (self.frame_counter % 12) as u8;
             self.update_thumb(idx, time_sec, ws.arena.beat_phase);
@@ -496,10 +511,65 @@ impl GpuPreviewPipeline {
                 let fx_idx = ((self.frame_counter / 3) % 5) as u8;
                 self.update_fx_thumb(fx_idx, time_sec, ws.arena.beat_phase);
             }
+            let slot_idx = (self.frame_counter as usize) % STARTER_SLOT_LAYOUT.len();
+            let (layer, col, sh_id, fx_kind) = STARTER_SLOT_LAYOUT[slot_idx];
+            if usize::from(layer) < 5 && usize::from(col) < 8 && fx_kind.is_none() {
+                self.update_matrix_thumb(
+                    usize::from(layer),
+                    usize::from(col),
+                    sh_id,
+                    slot_idx as u32,
+                    time_sec,
+                    ws.arena.beat_phase,
+                );
+            }
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    pub fn slot_thumb(
+        &self,
+        layer: usize,
+        col: usize,
+        shader_id: u8,
+        fx_kind: Option<EffectClipKind>,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(fx) = fx_kind {
+            return self.fx_thumbs[(fx as usize) % 5].clone();
+        }
+        if layer < 5 && col < 8 {
+            if let Some(img) = &self.matrix_thumbs[layer][col] {
+                return Some(img.clone());
+            }
+        }
+        self.starter_thumbs[usize::from(shader_id % 12)].clone()
+    }
+
+    fn update_matrix_thumb(
+        &mut self,
+        layer: usize,
+        col: usize,
+        shader_idx: u8,
+        variant_seed: u32,
+        time_sec: f32,
+        beat_phase: f32,
+    ) {
+        let seed_f = (variant_seed as f32) * 1.37 + 0.19;
+        let frame = self.renderer.render_thumbnail_variant(
+            shader_from_id(shader_idx),
+            time_sec,
+            beat_phase,
+            seed_f,
+            THUMB_WIDTH,
+            THUMB_HEIGHT,
+        );
+        if let Some(new_thumb) = bgra_frame_to_render_image(frame) {
+            if let Some(prev) = self.matrix_thumbs[layer][col].replace(new_thumb) {
+                self.pending_drops.push(prev);
+            }
+        }
     }
 
     fn update_thumb(&mut self, shader_idx: u8, time_sec: f32, beat_phase: f32) {

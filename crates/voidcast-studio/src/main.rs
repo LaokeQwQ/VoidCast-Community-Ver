@@ -7,6 +7,8 @@ pub mod gpui_app;
 #[cfg(feature = "gpui-ui")]
 pub mod gpu_preview;
 pub mod i18n;
+#[cfg(feature = "gpui-ui")]
+pub mod icons;
 pub mod preview;
 pub mod telemetry;
 pub mod theme;

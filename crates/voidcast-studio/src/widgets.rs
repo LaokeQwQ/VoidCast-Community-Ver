@@ -209,12 +209,12 @@ pub fn recessed_slider(
             .absolute()
             .size_full()
         })
-        // Translucent fill
+        // Translucent fill (restrained 0.24 opacity)
         .child(
             div()
                 .h_full()
                 .w(gpui::relative(norm))
-                .bg(to_gpui_hsla_alpha(fill, 0.36)),
+                .bg(to_gpui_hsla_alpha(fill, 0.24)),
         );
 
     if spec.bipolar {
@@ -225,7 +225,7 @@ pub fn recessed_slider(
                 .bottom(px(2.0))
                 .left(gpui::relative(0.5))
                 .w(px(1.0))
-                .bg(to_gpui_hsla_alpha(p.muted_foreground, 0.45)),
+                .bg(to_gpui_hsla_alpha(p.steel_tertiary(), 0.7)),
         );
     }
 
@@ -243,14 +243,14 @@ pub fn recessed_slider(
         );
     }
 
-    // Crisp 2px solid bright leading cap edge
+    // Crisp 1.5px bright leading edge
     track = track.child(
         div()
             .absolute()
             .top_0()
             .bottom_0()
-            .left(gpui::relative((norm - 0.008).clamp(0.0, 0.985)))
-            .w(px(2.0))
+            .left(gpui::relative((norm - 0.006).clamp(0.0, 0.99)))
+            .w(px(1.5))
             .bg(to_gpui_rgb(fill)),
     );
 
@@ -441,15 +441,15 @@ pub fn compact_inline_fader(
             div()
                 .h_full()
                 .w(gpui::relative(norm))
-                .bg(to_gpui_hsla_alpha(fill, 0.38)),
+                .bg(to_gpui_hsla_alpha(fill, 0.26)),
         )
         .child(
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(gpui::relative((norm - 0.015).clamp(0.0, 0.97)))
-                .w(px(2.0))
+                .left(gpui::relative((norm - 0.012).clamp(0.0, 0.98)))
+                .w(px(1.5))
                 .bg(to_gpui_rgb(fill)),
         )
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -512,9 +512,9 @@ pub fn stereo_vu_canvas(
             let seg_gap = 1.0;
             let seg_h = ((bar_h - seg_gap * (segments as f32 - 1.0)) / segments as f32).max(1.2);
 
-            let green_led = Color::hex(0x22c55e);
-            let amber_led = Color::hex(0xf59e0b);
-            let red_led = Color::hex(0xef4444);
+            let green_led = Color::hex(0x3f7d58);
+            let amber_led = Color::hex(0xc4823b);
+            let red_led = p.destructive;
 
             for (ch_idx, level) in [left_lvl, right_lvl].into_iter().enumerate() {
                 let bx = x0 + pad + (ch_idx as f32) * (bar_w + gap);
@@ -600,26 +600,55 @@ pub fn rotary_knob_widget(
 
     let dial = canvas(
         |_, _, _| {},
-        move |bounds, _, window, cx| {
+        move |bounds, _, window, _cx| {
             let w = px_f(bounds.size.width).max(28.0);
             let h = px_f(bounds.size.height).max(28.0);
             let center = point(
                 px(px_f(bounds.left()) + w * 0.5),
-                px(px_f(bounds.top()) + h * 0.5 + 1.0),
+                px(px_f(bounds.top()) + h * 0.5 + 1.5),
             );
-            let radius = (w.min(h) * 0.5 - 4.5).max(8.0);
+            let outer_r = (w.min(h) * 0.5 - 5.5).max(9.0);
+            let dial_r = (outer_r * 0.74).max(6.0);
 
-            // Outer track arc (270 deg: from 135° to 405°)
             let start_deg = 135.0_f32;
             let sweep_deg = 270.0_f32;
+
+            // 11 crisp outer radial calibration ticks around the 270° arc
+            for t_idx in 0..=10usize {
+                let frac = t_idx as f32 / 10.0;
+                let ang = (start_deg + frac * sweep_deg).to_radians();
+                let is_major = t_idx == 0 || t_idx == 5 || t_idx == 10;
+                let r_in = outer_r + 2.2;
+                let r_out = outer_r + if is_major { 5.2 } else { 3.8 };
+                let mut tick = PathBuilder::stroke(px(if is_major { 1.3 } else { 1.0 }));
+                tick.move_to(point(
+                    px(px_f(center.x) + r_in * ang.cos()),
+                    px(px_f(center.y) + r_in * ang.sin()),
+                ));
+                tick.line_to(point(
+                    px(px_f(center.x) + r_out * ang.cos()),
+                    px(px_f(center.y) + r_out * ang.sin()),
+                ));
+                if let Ok(path) = tick.build() {
+                    window.paint_path(
+                        path,
+                        to_gpui_hsla_alpha(
+                            if is_major { p.steel_secondary() } else { p.steel_tertiary() },
+                            if is_major { 0.85 } else { 0.65 },
+                        ),
+                    );
+                }
+            }
+
+            // Thin 2px dark track arc
             let steps_bg = 24usize;
-            let mut bg_arc = PathBuilder::stroke(px(2.5));
+            let mut bg_arc = PathBuilder::stroke(px(2.0));
             for i in 0..=steps_bg {
                 let t = i as f32 / steps_bg as f32;
                 let ang = (start_deg + t * sweep_deg).to_radians();
                 let pt = point(
-                    px(px_f(center.x) + radius * ang.cos()),
-                    px(px_f(center.y) + radius * ang.sin()),
+                    px(px_f(center.x) + outer_r * ang.cos()),
+                    px(px_f(center.y) + outer_r * ang.sin()),
                 );
                 if i == 0 {
                     bg_arc.move_to(pt);
@@ -633,14 +662,14 @@ pub fn rotary_knob_widget(
 
             // Optional outer modulation ghost arc
             if has_mod && mod_pos > 0.01 {
-                let mut mod_arc = PathBuilder::stroke(px(1.5));
+                let mut mod_arc = PathBuilder::stroke(px(1.2));
                 let m_steps = ((mod_pos * 24.0).ceil() as usize).max(2);
                 for i in 0..=m_steps {
                     let t = (i as f32 / m_steps as f32) * mod_pos;
                     let ang = (start_deg + t * sweep_deg).to_radians();
                     let pt = point(
-                        px(px_f(center.x) + (radius + 2.5) * ang.cos()),
-                        px(px_f(center.y) + (radius + 2.5) * ang.sin()),
+                        px(px_f(center.x) + (outer_r + 1.8) * ang.cos()),
+                        px(px_f(center.y) + (outer_r + 1.8) * ang.sin()),
                     );
                     if i == 0 {
                         mod_arc.move_to(pt);
@@ -649,20 +678,20 @@ pub fn rotary_knob_widget(
                     }
                 }
                 if let Ok(path) = mod_arc.build() {
-                    window.paint_path(path, to_gpui_hsla_alpha(p.preview, 0.7));
+                    window.paint_path(path, to_gpui_hsla_alpha(p.preview, 0.55));
                 }
             }
 
-            // Active colored value arc
+            // Active luminous value arc (warm terracotta / muted steel blue)
             if val > 0.01 {
-                let mut val_arc = PathBuilder::stroke(px(2.8));
+                let mut val_arc = PathBuilder::stroke(px(2.2));
                 let v_steps = ((val * 24.0).ceil() as usize).max(2);
                 for i in 0..=v_steps {
                     let t = (i as f32 / v_steps as f32) * val;
                     let ang = (start_deg + t * sweep_deg).to_radians();
                     let pt = point(
-                        px(px_f(center.x) + radius * ang.cos()),
-                        px(px_f(center.y) + radius * ang.sin()),
+                        px(px_f(center.x) + outer_r * ang.cos()),
+                        px(px_f(center.y) + outer_r * ang.sin()),
                     );
                     if i == 0 {
                         val_arc.move_to(pt);
@@ -675,44 +704,79 @@ pub fn rotary_knob_widget(
                 }
             }
 
-            // Short outer radial tick cap (0.76*r .. 1.04*r) so it NEVER crosses the center readout
+            // Matte dark circular dial body (#25252b) + recessed shadow ring
+            let mut body_poly = PathBuilder::fill();
+            let segs = 28usize;
+            let mut pts = Vec::with_capacity(segs);
+            for i in 0..segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                pts.push(point(
+                    px(px_f(center.x) + dial_r * a.cos()),
+                    px(px_f(center.y) + dial_r * a.sin()),
+                ));
+            }
+            body_poly.add_polygon(&pts, true);
+            if let Ok(path) = body_poly.build() {
+                window.paint_path(path, to_gpui_hsla(Color::hex(0x25252b)));
+            }
+
+            // Dark machined dial perimeter ring
+            let mut rim_ring = PathBuilder::stroke(px(1.0));
+            for i in 0..=segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let pt = point(
+                    px(px_f(center.x) + dial_r * a.cos()),
+                    px(px_f(center.y) + dial_r * a.sin()),
+                );
+                if i == 0 {
+                    rim_ring.move_to(pt);
+                } else {
+                    rim_ring.line_to(pt);
+                }
+            }
+            if let Ok(path) = rim_ring.build() {
+                window.paint_path(path, to_gpui_hsla(Color::hex(0x0f0f13)));
+            }
+
+            // Subtle top specular rim arc highlight (#3d3d46) across upper edge (205°..335°)
+            let mut top_rim = PathBuilder::stroke(px(1.1));
+            for i in 0..=12usize {
+                let a = (205.0_f32 + (i as f32 / 12.0) * 130.0).to_radians();
+                let pt = point(
+                    px(px_f(center.x) + (dial_r - 0.8) * a.cos()),
+                    px(px_f(center.y) + (dial_r - 0.8) * a.sin()),
+                );
+                if i == 0 {
+                    top_rim.move_to(pt);
+                } else {
+                    top_rim.line_to(pt);
+                }
+            }
+            if let Ok(path) = top_rim.build() {
+                window.paint_path(path, to_gpui_hsla(Color::hex(0x3d3d46)));
+            }
+
+            // Crisp 2px radial pointer notch inside the dial
             let cur_ang = (start_deg + val * sweep_deg).to_radians();
             let mut needle = PathBuilder::stroke(px(2.0));
             needle.move_to(point(
-                px(px_f(center.x) + (radius * 0.76) * cur_ang.cos()),
-                px(px_f(center.y) + (radius * 0.76) * cur_ang.sin()),
+                px(px_f(center.x) + (dial_r * 0.25) * cur_ang.cos()),
+                px(px_f(center.y) + (dial_r * 0.25) * cur_ang.sin()),
             ));
             needle.line_to(point(
-                px(px_f(center.x) + (radius * 1.05) * cur_ang.cos()),
-                px(px_f(center.y) + (radius * 1.05) * cur_ang.sin()),
+                px(px_f(center.x) + (dial_r * 0.90) * cur_ang.cos()),
+                px(px_f(center.y) + (dial_r * 0.90) * cur_ang.sin()),
             ));
             if let Ok(path) = needle.build() {
-                window.paint_path(path, to_gpui_hsla(p.foreground));
+                window.paint_path(
+                    path,
+                    to_gpui_hsla(if val > 0.01 { p.silver_primary() } else { p.steel_secondary() }),
+                );
             }
-
-            // Center numeric value readout cleanly inside the open inner circle
-            let pct: SharedString = format!("{:.0}", val * 100.0).into();
-            let run = gpui::TextRun {
-                len: pct.len(),
-                font: gpui::font("JetBrains Mono"),
-                color: to_gpui_hsla(p.foreground),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(pct, px(9.5), &[run], None);
-            let _ = shaped.paint(
-                point(
-                    px(px_f(center.x) - px_f(shaped.width) * 0.5),
-                    px(px_f(center.y) - 6.0),
-                ),
-                px(11.0),
-                window,
-                cx,
-            );
         },
     );
 
+    let pct_str: SharedString = format!("{:.0}%", val * 100.0).into();
     let mut box_el = div()
         .id(SharedString::from(format!("knob-{elem_id}")))
         .relative()
@@ -723,9 +787,9 @@ pub fn rotary_knob_widget(
         .bg(to_gpui_rgb(p.well_bg()))
         .border_1()
         .border_color(to_gpui_rgb(p.hairline()))
-        .rounded(px(2.0))
-        .px(px(3.0))
-        .py(px(2.0))
+        .rounded(px(2.5))
+        .px(px(4.0))
+        .py(px(2.5))
         .cursor_ns_resize()
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
@@ -747,16 +811,31 @@ pub fn rotary_knob_widget(
                 on_change_drag(n, window, cx);
             }
         })
-        .child(dial.w_full().flex_1().min_h(px(28.0)))
+        .child(dial.w_full().flex_1().min_h(px(30.0)))
         .child(
-            div()
+            h_flex()
                 .w_full()
-                .text_center()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_gpui_rgb(p.secondary_foreground))
-                .truncate()
-                .child(label),
+                .justify_between()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgb(p.steel_secondary()))
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgb(p.silver_primary()))
+                        .child(pct_str),
+                ),
         );
 
     if show_midi_badge {
@@ -765,9 +844,12 @@ pub fn rotary_knob_widget(
                 .absolute()
                 .top(px(1.5))
                 .right(px(2.5))
-                .text_size(px(8.0))
+                .px(px(2.5))
+                .rounded(px(1.5))
+                .bg(to_gpui_hsla_alpha(p.panel_header_bg(), 0.92))
+                .text_size(px(7.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(to_gpui_rgb(p.cat_cyan()))
+                .text_color(to_gpui_rgb(p.preview))
                 .child(cc_tag),
         );
     }
@@ -784,7 +866,10 @@ pub struct VerticalFaderSpec<'a> {
     pub is_tbar: bool,
 }
 
-/// Interactive Hardware Vertical Channel Fader / T-Bar Crossfader.
+/// Interactive Machined Broadcast Vertical Channel Fader / Twin-Rail T-Bar Crossfader.
+/// Renders flanking calibrated scale ticks, a narrow 5px recessed #08080a groove with thin
+/// internal meter line, and a multi-band machined metallic fader cap with drop shadow and
+/// crisp 1.5px center index line (ZERO giant solid brown blocks).
 pub fn vertical_fader_widget(
     spec: VerticalFaderSpec<'_>,
     p: StudioPalette,
@@ -804,15 +889,13 @@ pub fn vertical_fader_widget(
     let on_reset_right = Rc::clone(&on_reset);
     let on_change_drag = Rc::clone(&on_change);
 
-    let handle_top_pct = (1.0 - norm).clamp(0.0, 0.92);
-
     div()
         .id(SharedString::from(format!("vfader-{elem_id}")))
         .relative()
         .w_full()
         .flex_1()
-        .min_h(px(72.0))
-        .bg(to_gpui_rgb(p.well_bg()))
+        .min_h(px(76.0))
+        .bg(to_gpui_rgb(p.app_base()))
         .border_1()
         .border_color(to_gpui_rgb(p.hairline()))
         .rounded(px(2.0))
@@ -822,51 +905,175 @@ pub fn vertical_fader_widget(
             let bounds_cell = Rc::clone(&track_bounds);
             canvas(
                 move |bounds, _, _| bounds_cell.set(bounds),
-                move |bounds, _, window, _| {
+                move |bounds, _, window, cx| {
                     let x0 = px_f(bounds.left());
                     let y0 = px_f(bounds.top());
-                    let w = px_f(bounds.size.width).max(12.0);
-                    let h = px_f(bounds.size.height).max(40.0);
+                    let w = px_f(bounds.size.width).max(20.0);
+                    let h = px_f(bounds.size.height).max(48.0);
+                    let mid_x = x0 + w * 0.5;
 
-                    // Fine horizontal calibration ticks
-                    for step in 1..8usize {
-                        let ty = y0 + h * (step as f32 / 8.0);
-                        let tick_w = if step == 4 { w * 0.65 } else { w * 0.3 };
+                    let cap_h = if is_tbar { 18.0 } else { 14.0 };
+                    let cap_w = if is_tbar {
+                        (w - 6.0).clamp(36.0, 56.0)
+                    } else {
+                        (w - 10.0).clamp(22.0, 28.0)
+                    };
+                    let pad_y = cap_h * 0.5 + 4.0;
+                    let travel = (h - pad_y * 2.0).max(16.0);
+                    let groove_top = pad_y;
+                    let groove_bot = y0 + h - pad_y;
+                    let groove_h = travel;
+
+                    // Flanking fine printed calibration scale ticks (0, 25, 50, 75, 100 + minors)
+                    for step in 0..=10usize {
+                        let frac = step as f32 / 10.0;
+                        let ty = y0 + groove_top + frac * groove_h;
+                        let is_major = step == 0 || step == 5 || step == 10;
+                        let tick_len = if is_major { 6.0 } else { 3.5 };
+                        let tick_col = to_gpui_hsla_alpha(
+                            if is_major { p.steel_secondary() } else { p.steel_tertiary() },
+                            if is_major { 0.72 } else { 0.45 },
+                        );
+                        let spread = if is_tbar { 12.0 } else { 6.5 };
                         window.paint_quad(gpui::fill(
-                            Bounds::new(point(px(x0 + 2.0), px(ty)), size(px(tick_w), px(1.0))),
-                            to_gpui_hsla_alpha(p.muted_foreground, 0.3),
+                            Bounds::new(point(px(mid_x - spread - tick_len), px(ty)), size(px(tick_len), px(1.0))),
+                            tick_col,
+                        ));
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(px(mid_x + spread), px(ty)), size(px(tick_len), px(1.0))),
+                            tick_col,
                         ));
                     }
 
-                    // Active translucent column fill
-                    let fill_h = norm * h;
-                    let fill_y = y0 + h - fill_h;
+                    if is_tbar {
+                        // Twin slim vertical guide rails for Broadcast T-Bar
+                        for offset in [-7.5_f32, 4.5_f32] {
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(px(mid_x + offset), px(y0 + groove_top)),
+                                    size(px(3.5), px(groove_h)),
+                                ),
+                                px(1.0),
+                                to_gpui_hsla(Color::hex(0x08080a)),
+                                px(1.0),
+                                to_gpui_hsla(Color::hex(0x282830)),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                        // Subtle center travel meter line between rails
+                        let active_h = norm * groove_h;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(px(mid_x - 1.0), px(groove_bot - active_h)),
+                                size(px(2.0), px(active_h)),
+                            ),
+                            to_gpui_hsla_alpha(fill_color, 0.7),
+                        ));
+                    } else {
+                        // Narrow 5px deeply recessed #08080a fader groove
+                        window.paint_quad(gpui::quad(
+                            Bounds::new(
+                                point(px(mid_x - 2.5), px(y0 + groove_top)),
+                                size(px(5.0), px(groove_h)),
+                            ),
+                            px(1.5),
+                            to_gpui_hsla(Color::hex(0x08080a)),
+                            px(1.0),
+                            to_gpui_hsla(Color::hex(0x23232a)),
+                            BorderStyle::Solid,
+                        ));
+
+                        // Subtle thin active meter inside groove
+                        let active_h = (norm * groove_h).max(0.0);
+                        if active_h > 1.0 {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(px(mid_x - 1.25), px(groove_bot - active_h)),
+                                    size(px(2.5), px(active_h)),
+                                ),
+                                to_gpui_hsla_alpha(fill_color, 0.72),
+                            ));
+                        }
+                    }
+
+                    // Precision machined metallic fader cap centered at norm
+                    let cap_cy = y0 + groove_top + (1.0 - norm) * groove_h;
+                    let cap_x = mid_x - cap_w * 0.5;
+                    let cap_y = cap_cy - cap_h * 0.5;
+
+                    // Drop shadow beneath machined cap
                     window.paint_quad(gpui::fill(
-                        Bounds::new(point(px(x0 + 1.0), px(fill_y)), size(px(w - 2.0), px(fill_h))),
-                        to_gpui_hsla_alpha(fill_color, 0.34),
+                        Bounds::new(
+                            point(px(cap_x + 0.5), px(cap_y + 2.5)),
+                            size(px(cap_w), px(cap_h)),
+                        ),
+                        to_gpui_hsla_alpha(Color::hex(0x000000), 0.65),
                     ));
+
+                    // Outer dark bezel
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(point(px(cap_x), px(cap_y)), size(px(cap_w), px(cap_h))),
+                        px(2.0),
+                        to_gpui_hsla(Color::hex(0x282830)),
+                        px(1.0),
+                        to_gpui_hsla(Color::hex(0x101014)),
+                        BorderStyle::Solid,
+                    ));
+
+                    // Top specular edge highlight (#52525c)
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(cap_x + 1.0), px(cap_y + 1.0)), size(px(cap_w - 2.0), px(1.5))),
+                        to_gpui_hsla(Color::hex(0x52525c)),
+                    ));
+                    // Upper metallic chamfer (#34343d)
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(cap_x + 1.0), px(cap_y + 2.5)), size(px(cap_w - 2.0), px(cap_h * 0.24))),
+                        to_gpui_hsla(Color::hex(0x36363f)),
+                    ));
+                    // Recessed center grip band (#1c1c22)
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cap_x + 1.0), px(cap_cy - 2.5)),
+                            size(px(cap_w - 2.0), px(5.0)),
+                        ),
+                        to_gpui_hsla(Color::hex(0x1b1b21)),
+                    ));
+                    // Lower shadow chamfer (#222229)
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cap_x + 1.0), px(cap_cy + 2.5)),
+                            size(px(cap_w - 2.0), px((cap_h * 0.24).max(2.0))),
+                        ),
+                        to_gpui_hsla(Color::hex(0x24242c)),
+                    ));
+                    // Bottom edge shadow (#0a0a0c)
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cap_x + 1.0), px(cap_y + cap_h - 2.0)),
+                            size(px(cap_w - 2.0), px(1.2)),
+                        ),
+                        to_gpui_hsla(Color::hex(0x0a0a0c)),
+                    ));
+
+                    // Crisp 1.5px white / terracotta center index line across machined cap
+                    let index_col = if is_tbar || fill_color == p.primary {
+                        p.primary
+                    } else {
+                        p.silver_primary()
+                    };
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cap_x + 2.0), px(cap_cy - 0.75)),
+                            size(px(cap_w - 4.0), px(1.5)),
+                        ),
+                        to_gpui_hsla(index_col),
+                    ));
+                    let _ = cx;
                 },
             )
             .absolute()
             .size_full()
         })
-        // Machined fader cap handle with center hairline notch
-        .child(
-            div()
-                .absolute()
-                .left(px(1.5))
-                .right(px(1.5))
-                .top(gpui::relative(handle_top_pct))
-                .h(px(if is_tbar { 12.0 } else { 9.0 }))
-                .bg(to_gpui_rgb(p.control_bg()))
-                .border_1()
-                .border_color(to_gpui_rgb(fill_color))
-                .rounded(px(1.5))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().w_full().h(px(1.5)).bg(to_gpui_rgb(p.foreground))),
-        )
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             let b = bounds_for_down.get();
             let bh = px_f(b.size.height);
@@ -892,8 +1099,9 @@ pub fn vertical_fader_widget(
         })
 }
 
-/// Hardware 4x MSAA `gpui::canvas` 3-Band RGB DJ Waveform (`Low=Blue, Mid=Amber, High=White`)
-/// with 4-beat phrase grid, Hot Cues (`A/B/C/D`), and moving center playhead needle.
+/// High-Definition `1.3px`-Stride CDJ-3000 / ShowKontrol 3-Band RGB Waveform
+/// (`#214e8a` sub-bass, `#b86e35` midrange, `#d8dee9` transient peaks)
+/// with fine beatgrid, crimson downbeats, Hot-Cue triangles, and razor-thin playhead needle.
 pub fn cdj_waveform_canvas(
     deck: &DjDeckStatus,
     beat_phase: f32,
@@ -901,7 +1109,7 @@ pub fn cdj_waveform_canvas(
 ) -> gpui::Canvas<()> {
     let playhead = deck.playhead_norm.clamp(0.0, 1.0);
     let cues = deck.hot_cues;
-    let seed = f32::from(deck.deck_id) * 1.37;
+    let seed = f32::from(deck.deck_id) * 1.73;
     let is_playing = deck.playing;
 
     canvas(
@@ -909,94 +1117,109 @@ pub fn cdj_waveform_canvas(
         move |bounds, _, window, _| {
             let x0 = px_f(bounds.left());
             let y0 = px_f(bounds.top());
-            let w = px_f(bounds.size.width).max(60.0);
-            let h = px_f(bounds.size.height).max(20.0);
+            let w = px_f(bounds.size.width).max(80.0);
+            let h = px_f(bounds.size.height).max(22.0);
             let mid_y = y0 + h * 0.56;
 
-            // Deep obsidian waveform well
+            // Deep #09090b obsidian waveform well
             window.paint_quad(gpui::quad(
                 bounds,
                 px(2.0),
-                to_gpui_hsla(p.well_bg()),
+                to_gpui_hsla(Color::hex(0x09090b)),
                 px(1.0),
                 to_gpui_hsla(p.hairline()),
                 BorderStyle::Solid,
             ));
 
-            // 4-beat bar grid ticks
-            let scroll = playhead * 16.0 + if is_playing { beat_phase * 0.25 } else { 0.0 };
-            for i in 0..16usize {
-                let gx = x0 + (((i as f32) - scroll.fract()) / 16.0) * w;
+            // Center zero axis hairline
+            window.paint_quad(gpui::fill(
+                Bounds::new(point(px(x0 + 2.0), px(mid_y)), size(px(w - 4.0), px(1.0))),
+                to_gpui_hsla_alpha(p.steel_tertiary(), 0.25),
+            ));
+
+            // Subtle vertical beatgrid every beat + crimson 1px downbeat bar markers every 4 beats
+            let scroll = playhead * 32.0 + if is_playing { beat_phase * 0.25 } else { 0.0 };
+            for i in 0..32usize {
+                let gx = x0 + (((i as f32) - scroll.fract()) / 32.0) * w;
                 if gx > x0 + 2.0 && gx < x0 + w - 2.0 {
                     let is_downbeat = i % 4 == 0;
                     window.paint_quad(gpui::fill(
                         Bounds::new(point(px(gx), px(y0 + 1.0)), size(px(1.0), px(h - 2.0))),
                         to_gpui_hsla_alpha(
-                            if is_downbeat { p.destructive } else { p.muted_foreground },
-                            if is_downbeat { 0.45 } else { 0.16 },
+                            if is_downbeat { p.destructive } else { p.silver_primary() },
+                            if is_downbeat { 0.45 } else { 0.08 },
                         ),
                     ));
                 }
             }
 
-            // 3-Band RGB spectral bars
-            let cols = ((w / 3.0) as usize).clamp(24, 96);
-            let col_w = (w - 4.0) / cols as f32;
-            let low_col = Color::hex(0x2563eb);
-            let mid_col = Color::hex(0xf59e0b);
-            let high_col = Color::hex(0xf8fafc);
+            // 180+ razor-sharp 1.3px-wide 3-band spectral bars
+            let cols = ((w / 2.0) as usize).clamp(120, 240);
+            let col_step = (w - 4.0) / cols as f32;
+            let bar_w = (col_step * 0.72).clamp(1.0, 1.5);
+            let low_col = Color::hex(0x214e8a);
+            let mid_col = Color::hex(0xb86e35);
+            let high_col = Color::hex(0xd8dee9);
 
             for c in 0..cols {
-                let u = c as f32 / cols as f32 + playhead * 0.5;
-                let bass = ((u * 23.0 + seed).sin() * 0.5 + 0.5)
-                    * (0.55 + 0.45 * (u * 7.0 + seed).cos());
-                let mid = ((u * 41.0 + seed * 1.7).cos() * 0.5 + 0.5) * 0.72;
-                let high = ((u * 89.0 + seed * 2.3).sin().abs()) * 0.42;
+                let u = c as f32 / cols as f32 + playhead * 0.45;
+                // Realistic musical phrase macro-envelope + punchy kicks + off-beat transients
+                let phrase_env = (0.45 + 0.55 * (u * 5.2 + seed).sin().abs())
+                    * (0.72 + 0.28 * (u * 13.0 + seed).cos());
+                let kick = ((u * 48.0 + seed).cos().powi(6)).abs();
+                let snare_hat = ((u * 96.0 + seed * 1.9).sin().powi(4)).abs();
+                let micro_tex = ((u * 173.0 + seed * 2.7).sin() * 0.5 + 0.5).powf(0.8);
 
-                let bx = x0 + 2.0 + (c as f32) * col_w;
-                let bw = (col_w - 0.7).max(1.2);
-                let max_amp = h * 0.40;
+                let bass = (phrase_env * (0.45 + 0.55 * kick)).clamp(0.10, 1.0);
+                let mid = (phrase_env * (0.35 + 0.45 * micro_tex)).clamp(0.08, 0.92);
+                let high = (phrase_env * (0.20 + 0.65 * snare_hat * micro_tex)).clamp(0.04, 0.85);
 
-                let low_h = (bass * max_amp).max(2.0);
-                let mid_h = (mid * max_amp * 0.78).max(1.5);
-                let high_h = (high * max_amp * 0.52).max(1.0);
+                let bx = x0 + 2.0 + (c as f32) * col_step;
+                let max_up = h * 0.44;
+                let max_dn = h * 0.36;
+
+                let low_up = (bass * max_up).max(1.5);
+                let low_dn = (bass * max_dn).max(1.5);
+                let mid_up = (mid * max_up * 0.78).max(1.2);
+                let mid_dn = (mid * max_dn * 0.74).max(1.2);
+                let high_up = (high * max_up * 0.52).max(1.0);
+                let high_dn = (high * max_dn * 0.48).max(1.0);
 
                 window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(bx), px(mid_y - low_h)), size(px(bw), px(low_h * 1.85))),
-                    to_gpui_hsla_alpha(low_col, 0.85),
+                    Bounds::new(point(px(bx), px(mid_y - low_up)), size(px(bar_w), px(low_up + low_dn))),
+                    to_gpui_hsla_alpha(low_col, 0.90),
                 ));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(bx), px(mid_y - mid_h)), size(px(bw), px(mid_h * 1.6))),
-                    to_gpui_hsla_alpha(mid_col, 0.82),
+                    Bounds::new(point(px(bx), px(mid_y - mid_up)), size(px(bar_w), px(mid_up + mid_dn))),
+                    to_gpui_hsla_alpha(mid_col, 0.84),
                 ));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(bx), px(mid_y - high_h)), size(px(bw), px(high_h * 1.4))),
-                    to_gpui_hsla_alpha(high_col, 0.75),
+                    Bounds::new(point(px(bx), px(mid_y - high_up)), size(px(bar_w), px(high_up + high_dn))),
+                    to_gpui_hsla_alpha(high_col, 0.76),
                 ));
             }
 
-            // Hot Cue flags along top edge
-            let cue_colors = [
-                Color::hex(0x22c55e),
-                Color::hex(0xf59e0b),
-                Color::hex(0x38bdf8),
-                Color::hex(0xa78bfa),
-            ];
+            // Tiny triangular Hot-Cue markers along top edge
+            let cue_colors = [p.primary, p.preview, p.silver_primary(), p.steel_secondary()];
             for (idx, cue) in cues.into_iter().enumerate() {
                 if cue > 0.01 {
                     let cx_pos = x0 + (cue * 0.85 + 0.08) * w;
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(point(px(cx_pos), px(y0 + 1.0)), size(px(4.0), px(4.0))),
-                        to_gpui_hsla(cue_colors[idx % 4]),
-                    ));
+                    let mut tri = PathBuilder::fill();
+                    tri.move_to(point(px(cx_pos - 3.0), px(y0 + 1.0)));
+                    tri.line_to(point(px(cx_pos + 3.0), px(y0 + 1.0)));
+                    tri.line_to(point(px(cx_pos), px(y0 + 5.5)));
+                    tri.close();
+                    if let Ok(path) = tri.build() {
+                        window.paint_path(path, to_gpui_hsla(cue_colors[idx % 4]));
+                    }
                 }
             }
 
-            // Center crisp white playhead needle
-            let needle_x = x0 + w * 0.38;
+            // Razor-thin 1.5px white playhead needle
+            let needle_x = x0 + w * 0.36;
             window.paint_quad(gpui::fill(
                 Bounds::new(point(px(needle_x), px(y0 + 1.0)), size(px(1.5), px(h - 2.0))),
-                to_gpui_hsla(p.foreground),
+                to_gpui_hsla(p.silver_primary()),
             ));
         },
     )
@@ -1069,7 +1292,7 @@ pub fn node_graph_canvas(
                     let c2 = point(px(px_f(p_in.x) - dx), p_in.y);
 
                     let wire_color = if a.kind == GraphNodeKind::Chop {
-                        p.signal_ok
+                        p.steel_secondary()
                     } else {
                         p.preview
                     };
@@ -1096,7 +1319,7 @@ pub fn node_graph_canvas(
                 let is_sel = selected == Some(node.id);
                 let accent = match node.kind {
                     GraphNodeKind::Top => p.preview,
-                    GraphNodeKind::Chop => p.signal_ok,
+                    GraphNodeKind::Chop => p.steel_secondary(),
                     GraphNodeKind::Compute | GraphNodeKind::Output => p.primary,
                 };
                 window.paint_quad(gpui::quad(
@@ -1310,26 +1533,26 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 to_gpui_hsla_alpha(p.control_bg(), 0.55),
             ));
 
-            // Procedural audio waveform inside trim region
-            let bars = 48usize;
-            let bar_w = ((w - 4.0) / bars as f32).max(1.5);
+            // Procedural audio waveform inside trim region (96 crisp high-res bars)
+            let bars = 96usize;
+            let bar_w = ((w - 4.0) / bars as f32).max(1.2);
             let mid_y = y0 + h * 0.54;
             for i in 0..bars {
                 let u = i as f32 / bars as f32;
                 let in_range = u >= in_n && u <= out_n;
-                let amp = ((u * 29.0).sin().abs() * 0.65 + (u * 11.0).cos().abs() * 0.35)
-                    .clamp(0.12, 1.0);
+                let amp = ((u * 43.0).sin().abs() * 0.55 + (u * 17.0).cos().abs() * 0.45)
+                    .clamp(0.10, 1.0);
                 let bh = amp * (h * 0.66);
                 let bx = x0 + 2.0 + u * (w - 4.0);
                 let col = if u <= playhead && in_range {
-                    to_gpui_hsla_alpha(p.preview, 0.78)
+                    to_gpui_hsla_alpha(p.primary, 0.72)
                 } else if in_range {
-                    to_gpui_hsla_alpha(p.cat_slate(), 0.48)
+                    to_gpui_hsla_alpha(p.steel_secondary(), 0.46)
                 } else {
-                    to_gpui_hsla_alpha(p.hairline(), 0.5)
+                    to_gpui_hsla_alpha(p.hairline(), 0.45)
                 };
                 window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(bx), px(mid_y - bh * 0.5)), size(px((bar_w - 0.8).max(1.0)), px(bh))),
+                    Bounds::new(point(px(bx), px(mid_y - bh * 0.5)), size(px((bar_w - 0.5).max(1.0)), px(bh))),
                     col,
                 ));
             }
@@ -1345,7 +1568,7 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let lw = (span * w).max(6.0).min(w - (rx - x0));
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(rx), px(y0 + 2.0)), size(px(lw), px(h - 4.0))),
-                    to_gpui_hsla_alpha(p.primary, 0.30),
+                    to_gpui_hsla_alpha(p.primary, 0.24),
                 ));
             }
 
@@ -1354,23 +1577,23 @@ pub fn clip_timeline_canvas(arena: &ArenaDeckState, p: StudioPalette) -> gpui::C
                 let cx_pos = x0 + c.clamp(0.0, 1.0) * w;
                 window.paint_quad(gpui::fill(
                     Bounds::new(point(px(cx_pos), px(y0 + h - 5.0)), size(px(2.0), px(4.0))),
-                    to_gpui_hsla(p.signal_ok),
+                    to_gpui_hsla(p.primary),
                 ));
             }
 
-            // Playhead line + top slate-blue wedge
+            // Playhead line + top terracotta wedge
             let px_pos = x0 + playhead * (w - 2.0);
             window.paint_quad(gpui::fill(
-                Bounds::new(point(px(px_pos), px(y0 + 1.0)), size(px(2.0), px(h - 2.0))),
-                to_gpui_hsla(p.preview),
+                Bounds::new(point(px(px_pos), px(y0 + 1.0)), size(px(1.5), px(h - 2.0))),
+                to_gpui_hsla(p.primary),
             ));
             let mut wedge = PathBuilder::fill();
-            wedge.move_to(point(px(px_pos - 4.0), px(y0 + 1.0)));
-            wedge.line_to(point(px(px_pos + 6.0), px(y0 + 1.0)));
-            wedge.line_to(point(px(px_pos + 1.0), px(y0 + 7.0)));
+            wedge.move_to(point(px(px_pos - 3.5), px(y0 + 1.0)));
+            wedge.line_to(point(px(px_pos + 4.5), px(y0 + 1.0)));
+            wedge.line_to(point(px(px_pos + 0.5), px(y0 + 6.0)));
             wedge.close();
             if let Ok(path) = wedge.build() {
-                window.paint_path(path, to_gpui_hsla(p.preview));
+                window.paint_path(path, to_gpui_hsla(p.primary));
             }
         },
     )

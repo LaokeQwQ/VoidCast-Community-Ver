@@ -14,34 +14,34 @@ use crate::i18n::Strings;
 /// Minimum interactive hit target dimension in On-Air live show mode (logical px).
 pub const ON_AIR_MIN_HIT_TARGET_PX: f32 = 48.0;
 
-/// Built-in 5-layer × 8-column procedural WGSL starter & Effect Clip layout `(layer, col, shader_id, fx_kind)`.
+/// Built-in 5-layer × 8-column procedural starter & Effect Clip layout `(layer, col, shader_id, fx_kind)`.
 pub const STARTER_SLOT_LAYOUT: [(u16, u16, u8, Option<EffectClipKind>); 26] = [
-    // L1 Main Background (layer 0)
+    // L1 Main Background (layer 0) — TestBars moved quietly to Column 6 (index 5)
     (0, 0, 6, None),  // ObsidianMonolith
     (0, 1, 7, None),  // LiquidChrome
     (0, 2, 8, None),  // HyperTunnel
     (0, 3, 5, None),  // StageGrid
-    (0, 4, 4, None),  // TestBars
-    (0, 5, 10, None), // CausticGlass
-    // L2 Geometric Overlay (layer 1)
+    (0, 4, 10, None), // CausticGlass
+    (0, 5, 4, None),  // TestBars (Column 6 utility calibration)
+    // L2 Geometric Motion (layer 1)
     (1, 0, 10, None), // CausticGlass
     (1, 1, 11, None), // KineticRibbon
-    (1, 2, 6, None),  // ObsidianMonolith
+    (1, 2, 0, None),  // AudioFft
     (1, 3, 7, None),  // LiquidChrome
     (1, 4, 5, None),  // StageGrid
-    // L3 Audio Reactive (layer 2)
+    // L3 Audio Reactive (model layer 2)
     (2, 0, 0, None),  // AudioFft
     (2, 1, 2, None),  // GlitchWave
     (2, 2, 3, None),  // PulseScan
     (2, 3, 11, None), // KineticRibbon
-    (2, 4, 0, None),  // AudioFft (Sub Pulse)
-    // L4 Volumetric Beams (layer 3)
+    (2, 4, 0, None),  // AudioFft
+    // L3 Spatial Beams in UI (model layer 3)
     (3, 0, 1, None), // PrismBeams
     (3, 1, 9, None), // LaserLattice
     (3, 2, 3, None), // PulseScan
-    (3, 3, 1, None), // PrismBeams
-    (3, 4, 9, None), // LaserLattice
-    // L5 Global Effect Clips (layer 4)
+    (3, 3, 2, None), // GlitchWave
+    (3, 4, 8, None), // HyperTunnel
+    // L4 Global Effect Clips in UI (model layer 4)
     (4, 0, 8, Some(EffectClipKind::Kaleidoscope)),
     (4, 1, 10, Some(EffectClipKind::MirrorX)),
     (4, 2, 2, Some(EffectClipKind::RgbGlitch)),
@@ -388,10 +388,10 @@ impl NodeGraphCanvas {
             pan_y: 0.0,
             next_id: 1,
         };
-        let src = canvas.push_node_unchecked(GraphNodeKind::Top, "Audio_FFT_TOP", 32.0, 56.0);
-        let chop = canvas.push_node_unchecked(GraphNodeKind::Chop, "Env_Beat_CHOP", 32.0, 152.0);
-        let fx = canvas.push_node_unchecked(GraphNodeKind::Compute, "Stage_Comp_WGSL", 178.0, 102.0);
-        let out = canvas.push_node_unchecked(GraphNodeKind::Output, "Main_LED_OUT", 324.0, 102.0);
+        let src = canvas.push_node_unchecked(GraphNodeKind::Top, "Audio Input", 32.0, 56.0);
+        let chop = canvas.push_node_unchecked(GraphNodeKind::Chop, "Beat Envelope", 32.0, 152.0);
+        let fx = canvas.push_node_unchecked(GraphNodeKind::Compute, "Stage Comp", 178.0, 102.0);
+        let out = canvas.push_node_unchecked(GraphNodeKind::Output, "Program Out", 324.0, 102.0);
         canvas.edges.push(GraphEdge {
             from_node: src,
             to_node: fx,
@@ -912,7 +912,7 @@ impl Default for ArenaDeckState {
             global_bypass: false,
             show_test_card: false,
             show_shortcuts: false,
-            show_midi_map: true,
+            show_midi_map: false,
             midi_learn_armed: None,
             master_opacity: 1.0,
             crossfader: 0.50,
@@ -1013,11 +1013,11 @@ impl Default for ArenaDeckState {
             piano_flash: PianoFlashState::default(),
             pro_link: ProDjLinkBoothState::default(),
             midi_mappings: vec![
-                MidiMappingEntry { target: "L1..L5 不透明度", binding: "CH1 CC01..05".into(), mode: "拾取 Pickup", range: "0–100%" },
+                MidiMappingEntry { target: "L1..L4 不透明度", binding: "CH1 CC01..04".into(), mode: "拾取 Pickup", range: "0–100%" },
                 MidiMappingEntry { target: "总输出 Master M", binding: "CH1 CC14".into(), mode: "拾取 Pickup", range: "0–100%" },
                 MidiMappingEntry { target: "A/B 交叉推子", binding: "CH1 CC15".into(), mode: "绝对值 Abs", range: "A–B" },
                 MidiMappingEntry { target: "D1..D8 效果旋钮", binding: "CH1 CC48..55".into(), mode: "相对值 Rel", range: "0–100%" },
-                MidiMappingEntry { target: "矩阵 5×8 触发", binding: "CH1 N00..39".into(), mode: "常规 Normal", range: "LED 反馈" },
+                MidiMappingEntry { target: "矩阵 4×8 触发", binding: "CH1 N00..31".into(), mode: "常规 Normal", range: "LED 反馈" },
                 MidiMappingEntry { target: "白闪 / 频闪垫", binding: "CH1 N82..85".into(), mode: "点按 Piano", range: "瞬时" },
             ],
             cue_stack: [
@@ -1703,16 +1703,15 @@ impl StudioWorkspace {
         Ok(())
     }
 
-    /// Configures Default Active Scene 1 (Museum/Concert-grade 4-layer GPU composite, L5 FX ready).
+    /// Configures Default Active Scene 1 (Cohesive 2-layer architectural composition:
+    /// L1 Obsidian Pillars Alpha 100% + L3 Volumetric Beams Screen 65%, Preview = Liquid Mercury).
     pub fn apply_default_scene(&mut self) {
         let _ = self.clip_matrix.trigger_slot(0, 0); // ObsidianMonolith
-        let _ = self.clip_matrix.trigger_slot(1, 0); // CausticGlass
-        let _ = self.clip_matrix.trigger_slot(2, 0); // AudioFft
         let _ = self.clip_matrix.trigger_slot(3, 0); // PrismBeams
         let _ = self.clip_matrix.set_layer_opacity(0, 1.00);
-        let _ = self.clip_matrix.set_layer_opacity(1, 0.55);
-        let _ = self.clip_matrix.set_layer_opacity(2, 0.48);
-        let _ = self.clip_matrix.set_layer_opacity(3, 0.72);
+        let _ = self.clip_matrix.set_layer_opacity(1, 0.72);
+        let _ = self.clip_matrix.set_layer_opacity(2, 0.65);
+        let _ = self.clip_matrix.set_layer_opacity(3, 0.65);
         let _ = self.clip_matrix.set_layer_opacity(4, 1.00);
         self.arena.active_column = Some(0);
         self.arena.selected_clip = Some((0, 0));

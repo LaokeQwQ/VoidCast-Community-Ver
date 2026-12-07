@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, size, AnyElement, App, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render, RenderImage,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, img, point, prelude::*, px, size, AnyElement, App, BoxShadow, Context, Div, Entity,
+    FocusHandle, Focusable, FontWeight, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render,
+    RenderImage, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -24,10 +24,11 @@ use gpui_component::{h_flex, v_flex, Root, Sizable as _};
 
 use crate::gpu_preview::{load_png_as_render_image, GpuPreviewPipeline};
 use crate::i18n::{strings, Locale, Strings};
+use crate::icons::{icon_svg, StudioAssets};
 use crate::telemetry::TelemetryBank;
 use crate::theme::{
-    sync_gpui_component_theme, to_gpui_hsla_alpha, to_gpui_rgb, Color, StudioPalette, StudioTheme,
-    ThemeMode,
+    keycap_gradient, panel_header_gradient, sync_gpui_component_theme, to_gpui_hsla_alpha,
+    to_gpui_rgb, Color, StudioPalette, StudioTheme, ThemeMode,
 };
 use crate::widgets::{
     cdj_waveform_canvas, clip_timeline_canvas, compact_inline_fader, node_graph_canvas,
@@ -42,7 +43,8 @@ use crate::workspace::{
     StudioWorkspace, TriggerStyle,
 };
 
-const VISIBLE_LAYERS: usize = 5;
+/// 4 Broadcast Layers displayed in Authoring & On-Air (`L1 BG`, `L2 Geo`, `L3 Beams`, `L4 Global FX`).
+const WORKSPACE_LAYER_INDICES: [usize; 4] = [0, 1, 3, 4];
 const VISIBLE_COLS: usize = 8;
 const SPLASH_DURATION_SECS: f32 = 2.0;
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/brand/voidcast-logo.png");
@@ -66,29 +68,23 @@ const fn shader_full_title(shader_id: u8, s: &Strings) -> &'static str {
 }
 
 #[inline]
+const fn shader_beat_tag(shader_id: u8, s: &Strings) -> &'static str {
+    s.shader_beat_tags[(shader_id % 12) as usize]
+}
+
+#[inline]
 const fn fx_clip_title(fx: EffectClipKind, s: &Strings) -> &'static str {
     s.fx_clip_names[(fx as usize) % 5]
 }
 
 #[inline]
-const fn shader_codec(shader_id: u8) -> &'static str {
-    match shader_id % 12 {
-        0 => "CHOP",
-        4 => "GEN",
-        6 | 8 | 9 | 11 => "3D",
-        7 => "FBM",
-        _ => "WGSL",
-    }
-}
-
-#[inline]
-const fn layer_category_color(layer_idx: usize, p: StudioPalette) -> Color {
-    match layer_idx {
-        0 => p.cat_slate(),
-        1 => p.cat_amber(),
-        2 => p.cat_amber(),
-        3 => p.cat_cyan(),
-        _ => p.cat_violet(),
+const fn ui_layer_name(model_layer_idx: usize, s: &Strings) -> &'static str {
+    match model_layer_idx {
+        0 => s.layer_names[0],
+        1 => s.layer_names[1],
+        3 => s.layer_names[2],
+        4 => s.layer_names[3],
+        _ => s.layer_names[1],
     }
 }
 
@@ -134,9 +130,9 @@ fn micro_badge(
         .bg(to_gpui_rgb(bg))
         .text_color(to_gpui_rgb(fg))
         .rounded(px(radius_px))
-        .px(px(4.5))
+        .px(px(5.0))
         .py(px(1.0))
-        .text_size(px(9.5))
+        .text_size(px(9.0))
         .font_weight(FontWeight::SEMIBOLD)
         .flex_shrink_0()
         .child(label.into());
@@ -159,25 +155,147 @@ fn compact_btn(
         .flex()
         .items_center()
         .justify_center()
+        .gap(px(4.0))
         .bg(to_gpui_rgb(bg))
         .text_color(to_gpui_rgb(fg))
         .border_1()
         .border_color(to_gpui_rgb(border))
         .rounded(px(radius_px))
-        .px(px(5.0))
-        .py(px(1.0))
+        .px(px(6.0))
+        .py(px(2.0))
         .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .flex_shrink_0()
         .cursor_pointer()
         .child(label.into())
 }
 
+/// Machined metallic panel header bar (`24px`) with subtle vertical gradient,
+/// 1px top specular highlight `#2f2f37`, and 1px bottom seam `#0c0c0e`.
+fn panel_header_bar(
+    icon_path: Option<&'static str>,
+    title: impl Into<SharedString>,
+    right_el: Option<AnyElement>,
+    p: StudioPalette,
+) -> Div {
+    let mut left = h_flex().items_center().gap(px(5.0));
+    if let Some(path) = icon_path {
+        left = left.child(icon_svg(path, px(11.5), p.steel_secondary()));
+    }
+    left = left.child(
+        div()
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(to_gpui_rgb(p.silver_primary()))
+            .child(title.into()),
+    );
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(24.0))
+        .flex_shrink_0()
+        .bg(panel_header_gradient(p))
+        .border_t_1()
+        .border_b_1()
+        .border_color(to_gpui_rgb(p.panel_seam()))
+        .relative()
+        .px(px(7.0))
+        .justify_between()
+        .items_center()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(1.0))
+                .bg(to_gpui_rgb(p.panel_specular())),
+        )
+        .child(left);
+    if let Some(r) = right_el {
+        bar = bar.child(r);
+    }
+    bar
+}
+
+/// Tactile machined hardware keycap with metallic gradient (`#2e2e36 -> #222228`),
+/// 1px top specular edge (`#3b3b45`), vector SVG icon, and slim 2.5px recessed LED bar along bottom.
+fn hardware_keycap(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon_path: Option<&'static str>,
+    led_color: Color,
+    led_lit: bool,
+    p: StudioPalette,
+) -> gpui::Stateful<Div> {
+    let mut inner = h_flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .pb(px(3.5));
+    if let Some(path) = icon_path {
+        inner = inner.child(icon_svg(
+            path,
+            px(12.0),
+            if led_lit { led_color } else { p.steel_secondary() },
+        ));
+    }
+    inner = inner.child(
+        div()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(to_gpui_rgb(p.silver_primary()))
+            .truncate()
+            .child(label.into()),
+    );
+
+    div()
+        .id(id.into())
+        .relative()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .bg(keycap_gradient(p))
+        .border_1()
+        .border_color(to_gpui_rgb(if led_lit { led_color } else { p.panel_seam() }))
+        .rounded(px(3.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        // 1px top specular edge highlight
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(1.0))
+                .bg(to_gpui_rgb(p.keycap_highlight())),
+        )
+        .child(inner)
+        // Slim 2.5px recessed LED indicator bar along bottom edge
+        .child(
+            div()
+                .absolute()
+                .bottom(px(2.0))
+                .left(px(6.0))
+                .right(px(6.0))
+                .h(px(2.5))
+                .rounded(px(1.0))
+                .bg(if led_lit {
+                    to_gpui_hsla_alpha(led_color, 1.0)
+                } else {
+                    to_gpui_hsla_alpha(led_color, 0.22)
+                }),
+        )
+}
+
 fn led_dot(active: bool, on_color: Color, p: StudioPalette) -> Div {
     div()
-        .w(px(7.0))
-        .h(px(7.0))
-        .rounded(px(3.5))
+        .w(px(6.0))
+        .h(px(6.0))
+        .rounded(px(3.0))
         .bg(to_gpui_rgb(if active { on_color } else { p.well_bg() }))
         .border_1()
         .border_color(to_gpui_rgb(if active { on_color } else { p.hairline() }))
@@ -477,23 +595,22 @@ impl VoidCastStudioView {
     }
 
     // -------------------------------------------------------------------------
-    // 1. FLAGSHIP CREATIVE-SOFTWARE GPU SPLASH SCREEN (820 x 460 + LIVE BACKDROP)
+    // 1. FLAGSHIP COMMERCIAL GPU SPLASH SCREEN (760 x 430 FLOATING OBSIDIAN CARD)
     // -------------------------------------------------------------------------
     fn render_splash_screen(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
         let s = self.tr();
         let pct = (self.splash_progress * 100.0).round() as u32;
-        let adapter_spec = format!(
-            "{} · {}",
-            self.gpu.adapter_name(),
-            self.gpu.backend_name().to_uppercase()
+        let gpu_spec = format!("{} · DirectX 12", self.gpu.adapter_name());
+        let hw_line = format!(
+            "{} · DirectX 12 · 1920×1080 60fps",
+            self.gpu.adapter_name()
         );
 
-        let spec_items: [(&str, SharedString, Color); 4] = [
-            (s.splash_spec_labels[0], adapter_spec.into(), p.foreground),
-            (s.splash_spec_labels[1], s.splash_spec_shaders.into(), p.cat_cyan()),
-            (s.splash_spec_labels[2], s.splash_spec_pool.into(), p.signal_ok),
-            (s.splash_spec_labels[3], s.splash_spec_failsafe.into(), p.primary),
+        let spec_items: [(&str, SharedString); 3] = [
+            (s.splash_spec_labels[0], gpu_spec.into()),
+            (s.splash_spec_labels[1], s.splash_spec_sync.into()),
+            (s.splash_spec_labels[2], s.splash_spec_failsafe.into()),
         ];
 
         let mut spec_strip = h_flex()
@@ -504,28 +621,28 @@ impl VoidCastStudioView {
             .rounded(px(3.0))
             .overflow_hidden();
 
-        for (idx, (lbl, val, accent)) in spec_items.into_iter().enumerate() {
+        for (idx, (lbl, val)) in spec_items.into_iter().enumerate() {
             let mut cell = v_flex()
                 .flex_1()
                 .px(px(12.0))
-                .py(px(9.0))
+                .py(px(8.0))
                 .gap(px(3.0))
                 .child(
                     div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_gpui_rgb(p.muted_foreground))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgb(p.steel_tertiary()))
                         .child(lbl),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(accent))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgb(p.silver_primary()))
                         .truncate()
                         .child(val),
                 );
-            if idx < 3 {
+            if idx < 2 {
                 cell = cell.border_r_1().border_color(to_gpui_rgb(p.hairline()));
             }
             spec_strip = spec_strip.child(cell);
@@ -534,7 +651,7 @@ impl VoidCastStudioView {
         let hero_banner = div()
             .relative()
             .w_full()
-            .h(px(248.0))
+            .h(px(250.0))
             .bg(to_gpui_rgb(p.well_bg()))
             .overflow_hidden()
             .when_some(self.gpu.splash_hero_image.clone(), |this, hero| {
@@ -544,24 +661,19 @@ impl VoidCastStudioView {
                         .object_fit(ObjectFit::Cover),
                 )
             })
-            // Subtle bottom cinema scrim so title & white logo read with razor contrast
+            // Multi-stop dark vignette scrim for crisp typography contrast
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .h(px(118.0))
-                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.78)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(64.0))
-                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.92)),
+                    .h(px(136.0))
+                    .bg(gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.well_bg(), 0.0), 0.0),
+                        gpui::linear_color_stop(to_gpui_hsla_alpha(p.well_bg(), 0.96), 1.0),
+                    )),
             )
             .child(
                 h_flex()
@@ -578,8 +690,8 @@ impl VoidCastStudioView {
                             .when_some(self.logo_image.clone(), |this, logo| {
                                 this.child(
                                     img(ImageSource::Render(logo))
-                                        .w(px(44.0))
-                                        .h(px(44.0))
+                                        .w(px(38.0))
+                                        .h(px(38.0))
                                         .object_fit(ObjectFit::Contain),
                                 )
                             })
@@ -594,13 +706,13 @@ impl VoidCastStudioView {
                                                 div()
                                                     .text_xl()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(to_gpui_rgb(p.foreground))
+                                                    .text_color(to_gpui_rgb(p.silver_primary()))
                                                     .child(s.splash_title),
                                             )
                                             .child(micro_badge(
                                                 s.splash_version_badge,
-                                                p.control_bg(),
-                                                p.primary,
+                                                p.panel_header_bg(),
+                                                p.steel_secondary(),
                                                 Some(p.hairline()),
                                                 2.0,
                                             )),
@@ -608,45 +720,26 @@ impl VoidCastStudioView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(to_gpui_rgb(p.secondary_foreground))
+                                            .text_color(to_gpui_rgb(p.steel_secondary()))
                                             .child(s.splash_subtitle),
                                     ),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(5.0))
-                            .child(micro_badge(
-                                "PRO DJ LINK",
-                                p.control_bg(),
-                                p.cat_cyan(),
-                                Some(p.hairline()),
-                                2.0,
-                            ))
-                            .child(micro_badge(
-                                "STAGELINQ",
-                                p.control_bg(),
-                                p.signal_ok,
-                                Some(p.hairline()),
-                                2.0,
-                            ))
-                            .child(micro_badge(
-                                "MIDI LEARN",
-                                p.control_bg(),
-                                p.cat_violet(),
-                                Some(p.hairline()),
-                                2.0,
-                            )),
                     ),
             );
 
         let splash_card = v_flex()
-            .w(px(820.0))
-            .h(px(460.0))
-            .bg(to_gpui_rgb(p.background))
+            .w(px(760.0))
+            .h(px(430.0))
+            .bg(to_gpui_rgb(p.app_base()))
             .border_1()
             .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
+            .shadow(vec![BoxShadow {
+                color: gpui::rgba(0x000000cc).into(),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(40.0),
+                spread_radius: px(0.0),
+            }])
             .overflow_hidden()
             .child(hero_banner)
             .child(
@@ -656,14 +749,14 @@ impl VoidCastStudioView {
                     .bg(to_gpui_rgb(p.panel_bg()))
                     .border_t_1()
                     .border_color(to_gpui_rgb(p.hairline()))
-                    .px(px(24.0))
-                    .py(px(18.0))
+                    .px(px(26.0))
+                    .py(px(16.0))
                     .justify_between()
                     .child(spec_strip)
                     .child(
                         v_flex()
                             .w_full()
-                            .gap(px(7.0))
+                            .gap(px(6.0))
                             .child(
                                 h_flex()
                                     .w_full()
@@ -672,14 +765,14 @@ impl VoidCastStudioView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(to_gpui_rgb(p.secondary_foreground))
+                                            .text_color(to_gpui_rgb(p.silver_primary()))
                                             .child(s.splash_init_label),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.primary))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui_rgb(p.steel_secondary()))
                                             .child(SharedString::from(format!("{pct}%"))),
                                     ),
                             )
@@ -687,9 +780,9 @@ impl VoidCastStudioView {
                                 div()
                                     .relative()
                                     .w_full()
-                                    .h(px(3.0))
+                                    .h(px(2.0))
                                     .bg(to_gpui_rgb(p.well_bg()))
-                                    .rounded(px(1.5))
+                                    .rounded(px(1.0))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -706,16 +799,16 @@ impl VoidCastStudioView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child(s.splash_footer_text),
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
+                                    .child(hw_line),
                             )
                             .child(
                                 compact_btn(
                                     "splash-skip-btn",
                                     s.splash_skip,
                                     p.control_bg(),
-                                    p.secondary_foreground,
+                                    p.silver_primary(),
                                     p.hairline(),
                                     3.0,
                                 )
@@ -754,13 +847,13 @@ impl VoidCastStudioView {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.72)),
+                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.78)),
             )
             .child(div().relative().child(splash_card))
     }
 
     // -------------------------------------------------------------------------
-    // 2. TOP BAR (30px DENSE FOH STUDIO TOOLBAR)
+    // 2. TOP BAR (32px MONOCHROME CARBON FOH STUDIO TOOLBAR)
     // -------------------------------------------------------------------------
     fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
@@ -777,7 +870,7 @@ impl VoidCastStudioView {
                 .label(label)
                 .xsmall()
                 .compact()
-                .custom(Self::button_variant(cx, p.panel_bg(), p.secondary_foreground, None))
+                .custom(Self::button_variant(cx, p.panel_header_bg(), p.steel_secondary(), None))
                 .dropdown_menu(move |menu, _, _| {
                     let v0 = v.clone();
                     let v1 = v.clone();
@@ -898,18 +991,18 @@ impl VoidCastStudioView {
             menu_row = menu_row.child(make_menu_btn(idx, item));
         }
 
-        // 4 live pulsing beat dots
+        // 4 subtle beat dots (downbeat terracotta, beats 2-4 steel silver)
         let active_beat = arena.pro_link.decks[0].beat_in_bar.saturating_sub(1) as usize % 4;
         let mut beat_dots = h_flex().items_center().gap(px(2.5));
         for b in 0..4usize {
             let lit = b == active_beat;
             beat_dots = beat_dots.child(
                 div()
-                    .w(px(5.0))
-                    .h(px(5.0))
+                    .w(px(4.5))
+                    .h(px(4.5))
                     .rounded(px(2.5))
                     .bg(to_gpui_rgb(if lit {
-                        if b == 0 { p.primary } else { p.cat_cyan() }
+                        if b == 0 { p.primary } else { p.silver_primary() }
                     } else {
                         p.hairline()
                     })),
@@ -918,7 +1011,7 @@ impl VoidCastStudioView {
 
         let bpm_lcd = h_flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .bg(to_gpui_rgb(p.well_bg()))
             .border_1()
             .border_color(to_gpui_rgb(p.hairline()))
@@ -928,47 +1021,51 @@ impl VoidCastStudioView {
             .child(beat_dots)
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.foreground))
+                    .text_color(to_gpui_rgb(p.silver_primary()))
                     .child(SharedString::from(format!("{:.2}", arena.bpm))),
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(to_gpui_rgb(p.muted_foreground))
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgb(p.steel_tertiary()))
                     .child(s.bpm_label),
             )
             .child(micro_badge(
-                "PRO-LINK",
-                p.control_bg(),
-                p.cat_cyan(),
+                "LINK",
+                p.panel_header_bg(),
+                p.steel_secondary(),
                 Some(p.hairline()),
                 2.0,
             ))
             .child(
-                compact_btn("bpm-half", "÷2", p.panel_bg(), p.muted_foreground, p.hairline(), 2.0)
+                compact_btn("bpm-half", "÷2", p.panel_bg(), p.steel_secondary(), p.hairline(), 2.0)
+                    .px(px(4.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.scale_bpm(0.5);
                         cx.notify();
                     })),
             )
             .child(
-                compact_btn("bpm-dbl", "×2", p.panel_bg(), p.muted_foreground, p.hairline(), 2.0)
+                compact_btn("bpm-dbl", "×2", p.panel_bg(), p.steel_secondary(), p.hairline(), 2.0)
+                    .px(px(4.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.scale_bpm(2.0);
                         cx.notify();
                     })),
             )
             .child(
-                compact_btn("bpm-tap", s.bpm_tap, p.control_bg(), p.secondary_foreground, p.hairline(), 2.0)
+                compact_btn("bpm-tap", s.bpm_tap, p.control_bg(), p.silver_primary(), p.hairline(), 2.0)
+                    .px(px(5.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.arena.beat_phase = 0.0;
                         cx.notify();
                     })),
             )
             .child(
-                compact_btn("bpm-resync", s.bpm_resync, p.control_bg(), p.cat_cyan(), p.hairline(), 2.0)
+                compact_btn("bpm-resync", s.bpm_resync, p.control_bg(), p.silver_primary(), p.hairline(), 2.0)
+                    .px(px(5.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.arena.beat_phase = 0.0;
                         this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
@@ -977,10 +1074,9 @@ impl VoidCastStudioView {
             );
 
         let gpu_label = format!(
-            "{} · {:.0}fps · {:.1}ms",
+            "{} · {:.0} fps",
             self.gpu.adapter_name().replace("NVIDIA GeForce ", ""),
             snap.fps,
-            self.gpu.last_render_ms
         );
 
         let mode_switch = h_flex()
@@ -995,42 +1091,53 @@ impl VoidCastStudioView {
                     "mode-edit",
                     s.mode_edit,
                     p.control_bg(),
-                    p.foreground,
+                    p.silver_primary(),
                     p.hairline(),
                     2.0,
                 )
                 .px(px(8.0)),
             )
             .child(
-                compact_btn(
-                    "mode-live",
-                    s.mode_live,
-                    p.primary,
-                    p.primary_foreground,
-                    p.primary,
-                    2.0,
-                )
-                .px(px(8.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let _ = this.workspace.enter_on_air();
-                    cx.notify();
-                })),
+                div()
+                    .id("mode-live")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .bg(keycap_gradient(p))
+                    .border_1()
+                    .border_color(to_gpui_rgb(p.hairline()))
+                    .rounded(px(2.0))
+                    .px(px(8.0))
+                    .py(px(1.5))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.workspace.enter_on_air();
+                        cx.notify();
+                    }))
+                    .child(led_dot(true, p.primary, p))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.silver_primary()))
+                            .child(s.mode_live),
+                    ),
             );
 
         h_flex()
             .w_full()
-            .h(px(30.0))
+            .h(px(32.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.panel_bg()))
+            .bg(panel_header_gradient(p))
             .border_b_1()
-            .border_color(to_gpui_rgb(p.hairline()))
+            .border_color(to_gpui_rgb(p.panel_seam()))
             .px(px(8.0))
             .justify_between()
             .items_center()
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
                     .when_some(self.logo_image.clone(), |this, logo| {
                         this.child(
                             img(ImageSource::Render(logo))
@@ -1043,7 +1150,7 @@ impl VoidCastStudioView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.foreground))
+                            .text_color(to_gpui_rgb(p.silver_primary()))
                             .child(s.app_name),
                     )
                     .child(menu_row),
@@ -1054,49 +1161,106 @@ impl VoidCastStudioView {
                     .gap(px(5.0))
                     .child(bpm_lcd)
                     .child(
-                        compact_btn(
-                            "top-midi-map",
-                            s.midi_map_btn,
-                            if arena.show_midi_map { p.cat_violet() } else { p.control_bg() },
-                            if arena.show_midi_map { p.primary_foreground } else { p.secondary_foreground },
-                            if arena.show_midi_map { p.cat_violet() } else { p.hairline() },
-                            2.5,
-                        )
-                        .px(px(6.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("top-midi-map")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if arena.show_midi_map { p.control_bg() } else { p.panel_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.show_midi_map { p.preview } else { p.hairline() }))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/midi.svg",
+                                px(11.0),
+                                if arena.show_midi_map { p.preview } else { p.steel_secondary() },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if arena.show_midi_map {
+                                        p.preview
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.midi_map_btn),
+                            ),
                     )
                     .child(
-                        compact_btn(
-                            "top-blackout",
-                            s.blackout_btn,
-                            if arena.blackout { p.destructive } else { p.control_bg() },
-                            if arena.blackout { p.destructive_foreground } else { p.secondary_foreground },
-                            if arena.blackout { p.destructive } else { p.hairline() },
-                            2.5,
-                        )
-                        .px(px(6.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.blackout = !this.workspace.arena.blackout;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("top-blackout")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if arena.blackout { p.control_bg() } else { p.panel_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.blackout { p.destructive } else { p.hairline() }))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.blackout = !this.workspace.arena.blackout;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/power.svg",
+                                px(11.0),
+                                if arena.blackout { p.destructive } else { p.steel_secondary() },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if arena.blackout {
+                                        p.destructive
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.blackout_btn),
+                            ),
                     )
                     .child(
-                        compact_btn(
-                            "top-freeze",
-                            s.freeze_btn,
-                            if arena.freeze_hold { p.preview } else { p.control_bg() },
-                            if arena.freeze_hold { p.preview_foreground } else { p.secondary_foreground },
-                            if arena.freeze_hold { p.preview } else { p.hairline() },
-                            2.5,
-                        )
-                        .px(px(6.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.freeze_hold = !this.workspace.arena.freeze_hold;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("top-freeze")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if arena.freeze_hold { p.control_bg() } else { p.panel_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.freeze_hold { p.preview } else { p.hairline() }))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.freeze_hold = !this.workspace.arena.freeze_hold;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/lock.svg",
+                                px(11.0),
+                                if arena.freeze_hold { p.preview } else { p.steel_secondary() },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if arena.freeze_hold {
+                                        p.preview
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.freeze_btn),
+                            ),
                     ),
             )
             .child(
@@ -1106,15 +1270,15 @@ impl VoidCastStudioView {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_color(to_gpui_rgb(p.steel_tertiary()))
                             .child(gpu_label),
                     )
                     .child(
                         compact_btn(
                             "top-lang",
                             self.locale.toggle_label(),
-                            p.control_bg(),
-                            p.secondary_foreground,
+                            p.panel_bg(),
+                            p.steel_secondary(),
                             p.hairline(),
                             2.5,
                         )
@@ -1129,8 +1293,8 @@ impl VoidCastStudioView {
                                 ThemeMode::DarkStudio => s.theme_dark,
                                 ThemeMode::WarmLight => s.theme_light,
                             },
-                            p.control_bg(),
-                            p.secondary_foreground,
+                            p.panel_bg(),
+                            p.steel_secondary(),
                             p.hairline(),
                             2.5,
                         )
@@ -1143,7 +1307,7 @@ impl VoidCastStudioView {
     }
 
     // -------------------------------------------------------------------------
-    // 3. UPPER DECK: DENSE 5x8 CLIP MATRIX (40 USER-MAPPABLE PADS + 5 LAYER STRIPS)
+    // 3. UPPER DECK: 4x8 UN-SQUASHED 16:9 CLIP MATRIX + 4 LAYER STRIPS
     // -------------------------------------------------------------------------
     fn render_clip_cell(
         &self,
@@ -1167,7 +1331,6 @@ impl VoidCastStudioView {
         let midi_note = layer_idx * 8 + usize::from(col);
         let midi_tag = format!("N{midi_note:02}");
 
-        let cat_color = layer_category_color(layer_idx, p);
         let border_col = if is_active {
             p.primary
         } else if is_selected {
@@ -1177,11 +1340,9 @@ impl VoidCastStudioView {
         };
 
         let cell_inner: AnyElement = if let Some(sh_id) = shader_id {
-            let thumb_opt = if let Some(fx) = fx_kind {
-                self.gpu.fx_thumbs[(fx as usize) % 5].clone()
-            } else {
-                self.gpu.starter_thumbs[usize::from(sh_id % 12)].clone()
-            };
+            let thumb_opt = self
+                .gpu
+                .slot_thumb(layer_idx, usize::from(col), sh_id, fx_kind);
             let title: &'static str = if let Some(fx) = fx_kind {
                 fx_clip_title(fx, s)
             } else {
@@ -1190,16 +1351,23 @@ impl VoidCastStudioView {
             let tag: &'static str = if fx_kind.is_some() {
                 s.fx_badge
             } else {
-                shader_codec(sh_id)
+                shader_beat_tag(sh_id, s)
+            };
+            let play_progress = if is_active {
+                arena.clip_playhead.clamp(0.05, 1.0)
+            } else {
+                0.0
             };
 
-            let mut card = div()
+            let mut thumb_area = div()
                 .id(SharedString::from(format!(
                     "clip-card-{}-{layer_idx}-{col}",
                     if compact_on_air { "oa" } else { "au" }
                 )))
                 .relative()
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h_0()
                 .bg(to_gpui_rgb(p.well_bg()))
                 .overflow_hidden()
                 .cursor_pointer()
@@ -1215,143 +1383,130 @@ impl VoidCastStudioView {
                             .size_full()
                             .object_fit(ObjectFit::Cover),
                     )
-                })
-                // Left 2px category color bar
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.5))
-                        .bg(to_gpui_rgb(cat_color)),
-                );
+                });
 
-            // User-mapped MIDI pad coordinate overlay
             if arena.show_midi_map {
-                card = card.child(
+                thumb_area = thumb_area.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
+                        .top(px(3.0))
                         .right(px(3.0))
-                        .px(px(3.0))
-                        .rounded(px(1.5))
-                        .bg(to_gpui_hsla_alpha(p.well_bg(), 0.78))
-                        .text_size(px(8.5))
+                        .px(px(3.5))
+                        .py(px(0.5))
+                        .rounded(px(2.0))
+                        .bg(to_gpui_hsla_alpha(p.well_bg(), 0.85))
+                        .border_1()
+                        .border_color(to_gpui_rgb(p.hairline()))
+                        .text_size(px(8.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(if is_active { p.primary } else { p.cat_cyan() }))
+                        .text_color(to_gpui_rgb(if is_active { p.primary } else { p.preview }))
                         .child(midi_tag),
                 );
             }
 
             if is_persistent {
-                card = card.child(
+                thumb_area = thumb_area.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
-                        .left(px(5.0))
-                        .px(px(3.0))
+                        .top(px(3.0))
+                        .left(px(3.0))
+                        .px(px(3.5))
                         .rounded(px(1.5))
                         .bg(to_gpui_rgb(p.preview))
                         .text_color(to_gpui_rgb(p.preview_foreground))
-                        .text_size(px(8.5))
+                        .text_size(px(8.0))
                         .font_weight(FontWeight::BOLD)
                         .child(s.persistent_badge),
                 );
             }
 
-            // Sleek bottom dark translucent overlay strip (clicking selects/previews without interrupting PGM!)
-            let play_progress = if is_active {
-                arena.clip_playhead.clamp(0.05, 1.0)
-            } else {
-                0.0
-            };
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "clip-title-{}-{layer_idx}-{col}",
-                        if compact_on_air { "oa" } else { "au" }
-                    )))
-                    .absolute()
-                    .left(px(2.5))
-                    .right_0()
-                    .bottom_0()
-                    .h(px(16.0))
-                    .bg(to_gpui_hsla_alpha(p.well_bg(), 0.86))
-                    .px(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(3.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let _ = this.workspace.select_clip_for_preview(layer_u16, col);
-                        cx.notify();
-                    }))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(2.5))
-                            .when(is_active, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(8.5))
-                                        .text_color(to_gpui_rgb(p.primary))
-                                        .child("▶"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(9.5))
-                                    .font_weight(if is_active || is_selected {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(to_gpui_rgb(if is_active {
-                                        p.primary
-                                    } else if is_selected {
-                                        p.preview
-                                    } else {
-                                        p.foreground
-                                    }))
-                                    .truncate()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(8.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgb(if fx_kind.is_some() {
-                                p.cat_violet()
-                            } else {
-                                p.muted_foreground
-                            }))
-                            .child(tag),
-                    ),
-            );
-
-            // Live 2px bottom progress scrubber bar when active
+            // 2px live playback scrubber bar along thumbnail bottom edge when active
             if is_active {
-                card = card.child(
+                thumb_area = thumb_area.child(
                     div()
                         .absolute()
-                        .left(px(2.5))
+                        .left_0()
+                        .right_0()
                         .bottom_0()
                         .h(px(2.0))
-                        .w(gpui::relative(play_progress))
-                        .bg(to_gpui_rgb(p.primary)),
+                        .bg(to_gpui_hsla_alpha(p.well_bg(), 0.75))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(play_progress))
+                                .bg(to_gpui_rgb(p.primary)),
+                        ),
                 );
             }
 
-            card.into_any_element()
+            // Slim 17px dark footer bar cleanly below thumbnail
+            let footer_strip = h_flex()
+                .id(SharedString::from(format!(
+                    "clip-title-{}-{layer_idx}-{col}",
+                    if compact_on_air { "oa" } else { "au" }
+                )))
+                .w_full()
+                .h(px(17.0))
+                .flex_shrink_0()
+                .bg(to_gpui_rgb(Color::hex(0x111114)))
+                .border_t_1()
+                .border_color(to_gpui_rgb(p.panel_seam()))
+                .px(px(5.0))
+                .justify_between()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let _ = this.workspace.select_clip_for_preview(layer_u16, col);
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(3.5))
+                        .when(is_active, |this| {
+                            this.child(icon_svg("icons/play.svg", px(8.5), p.primary))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(9.5))
+                                .font_weight(if is_active || is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(to_gpui_rgb(if is_active {
+                                    p.silver_primary()
+                                } else if is_selected {
+                                    p.preview
+                                } else {
+                                    p.silver_primary()
+                                }))
+                                .truncate()
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgb(p.steel_tertiary()))
+                        .child(tag),
+                );
+
+            v_flex()
+                .size_full()
+                .overflow_hidden()
+                .child(thumb_area)
+                .child(footer_strip)
+                .into_any_element()
         } else {
-            // Quiet recessed drop slot (NO noisy repeated "+ 拖入素材" text!)
+            // Quiet recessed empty slot
             let mut empty = div()
                 .id(SharedString::from(format!(
                     "clip-empty-{}-{layer_idx}-{col}",
@@ -1370,12 +1525,7 @@ impl VoidCastStudioView {
                     let _ = this.workspace.assign_slot_shader(layer_u16, col, sh, name);
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(to_gpui_rgb(p.hairline()))
-                        .child(s.empty_slot_hint),
-                );
+                .child(icon_svg("icons/plus.svg", px(11.0), p.hairline()));
             if arena.show_midi_map {
                 empty = empty.child(
                     div()
@@ -1383,7 +1533,7 @@ impl VoidCastStudioView {
                         .top(px(2.0))
                         .right(px(3.0))
                         .text_size(px(8.0))
-                        .text_color(to_gpui_hsla_alpha(p.muted_foreground, 0.45))
+                        .text_color(to_gpui_rgb(p.steel_tertiary()))
                         .child(midi_tag),
                 );
             }
@@ -1400,7 +1550,7 @@ impl VoidCastStudioView {
             .h_full()
             .min_w_0()
             .border_color(to_gpui_rgb(border_col))
-            .rounded(px(2.0))
+            .rounded(px(2.5))
             .overflow_hidden()
             .child(cell_inner);
 
@@ -1481,76 +1631,98 @@ impl VoidCastStudioView {
             },
         );
 
-        let mut col_headers = h_flex().flex_1().h_full().gap(px(2.5)).px(px(4.0));
+        let mut col_headers = h_flex().flex_1().h_full().gap(px(3.0)).px(px(5.0));
         for col in 0..VISIBLE_COLS as u16 {
             let is_active = arena.active_column == Some(col);
             col_headers = col_headers.child(
                 div()
                     .id(SharedString::from(format!("col-hdr-{col}")))
+                    .relative()
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(to_gpui_rgb(if is_active { p.primary } else { p.control_bg() }))
+                    .bg(if is_active {
+                        keycap_gradient(p)
+                    } else {
+                        to_gpui_rgb(p.panel_bg()).into()
+                    })
                     .border_1()
                     .border_color(to_gpui_rgb(if is_active { p.primary } else { p.hairline() }))
                     .rounded(px(2.0))
+                    .overflow_hidden()
                     .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_rgb(if is_active {
-                        p.primary_foreground
+                        p.silver_primary()
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let _ = this.workspace.trigger_arena_column(col);
                         cx.notify();
                     }))
-                    .child(SharedString::from(format!("{} {}", s.col_prefix, col + 1))),
+                    .child(SharedString::from(format!("{} {}", s.col_prefix, col + 1)))
+                    .when(is_active, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(1.5))
+                                .bg(to_gpui_rgb(p.primary)),
+                        )
+                    }),
             );
         }
 
         let matrix_header = h_flex()
             .w_full()
-            .h(px(22.0))
+            .h(px(24.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.panel_bg()))
+            .bg(panel_header_gradient(p))
             .border_b_1()
-            .border_color(to_gpui_rgb(p.hairline()))
+            .border_color(to_gpui_rgb(p.panel_seam()))
             .px(px(6.0))
             .py(px(2.0))
             .gap(px(4.0))
             .items_center()
             .child(
                 h_flex()
-                    .w(px(210.0))
+                    .w(px(214.0))
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(3.5))
+                    .gap(px(4.0))
+                    .child(icon_svg("icons/layers.svg", px(11.0), p.steel_secondary()))
                     .child(
                         div()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.foreground))
+                            .text_color(to_gpui_rgb(p.silver_primary()))
                             .child(s.composition),
                     )
                     .child(
-                        compact_btn("comp-eject", "X", p.well_bg(), p.muted_foreground, p.hairline(), 2.0)
+                        div()
+                            .id("comp-eject")
+                            .p(px(2.5))
+                            .rounded(px(2.0))
+                            .bg(to_gpui_rgb(p.well_bg()))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.hairline()))
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.eject_all_arena_layers();
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon_svg("icons/x.svg", px(10.0), p.steel_secondary())),
                     )
                     .child(
                         div()
                             .id("comp-byp-dot")
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .px(px(4.0))
-                            .py(px(1.5))
+                            .p(px(2.5))
                             .rounded(px(2.0))
                             .bg(to_gpui_rgb(p.well_bg()))
                             .border_1()
@@ -1561,16 +1733,24 @@ impl VoidCastStudioView {
                                     !this.workspace.arena.global_bypass;
                                 cx.notify();
                             }))
-                            .child(led_dot(!arena.global_bypass, p.signal_ok, p)),
+                            .child(icon_svg(
+                                "icons/power.svg",
+                                px(10.0),
+                                if !arena.global_bypass {
+                                    p.silver_primary()
+                                } else {
+                                    p.steel_tertiary()
+                                },
+                            )),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(to_gpui_rgb(if master_danger {
                                 p.destructive
                             } else {
-                                p.muted_foreground
+                                p.steel_secondary()
                             }))
                             .child("M"),
                     )
@@ -1583,7 +1763,7 @@ impl VoidCastStudioView {
                             .text_color(to_gpui_rgb(if master_danger {
                                 p.destructive
                             } else {
-                                p.secondary_foreground
+                                p.silver_primary()
                             }))
                             .text_right()
                             .child(SharedString::from(format!("{master_pct}%"))),
@@ -1591,9 +1771,9 @@ impl VoidCastStudioView {
             )
             .child(col_headers);
 
-        // 5 Layers bottom-up (L5 FX on top -> L1 BG at bottom)
-        let mut layer_rows = v_flex().w_full().flex_1().min_h_0().bg(to_gpui_rgb(p.background));
-        for layer_idx in (0..VISIBLE_LAYERS).rev() {
+        // 4 Broadcast Layers bottom-up (L4 Global FX on top -> L1 Main BG at bottom)
+        let mut layer_rows = v_flex().w_full().flex_1().min_h_0().bg(to_gpui_rgb(p.app_base()));
+        for (ui_idx, &layer_idx) in WORKSPACE_LAYER_INDICES.iter().enumerate().rev() {
             let layer_u16 = layer_idx as u16;
             let strip = &arena.layer_strips[layer_idx];
             let is_layer_selected = arena.selected_layer == layer_idx;
@@ -1605,7 +1785,6 @@ impl VoidCastStudioView {
                 .copied()
                 .unwrap_or(1.0);
             let op_pct = (opacity * 100.0).round() as u32;
-            let cat_color = layer_category_color(layer_idx, p);
 
             let v_op = view.clone();
             let v_op_r = view.clone();
@@ -1614,7 +1793,7 @@ impl VoidCastStudioView {
                     elem_id: &format!("layer-v-{layer_idx}"),
                     drag_id: ParamDragId::LayerOpacity(layer_idx),
                     norm: opacity,
-                    fill_color: if layer_idx == 4 { p.cat_violet() } else { p.primary },
+                    fill_color: if layer_idx == 4 { p.steel_secondary() } else { p.primary },
                     danger_mode: false,
                 },
                 p,
@@ -1639,7 +1818,7 @@ impl VoidCastStudioView {
                     elem_id: &format!("layer-a-{layer_idx}"),
                     drag_id: ParamDragId::LayerAudio(layer_idx),
                     norm: strip.audio_level,
-                    fill_color: p.signal_ok,
+                    fill_color: p.steel_secondary(),
                     danger_mode: false,
                 },
                 p,
@@ -1658,93 +1837,128 @@ impl VoidCastStudioView {
             );
 
             let mut layer_strip = v_flex()
-                .w(px(210.0))
+                .relative()
+                .w(px(214.0))
                 .h_full()
                 .flex_shrink_0()
-                .bg(to_gpui_rgb(if is_layer_selected { p.control_bg() } else { p.panel_bg() }))
+                .bg(to_gpui_rgb(if is_layer_selected {
+                    p.panel_header_bg()
+                } else {
+                    p.panel_bg()
+                }))
                 .border_r_1()
                 .border_color(to_gpui_rgb(p.hairline()))
-                .px(px(5.0))
-                .py(px(3.0))
+                .px(px(6.0))
+                .py(px(5.0))
                 .justify_between()
+                .when(is_layer_selected, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.0))
+                            .bg(to_gpui_rgb(p.preview)),
+                    )
+                })
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(px(2.5))
+                        .gap(px(3.0))
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(2.5))
-                                .child(div().w(px(2.0)).h(px(12.0)).bg(to_gpui_rgb(cat_color)))
-                                .child(
-                                    compact_btn(
-                                        format!("l-ej-{layer_idx}"),
-                                        "X",
-                                        p.well_bg(),
-                                        p.muted_foreground,
-                                        p.hairline(),
-                                        1.5,
-                                    )
-                                    .px(px(3.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace.eject_arena_layer(layer_u16);
-                                        cx.notify();
-                                    })),
-                                )
+                                .gap(px(3.0))
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("l-byp-{layer_idx}")))
-                                        .px(px(3.0))
-                                        .py(px(2.0))
+                                        .id(SharedString::from(format!("l-ej-{layer_idx}")))
+                                        .p(px(2.5))
                                         .rounded(px(1.5))
                                         .bg(to_gpui_rgb(p.well_bg()))
                                         .border_1()
                                         .border_color(to_gpui_rgb(p.hairline()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workspace.eject_arena_layer(layer_u16);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg("icons/x.svg", px(9.5), p.steel_secondary())),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("l-byp-{layer_idx}")))
+                                        .p(px(2.5))
+                                        .rounded(px(1.5))
+                                        .bg(to_gpui_rgb(p.well_bg()))
+                                        .border_1()
+                                        .border_color(to_gpui_rgb(p.hairline()))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.workspace.arena.layer_strips[layer_idx].bypassed =
                                                 !this.workspace.arena.layer_strips[layer_idx].bypassed;
                                             cx.notify();
                                         }))
-                                        .child(led_dot(!strip.bypassed, p.signal_ok, p)),
+                                        .child(icon_svg(
+                                            "icons/power.svg",
+                                            px(9.5),
+                                            if !strip.bypassed {
+                                                p.silver_primary()
+                                            } else {
+                                                p.steel_tertiary()
+                                            },
+                                        )),
                                 )
                                 .child(
-                                    compact_btn(
-                                        format!("l-solo-{layer_idx}"),
-                                        "S",
-                                        if strip.solo { p.preview } else { p.well_bg() },
-                                        if strip.solo { p.preview_foreground } else { p.muted_foreground },
-                                        if strip.solo { p.preview } else { p.hairline() },
-                                        1.5,
-                                    )
-                                    .px(px(3.5))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace.arena.layer_strips[layer_idx].solo =
-                                            !this.workspace.arena.layer_strips[layer_idx].solo;
-                                        cx.notify();
-                                    })),
+                                    div()
+                                        .id(SharedString::from(format!("l-solo-{layer_idx}")))
+                                        .p(px(2.5))
+                                        .rounded(px(1.5))
+                                        .bg(to_gpui_rgb(if strip.solo {
+                                            p.control_bg()
+                                        } else {
+                                            p.well_bg()
+                                        }))
+                                        .border_1()
+                                        .border_color(to_gpui_rgb(if strip.solo {
+                                            p.preview
+                                        } else {
+                                            p.hairline()
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workspace.arena.layer_strips[layer_idx].solo =
+                                                !this.workspace.arena.layer_strips[layer_idx].solo;
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg(
+                                            "icons/eye.svg",
+                                            px(9.5),
+                                            if strip.solo {
+                                                p.preview
+                                            } else {
+                                                p.steel_secondary()
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("l-sel-{layer_idx}")))
                                         .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(to_gpui_rgb(if is_layer_selected {
-                                            p.preview
+                                            p.silver_primary()
                                         } else {
-                                            p.foreground
+                                            p.steel_secondary()
                                         }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.workspace.arena.selected_layer = layer_idx;
                                             cx.notify();
                                         }))
-                                        .child(s.layer_names[layer_idx]),
+                                        .child(s.layer_names[ui_idx]),
                                 ),
                         )
                         .child(
@@ -1756,11 +1970,12 @@ impl VoidCastStudioView {
                                         format!("l-blend-{layer_idx}"),
                                         localized_blend_label(strip.blend, s),
                                         p.well_bg(),
-                                        p.secondary_foreground,
+                                        p.steel_secondary(),
                                         p.hairline(),
                                         1.5,
                                     )
-                                    .px(px(3.5))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.cycle_layer_blend(layer_idx);
                                         cx.notify();
@@ -1770,16 +1985,25 @@ impl VoidCastStudioView {
                                     compact_btn(
                                         format!("l-bus-a-{layer_idx}"),
                                         "A",
-                                        if strip.bus == CrossfaderBus::A { p.primary } else { p.well_bg() },
                                         if strip.bus == CrossfaderBus::A {
-                                            p.primary_foreground
+                                            p.control_bg()
                                         } else {
-                                            p.muted_foreground
+                                            p.well_bg()
                                         },
-                                        if strip.bus == CrossfaderBus::A { p.primary } else { p.hairline() },
+                                        if strip.bus == CrossfaderBus::A {
+                                            p.primary
+                                        } else {
+                                            p.steel_tertiary()
+                                        },
+                                        if strip.bus == CrossfaderBus::A {
+                                            p.primary
+                                        } else {
+                                            p.hairline()
+                                        },
                                         1.5,
                                     )
-                                    .px(px(3.0))
+                                    .px(px(3.5))
+                                    .py(px(1.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.set_layer_bus(layer_idx, CrossfaderBus::A);
                                         cx.notify();
@@ -1789,16 +2013,25 @@ impl VoidCastStudioView {
                                     compact_btn(
                                         format!("l-bus-b-{layer_idx}"),
                                         "B",
-                                        if strip.bus == CrossfaderBus::B { p.preview } else { p.well_bg() },
                                         if strip.bus == CrossfaderBus::B {
-                                            p.preview_foreground
+                                            p.control_bg()
                                         } else {
-                                            p.muted_foreground
+                                            p.well_bg()
                                         },
-                                        if strip.bus == CrossfaderBus::B { p.preview } else { p.hairline() },
+                                        if strip.bus == CrossfaderBus::B {
+                                            p.preview
+                                        } else {
+                                            p.steel_tertiary()
+                                        },
+                                        if strip.bus == CrossfaderBus::B {
+                                            p.preview
+                                        } else {
+                                            p.hairline()
+                                        },
                                         1.5,
                                     )
-                                    .px(px(3.0))
+                                    .px(px(3.5))
+                                    .py(px(1.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workspace.set_layer_bus(layer_idx, CrossfaderBus::B);
                                         cx.notify();
@@ -1815,7 +2048,7 @@ impl VoidCastStudioView {
                     div()
                         .text_size(px(9.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.muted_foreground))
+                        .text_color(to_gpui_rgb(p.steel_tertiary()))
                         .child("V"),
                 )
                 .child(v_fader)
@@ -1824,7 +2057,7 @@ impl VoidCastStudioView {
                         .w(px(28.0))
                         .flex_shrink_0()
                         .text_size(px(9.5))
-                        .text_color(to_gpui_rgb(p.secondary_foreground))
+                        .text_color(to_gpui_rgb(p.silver_primary()))
                         .text_right()
                         .child(SharedString::from(format!("{op_pct}%"))),
                 )
@@ -1832,7 +2065,7 @@ impl VoidCastStudioView {
                     div()
                         .text_size(px(9.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.muted_foreground))
+                        .text_color(to_gpui_rgb(p.steel_tertiary()))
                         .child("A"),
                 )
                 .child(a_fader);
@@ -1842,13 +2075,13 @@ impl VoidCastStudioView {
                     div()
                         .text_size(px(8.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(to_gpui_rgb(p.cat_cyan()))
-                        .child(SharedString::from(format!("CC0{}", layer_idx + 1))),
+                        .text_color(to_gpui_rgb(p.preview))
+                        .child(SharedString::from(format!("CC0{}", ui_idx + 1))),
                 );
             }
             layer_strip = layer_strip.child(fader_row);
 
-            let mut cells = h_flex().flex_1().h_full().gap(px(2.5)).px(px(4.0)).py(px(2.0));
+            let mut cells = h_flex().flex_1().h_full().gap(px(3.0)).px(px(5.0)).py(px(3.0));
             for col in 0..VISIBLE_COLS as u16 {
                 cells = cells.child(self.render_clip_cell(layer_u16, col, false, cx));
             }
@@ -1904,9 +2137,11 @@ impl VoidCastStudioView {
 
         let deck_footer = h_flex()
             .w_full()
-            .h(px(22.0))
+            .h(px(24.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.panel_bg()))
+            .bg(panel_header_gradient(p))
+            .border_t_1()
+            .border_color(to_gpui_rgb(p.panel_seam()))
             .px(px(6.0))
             .justify_between()
             .items_center()
@@ -1919,7 +2154,7 @@ impl VoidCastStudioView {
                             "deck-0",
                             s.starter_deck_name,
                             if arena.active_deck == 0 { p.control_bg() } else { p.panel_bg() },
-                            if arena.active_deck == 0 { p.foreground } else { p.muted_foreground },
+                            if arena.active_deck == 0 { p.silver_primary() } else { p.steel_secondary() },
                             if arena.active_deck == 0 { p.primary } else { p.hairline() },
                             2.0,
                         )
@@ -1933,7 +2168,7 @@ impl VoidCastStudioView {
                             "deck-1",
                             s.deck_2_name,
                             if arena.active_deck == 1 { p.control_bg() } else { p.panel_bg() },
-                            if arena.active_deck == 1 { p.foreground } else { p.muted_foreground },
+                            if arena.active_deck == 1 { p.silver_primary() } else { p.steel_secondary() },
                             if arena.active_deck == 1 { p.primary } else { p.hairline() },
                             2.0,
                         )
@@ -1945,7 +2180,7 @@ impl VoidCastStudioView {
                     .child(micro_badge(
                         s.midi_bank_badge,
                         p.well_bg(),
-                        p.cat_violet(),
+                        p.steel_secondary(),
                         Some(p.hairline()),
                         2.0,
                     )),
@@ -1981,42 +2216,58 @@ impl VoidCastStudioView {
         for (proto, label) in protos {
             let active = active_proto == proto;
             proto_tabs = proto_tabs.child(
-                compact_btn(
-                    format!("sync-tab-{label}"),
-                    label,
-                    if active { p.control_bg() } else { p.well_bg() },
-                    if active { p.cat_cyan() } else { p.muted_foreground },
-                    if active { p.cat_cyan() } else { p.hairline() },
-                    2.0,
-                )
-                .px(px(6.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.pro_link.active_protocol = proto;
-                    cx.notify();
-                })),
+                div()
+                    .id(SharedString::from(format!("sync-tab-{label}")))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(to_gpui_rgb(if active { p.control_bg() } else { p.well_bg() }))
+                    .border_1()
+                    .border_color(to_gpui_rgb(if active { p.preview } else { p.hairline() }))
+                    .rounded(px(2.0))
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgb(if active {
+                        p.silver_primary()
+                    } else {
+                        p.steel_secondary()
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.pro_link.active_protocol = proto;
+                        cx.notify();
+                    }))
+                    .child(label),
             );
         }
 
-        // Phrase 1..4 dots
+        // Phrase 1..4 subtle monochrome step indicators
         let cur_beat = booth.decks[0].beat_in_bar.saturating_sub(1) as usize % 4;
-        let mut phrase_dots = h_flex().items_center().gap(px(2.5));
+        let mut phrase_dots = h_flex().items_center().gap(px(2.0));
         for b in 0..4usize {
             let lit = b == cur_beat;
             phrase_dots = phrase_dots.child(
                 div()
-                    .px(px(4.0))
+                    .px(px(4.5))
                     .py(px(0.5))
                     .rounded(px(1.5))
-                    .bg(to_gpui_rgb(if lit {
-                        if b == 0 { p.primary } else { p.cat_cyan() }
-                    } else {
-                        p.well_bg()
-                    }))
+                    .bg(to_gpui_rgb(if lit { p.control_bg() } else { p.well_bg() }))
                     .border_1()
-                    .border_color(to_gpui_rgb(p.hairline()))
+                    .border_color(to_gpui_rgb(if lit {
+                        if b == 0 { p.primary } else { p.silver_primary() }
+                    } else {
+                        p.hairline()
+                    }))
                     .text_size(px(8.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(if lit { p.primary_foreground } else { p.muted_foreground }))
+                    .text_color(to_gpui_rgb(if lit {
+                        p.silver_primary()
+                    } else {
+                        p.steel_tertiary()
+                    }))
                     .child(SharedString::from(format!("{}", b + 1))),
             );
         }
@@ -2025,30 +2276,31 @@ impl VoidCastStudioView {
 
         let header = h_flex()
             .w_full()
-            .h(px(22.0))
+            .h(px(24.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.control_bg()))
+            .bg(panel_header_gradient(p))
             .border_b_1()
-            .border_color(to_gpui_rgb(p.hairline()))
-            .px(px(6.0))
+            .border_color(to_gpui_rgb(p.panel_seam()))
+            .px(px(7.0))
             .justify_between()
             .items_center()
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
+                    .child(icon_svg("icons/radio.svg", px(11.0), p.steel_secondary()))
                     .child(proto_tabs)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .child(led_dot(true, p.signal_ok, p))
+                            .gap(px(4.5))
+                            .child(icon_svg("icons/link.svg", px(10.0), p.steel_tertiary()))
                             .child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(SharedString::from(format!(
-                                        "ProLink ● · StageLinQ ● · Link {}P · SMPTE {}",
+                                        "Pro DJ Link · StageLinQ · Link {}P · SMPTE {}",
                                         booth.link_peers, smpte_tc
                                     ))),
                             ),
@@ -2060,112 +2312,179 @@ impl VoidCastStudioView {
                     .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.steel_tertiary()))
                             .child(s.prolink_phrase_label),
                     )
                     .child(phrase_dots)
                     .child(
-                        compact_btn(
-                            "booth-sync-bpm",
-                            s.prolink_sync_btn,
-                            if booth.lock_to_master_bpm { p.cat_cyan() } else { p.well_bg() },
-                            if booth.lock_to_master_bpm { p.preview_foreground } else { p.muted_foreground },
-                            if booth.lock_to_master_bpm { p.cat_cyan() } else { p.hairline() },
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.pro_link.lock_to_master_bpm =
-                                !this.workspace.arena.pro_link.lock_to_master_bpm;
-                            this.workspace.arena.bpm = this.workspace.arena.pro_link.decks[0].bpm;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("booth-sync-bpm")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if booth.lock_to_master_bpm { p.control_bg() } else { p.well_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if booth.lock_to_master_bpm { p.preview } else { p.hairline() }))
+                            .rounded(px(2.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.pro_link.lock_to_master_bpm =
+                                    !this.workspace.arena.pro_link.lock_to_master_bpm;
+                                this.workspace.arena.bpm = this.workspace.arena.pro_link.decks[0].bpm;
+                                cx.notify();
+                            }))
+                            .child(led_dot(booth.lock_to_master_bpm, p.preview, p))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if booth.lock_to_master_bpm {
+                                        p.silver_primary()
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.prolink_sync_btn),
+                            ),
                     )
                     .child(
-                        compact_btn(
-                            "booth-autotrig",
-                            s.prolink_auto_trig,
-                            if booth.auto_trigger_on_track { p.signal_ok } else { p.well_bg() },
-                            if booth.auto_trigger_on_track { p.signal_ok_foreground } else { p.muted_foreground },
-                            if booth.auto_trigger_on_track { p.signal_ok } else { p.hairline() },
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.pro_link.auto_trigger_on_track =
-                                !this.workspace.arena.pro_link.auto_trigger_on_track;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("booth-autotrig")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if booth.auto_trigger_on_track { p.control_bg() } else { p.well_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if booth.auto_trigger_on_track { p.primary } else { p.hairline() }))
+                            .rounded(px(2.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.pro_link.auto_trigger_on_track =
+                                    !this.workspace.arena.pro_link.auto_trigger_on_track;
+                                cx.notify();
+                            }))
+                            .child(led_dot(booth.auto_trigger_on_track, p.primary, p))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if booth.auto_trigger_on_track {
+                                        p.silver_primary()
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.prolink_auto_trig),
+                            ),
                     ),
             );
 
+        // Structured 2-Row CDJ Deck Card + High-Definition 1.3px Waveform
         let deck_card = |deck: &DjDeckStatus, is_stagelinq: bool| {
             let name = if is_stagelinq {
                 format!("SC6000-{}", deck.deck_id)
             } else {
                 deck.player_name.to_string()
             };
-            let drop_text = if deck.drop_bars_countdown < 0 {
-                format!("DROP {} BARS · BAR {}.{}", deck.drop_bars_countdown, deck.bar_num, deck.beat_in_bar)
-            } else {
-                format!("CUE A READY · BAR {}.{}", deck.bar_num, deck.beat_in_bar)
-            };
+            let meta_row = format!(
+                "{:.2} BPM · {:+.1}% · {} · BAR {}.{} · {} / -{}",
+                deck.bpm,
+                deck.pitch_pct,
+                deck.key_camelot,
+                deck.bar_num,
+                deck.beat_in_bar,
+                format_mm_ss(deck.elapsed_sec),
+                format_mm_ss(deck.remaining_sec),
+            );
 
             v_flex()
                 .flex_1()
                 .h_full()
                 .bg(to_gpui_rgb(p.panel_bg()))
                 .border_1()
-                .border_color(to_gpui_rgb(if deck.on_air { p.destructive } else { p.hairline() }))
-                .rounded(px(2.0))
-                .px(px(6.0))
-                .py(px(3.0))
+                .border_color(to_gpui_rgb(if deck.on_air {
+                    p.destructive
+                } else {
+                    p.hairline()
+                }))
+                .rounded(px(2.5))
+                .px(px(7.0))
+                .py(px(3.5))
                 .gap(px(2.5))
+                // Row 1: Deck ID + ● ON-AIR / MASTER / PREVIEW + Track Title & Artist
                 .child(
                     h_flex()
                         .w_full()
-                        .justify_between()
                         .items_center()
-                        .gap(px(4.0))
+                        .justify_between()
+                        .gap(px(6.0))
                         .child(
                             h_flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .min_w_0()
                                 .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.0))
                                 .child(
                                     div()
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(p.foreground))
+                                        .text_color(to_gpui_rgb(p.steel_secondary()))
                                         .child(name),
                                 )
                                 .when(deck.on_air, |this| {
-                                    this.child(micro_badge(
-                                        s.prolink_on_air_badge,
-                                        p.destructive,
-                                        p.destructive_foreground,
-                                        None,
-                                        1.5,
-                                    ))
+                                    this.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .bg(to_gpui_rgb(p.well_bg()))
+                                            .border_1()
+                                            .border_color(to_gpui_rgb(p.destructive))
+                                            .rounded(px(2.0))
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .child(led_dot(true, p.destructive, p))
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(to_gpui_rgb(p.silver_primary()))
+                                                    .child(s.prolink_on_air_badge),
+                                            ),
+                                    )
                                 })
                                 .when(deck.is_master, |this| {
                                     this.child(micro_badge(
                                         s.prolink_master_badge,
-                                        p.primary,
-                                        p.primary_foreground,
-                                        None,
+                                        p.control_bg(),
+                                        p.steel_secondary(),
+                                        Some(p.hairline()),
                                         1.5,
                                     ))
                                 })
                                 .when(!deck.on_air, |this| {
-                                    this.child(micro_badge(
-                                        s.prolink_cue_badge,
-                                        p.preview,
-                                        p.preview_foreground,
-                                        None,
-                                        1.5,
-                                    ))
+                                    this.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .bg(to_gpui_rgb(p.well_bg()))
+                                            .border_1()
+                                            .border_color(to_gpui_rgb(p.preview))
+                                            .rounded(px(2.0))
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .child(led_dot(true, p.preview, p))
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(to_gpui_rgb(p.preview))
+                                                    .child(s.prolink_cue_badge),
+                                            ),
+                                    )
                                 })
                                 .child(
                                     div()
@@ -2173,7 +2492,7 @@ impl VoidCastStudioView {
                                         .min_w_0()
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui_rgb(p.secondary_foreground))
+                                        .text_color(to_gpui_rgb(p.silver_primary()))
                                         .truncate()
                                         .child(SharedString::from(format!(
                                             "{} — {}",
@@ -2181,45 +2500,22 @@ impl VoidCastStudioView {
                                         ))),
                                 ),
                         )
+                        // Row 2 right-aligned crisp tabular telemetry (or clean second sub-row)
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(5.0))
+                            div()
                                 .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(if deck.drop_bars_countdown < 0 {
-                                            p.cat_amber()
-                                        } else {
-                                            p.cat_cyan()
-                                        }))
-                                        .child(drop_text),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(to_gpui_rgb(p.foreground))
-                                        .child(SharedString::from(format!(
-                                            "{:.2} BPM ({:+.1}%) · {}",
-                                            deck.bpm, deck.pitch_pct, deck.key_camelot
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .text_color(to_gpui_rgb(p.muted_foreground))
-                                        .child(SharedString::from(format!(
-                                            "{} / -{}",
-                                            format_mm_ss(deck.elapsed_sec),
-                                            format_mm_ss(deck.remaining_sec)
-                                        ))),
-                                ),
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_gpui_rgb(p.steel_secondary()))
+                                .child(meta_row),
                         ),
                 )
-                .child(cdj_waveform_canvas(deck, arena.beat_phase, p).w_full().flex_1().min_h(px(26.0)))
+                .child(
+                    cdj_waveform_canvas(deck, arena.beat_phase, p)
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(32.0)),
+                )
         };
 
         let body: AnyElement = match active_proto {
@@ -2227,7 +2523,7 @@ impl VoidCastStudioView {
                 let is_slq = active_proto == ShowSyncProtocol::StageLinQ;
                 let mixer_label = if is_slq { "X1850 CH1–4" } else { "DJM-A9 CH1–4" };
                 let ch_levels = [0.92_f32, 0.22, 0.10, 0.08];
-                let mut mixer_bars = h_flex().w_full().h(px(36.0)).items_end().gap(px(3.0)).pt(px(2.0));
+                let mut mixer_bars = h_flex().w_full().h(px(38.0)).items_end().gap(px(3.0)).pt(px(2.0));
                 for (i, lvl) in ch_levels.into_iter().enumerate() {
                     mixer_bars = mixer_bars.child(
                         v_flex()
@@ -2238,7 +2534,7 @@ impl VoidCastStudioView {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(25.0))
+                                    .h(px(26.0))
                                     .bg(to_gpui_rgb(p.well_bg()))
                                     .border_1()
                                     .border_color(to_gpui_rgb(p.hairline()))
@@ -2251,13 +2547,17 @@ impl VoidCastStudioView {
                                         div()
                                             .w_full()
                                             .h(gpui::relative(lvl))
-                                            .bg(to_gpui_rgb(if i == 0 { p.destructive } else { p.cat_cyan() })),
+                                            .bg(to_gpui_rgb(if i == 0 {
+                                                p.destructive
+                                            } else {
+                                                p.steel_secondary()
+                                            })),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(8.0))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
                                     .child(SharedString::from(format!("{}", i + 1))),
                             ),
                     );
@@ -2273,14 +2573,15 @@ impl VoidCastStudioView {
                     .child(deck_card(&booth.decks[1], is_slq))
                     .child(
                         v_flex()
-                            .w(px(250.0))
+                            .w(px(240.0))
                             .h_full()
                             .flex_shrink_0()
                             .bg(to_gpui_rgb(p.panel_bg()))
                             .border_1()
                             .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.0))
-                            .p(px(4.0))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(4.0))
                             .gap(px(3.0))
                             .child(
                                 h_flex()
@@ -2289,8 +2590,8 @@ impl VoidCastStudioView {
                                     .child(
                                         div()
                                             .text_size(px(9.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.secondary_foreground))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui_rgb(p.silver_primary()))
                                             .child(if is_slq {
                                                 "SC6000-3/4 · UDP:51337"
                                             } else {
@@ -2300,7 +2601,7 @@ impl VoidCastStudioView {
                                     .child(
                                         div()
                                             .text_size(px(9.0))
-                                            .text_color(to_gpui_rgb(p.signal_ok))
+                                            .text_color(to_gpui_rgb(p.steel_secondary()))
                                             .child(mixer_label),
                                     ),
                             )
@@ -2308,7 +2609,7 @@ impl VoidCastStudioView {
                                 h_flex()
                                     .w_full()
                                     .flex_1()
-                                    .gap(px(4.0))
+                                    .gap(px(5.0))
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -2316,20 +2617,20 @@ impl VoidCastStudioView {
                                             .child(
                                                 div()
                                                     .text_size(px(9.0))
-                                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
                                                     .child("D3 STANDBY · USB-A"),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(9.0))
-                                                    .text_color(to_gpui_rgb(p.cat_cyan()))
+                                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                                     .child("D4 LINKED · 128.0"),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(8.5))
-                                                    .text_color(to_gpui_rgb(p.signal_ok))
-                                                    .child("TRACK ID -> C1 ARMED"),
+                                                    .text_color(to_gpui_rgb(p.silver_primary()))
+                                                    .child("SYNC · C1 ARMED"),
                                             ),
                                     )
                                     .child(div().w(px(76.0)).h_full().child(mixer_bars)),
@@ -2350,17 +2651,17 @@ impl VoidCastStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.signal_ok))
-                                .child("ABLETON LINK SIDECAR (R12 ISOLATED)"),
+                                .text_color(to_gpui_rgb(p.silver_primary()))
+                                .child(s.link_banner_title),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(to_gpui_rgb(p.secondary_foreground))
+                                .text_color(to_gpui_rgb(p.steel_secondary()))
                                 .child(s.link_peers_label),
                         ),
                 )
-                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(52.0)))
+                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(54.0)))
                 .into_any_element(),
             ShowSyncProtocol::SmpteLtc => h_flex()
                 .w_full()
@@ -2375,23 +2676,23 @@ impl VoidCastStudioView {
                             div()
                                 .text_xl()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.primary))
+                                .text_color(to_gpui_rgb(p.silver_primary()))
                                 .child(SharedString::from(format!("TC  {smpte_tc}"))),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(to_gpui_rgb(p.secondary_foreground))
+                                .text_color(to_gpui_rgb(p.steel_secondary()))
                                 .child(s.smpte_lock_label),
                         ),
                 )
-                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(52.0)))
+                .child(cdj_waveform_canvas(&booth.decks[0], arena.beat_phase, p).w(px(620.0)).h(px(54.0)))
                 .into_any_element(),
         };
 
         v_flex()
             .w_full()
-            .h(px(98.0))
+            .h(px(102.0))
             .flex_shrink_0()
             .bg(to_gpui_rgb(p.well_bg()))
             .border_y_1()
@@ -2424,8 +2725,10 @@ impl VoidCastStudioView {
             } else {
                 p.hairline()
             }))
-            .rounded(px(2.0))
+            .rounded(px(2.5))
             .overflow_hidden()
+            // 2px Broadcast Crimson top tally bar on PROGRAM
+            .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.destructive)))
             .when_some(self.gpu.program_image.clone(), |this, img_arc| {
                 this.child(
                     img(ImageSource::Render(img_arc))
@@ -2434,7 +2737,7 @@ impl VoidCastStudioView {
                 )
             })
             .when(arena.blackout, |this| {
-                this.child(div().absolute().top(px(4.0)).left(px(4.0)).child(micro_badge(
+                this.child(div().absolute().top(px(6.0)).left(px(5.0)).child(micro_badge(
                     s.blackout_active,
                     p.destructive,
                     p.destructive_foreground,
@@ -2443,7 +2746,7 @@ impl VoidCastStudioView {
                 )))
             })
             .when(arena.show_test_card, |this| {
-                this.child(div().absolute().top(px(4.0)).right(px(4.0)).child(micro_badge(
+                this.child(div().absolute().top(px(6.0)).right(px(5.0)).child(micro_badge(
                     s.test_card_badge,
                     p.preview,
                     p.preview_foreground,
@@ -2460,8 +2763,10 @@ impl VoidCastStudioView {
             .bg(to_gpui_rgb(p.well_bg()))
             .border_1()
             .border_color(to_gpui_rgb(p.hairline()))
-            .rounded(px(2.0))
+            .rounded(px(2.5))
             .overflow_hidden()
+            // 2px Muted Steel Blue top tally bar on PREVIEW
+            .child(div().w_full().h(px(2.0)).bg(to_gpui_rgb(p.preview)))
             .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
                 this.child(
                     img(ImageSource::Render(img_arc))
@@ -2473,87 +2778,87 @@ impl VoidCastStudioView {
         v_flex()
             .size_full()
             .bg(to_gpui_rgb(p.panel_bg()))
-            .p(px(5.0))
-            .gap(px(4.0))
+            .child(panel_header_bar(
+                Some("icons/monitor.svg"),
+                s.output_monitor,
+                Some(
+                    h_flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(led_dot(!arena.blackout, p.destructive, p))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(to_gpui_rgb(p.steel_secondary()))
+                                .child("1920×1080 60fps"),
+                        )
+                        .child(micro_badge(
+                            s.armed_badge,
+                            p.well_bg(),
+                            p.steel_secondary(),
+                            Some(p.hairline()),
+                            2.0,
+                        ))
+                        .into_any_element(),
+                ),
+                p,
+            ))
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(led_dot(!arena.blackout, p.destructive, p))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.foreground))
-                                    .child(s.output_monitor),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
-                                    .child("1920×1080 60fps"),
-                            ),
-                    )
-                    .child(micro_badge(
-                        s.armed_badge,
-                        p.well_bg(),
-                        p.signal_ok,
-                        Some(p.hairline()),
-                        1.5,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(4.0))
-                    .child(prog_box)
-                    .child(stereo_vu_canvas(fft_l, fft_r, p).w(px(26.0)).h_full()),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
+                    .p(px(5.0))
+                    .gap(px(5.0))
                     .child(
                         h_flex()
-                            .items_center()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
                             .gap(px(4.0))
-                            .child(led_dot(true, p.preview, p))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.secondary_foreground))
-                                    .child(s.preview_monitor),
-                            ),
+                            .child(prog_box)
+                            .child(stereo_vu_canvas(fft_l, fft_r, p).w(px(24.0)).h_full()),
                     )
                     .child(
-                        compact_btn(
-                            "pvw-take-btn",
-                            if arena.take_active { "TAKE..." } else { s.trigger_btn },
-                            p.primary,
-                            p.primary_foreground,
-                            p.primary,
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.start_take_transition();
-                            cx.notify();
-                        })),
-                    ),
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .child(led_dot(true, p.preview, p))
+                                    .child(icon_svg("icons/eye.svg", px(11.0), p.steel_secondary()))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui_rgb(p.silver_primary()))
+                                            .child(s.preview_monitor),
+                                    ),
+                            )
+                            .child(
+                                hardware_keycap(
+                                    "pvw-take-btn",
+                                    if arena.take_active { "TAKE..." } else { s.trigger_btn },
+                                    Some("icons/play.svg"),
+                                    p.primary,
+                                    true,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.start_take_transition();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(pvw_box),
             )
-            .child(pvw_box)
     }
 
     // -------------------------------------------------------------------------
-    // SHARED: 8-KNOB ROTARY DASHBOARD (D1..D8 USER MAPPED ENCODERS)
+    // SHARED: 8-KNOB ROTARY DASHBOARD (D1..D8 MACHINED ENCODERS)
     // -------------------------------------------------------------------------
     fn render_knob_dashboard(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
@@ -2561,24 +2866,20 @@ impl VoidCastStudioView {
         let arena = &self.workspace.arena;
         let view = cx.entity().clone();
         let fft_mod = (0.5 + 0.5 * (arena.beat_phase * std::f32::consts::TAU).sin()).clamp(0.0, 1.0);
-        let knob_accents = [
-            p.primary,
-            p.cat_cyan(),
-            p.signal_ok,
-            p.cat_violet(),
-            p.destructive,
-            p.preview,
-            p.cat_amber(),
-            p.cat_slate(),
-        ];
 
-        let mut row1 = h_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-        let mut row2 = h_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-        for (idx, &accent) in knob_accents.iter().enumerate() {
+        let mut row1 = h_flex().w_full().flex_1().min_h_0().gap(px(3.5));
+        let mut row2 = h_flex().w_full().flex_1().min_h_0().gap(px(3.5));
+        for idx in 0..8usize {
             let k = &arena.knobs[idx];
             let v_chg = view.clone();
             let v_rst = view.clone();
             let def_v = k.default_value;
+            // Strict 3-color semantic budget: warm terracotta for direct dials, muted steel blue if modulated
+            let accent = if k.mod_source != ModSource::None && k.value > 0.01 {
+                p.preview
+            } else {
+                p.primary
+            };
             let knob = rotary_knob_widget(
                 RotaryKnobSpec {
                     elem_id: if compact { "oa" } else { "au" },
@@ -2619,17 +2920,23 @@ impl VoidCastStudioView {
             .w_full()
             .gap(px(3.0))
             .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.muted_foreground))
-                    .child(s.knobs_title),
+                h_flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icon_svg("icons/sliders.svg", px(10.5), p.steel_tertiary()))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.steel_secondary()))
+                            .child(s.knobs_title),
+                    ),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .h(px(if compact { 126.0 } else { 104.0 }))
-                    .gap(px(3.0))
+                    .h(px(if compact { 126.0 } else { 108.0 }))
+                    .gap(px(3.5))
                     .child(row1)
                     .child(row2),
             )
@@ -2868,7 +3175,7 @@ impl VoidCastStudioView {
                             label: s.fx_opacity_label.into(),
                             value_text: SharedString::from(format!("{:.0}%", fx.opacity * 100.0)),
                             norm: fx.opacity,
-                            fill_color: if active { p.signal_ok } else { p.hairline() },
+                            fill_color: if active { p.primary } else { p.hairline() },
                             danger_mode: false,
                             bipolar: false,
                             mod_source: fx.mod_source,
@@ -2927,12 +3234,15 @@ impl VoidCastStudioView {
                                             }
                                             cx.notify();
                                         }))
-                                        .child(
-                                            div()
-                                                .text_size(px(9.0))
-                                                .text_color(to_gpui_rgb(p.muted_foreground))
-                                                .child(if fx.expanded { "▾" } else { "▸" }),
-                                        )
+                                        .child(icon_svg(
+                                            if fx.expanded {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-right.svg"
+                                            },
+                                            px(10.0),
+                                            p.steel_secondary(),
+                                        ))
                                         .child(
                                             div()
                                                 .text_size(px(10.0))
@@ -2968,7 +3278,7 @@ impl VoidCastStudioView {
                                                     }
                                                     cx.notify();
                                                 }))
-                                                .child(led_dot(active, p.signal_ok, p)),
+                                                .child(led_dot(active, p.primary, p)),
                                         ),
                                 ),
                         );
@@ -3003,7 +3313,7 @@ impl VoidCastStudioView {
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(to_gpui_rgb(p.preview))
-                                    .child(s.layer_names[layer_idx]),
+                                    .child(ui_layer_name(layer_idx, s)),
                             ),
                     )
                     .child(sl_op)
@@ -3018,15 +3328,15 @@ impl VoidCastStudioView {
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(s.effects_stack_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(9.0))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
                                     .child(SharedString::from(format!(
-                                        "{} WGSL",
+                                        "{} FX",
                                         arena.effects_stack.len()
                                     ))),
                             ),
@@ -3109,7 +3419,7 @@ impl VoidCastStudioView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.signal_ok))
+                                    .text_color(to_gpui_rgb(p.silver_primary()))
                                     .child(SharedString::from(format!(
                                         "{} / {} MB",
                                         snap.vram_used_mb, snap.vram_limit_mb
@@ -3120,16 +3430,16 @@ impl VoidCastStudioView {
                         h_flex()
                             .gap(px(6.0))
                             .child(micro_badge(
-                                s.comp_tier0_pill,
+                                s.comp_failsafe_pill,
                                 p.well_bg(),
-                                p.signal_ok,
+                                p.steel_secondary(),
                                 Some(p.hairline()),
                                 2.0,
                             ))
                             .child(micro_badge(
                                 s.comp_preflight_pill,
                                 p.well_bg(),
-                                p.signal_ok,
+                                p.silver_primary(),
                                 Some(p.hairline()),
                                 2.0,
                             )),
@@ -3170,13 +3480,13 @@ impl VoidCastStudioView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(p.signal_ok))
+                                    .text_color(to_gpui_rgb(p.silver_primary()))
                                     .child(s.ng_pull_eval),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_tertiary()))
                                     .child(s.ng_lazy_skipped),
                             ),
                     )
@@ -3236,55 +3546,94 @@ impl VoidCastStudioView {
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(2.5))
+                    .gap(px(3.0))
                     .child(
-                        compact_btn("tr-prev", "⏮", p.well_bg(), p.secondary_foreground, p.hairline(), 2.0)
+                        div()
+                            .id("tr-prev")
+                            .p(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(keycap_gradient(p))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.hairline()))
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.arena.clip_playhead = this.workspace.arena.clip_in_norm;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon_svg("icons/skip-back.svg", px(11.0), p.silver_primary())),
                     )
                     .child(
-                        compact_btn(
-                            "tr-rev",
-                            "◀",
-                            if arena.clip_reverse { p.preview } else { p.well_bg() },
-                            if arena.clip_reverse { p.preview_foreground } else { p.secondary_foreground },
-                            p.hairline(),
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.clip_reverse = !this.workspace.arena.clip_reverse;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("tr-rev")
+                            .p(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(keycap_gradient(p))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.clip_reverse {
+                                p.preview
+                            } else {
+                                p.hairline()
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.clip_reverse = !this.workspace.arena.clip_reverse;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/chevron-left.svg",
+                                px(11.0),
+                                if arena.clip_reverse { p.preview } else { p.silver_primary() },
+                            )),
                     )
                     .child(
-                        compact_btn(
-                            "tr-play",
-                            if arena.clip_playing { "▶" } else { "⏸" },
-                            if arena.clip_playing { p.primary } else { p.well_bg() },
-                            if arena.clip_playing { p.primary_foreground } else { p.secondary_foreground },
-                            p.hairline(),
-                            2.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.clip_playing = !this.workspace.arena.clip_playing;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("tr-play")
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(keycap_gradient(p))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.clip_playing {
+                                p.primary
+                            } else {
+                                p.hairline()
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.clip_playing = !this.workspace.arena.clip_playing;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                if arena.clip_playing {
+                                    "icons/pause.svg"
+                                } else {
+                                    "icons/play.svg"
+                                },
+                                px(11.0),
+                                if arena.clip_playing { p.primary } else { p.silver_primary() },
+                            )),
                     )
                     .child(
-                        compact_btn("tr-next", "⏭", p.well_bg(), p.secondary_foreground, p.hairline(), 2.0)
+                        div()
+                            .id("tr-next")
+                            .p(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(keycap_gradient(p))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.hairline()))
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.arena.clip_playhead = this.workspace.arena.clip_out_norm;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon_svg("icons/skip-forward.svg", px(11.0), p.silver_primary())),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(to_gpui_rgb(p.foreground))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgb(p.silver_primary()))
                     .child(timecode_str),
             );
 
@@ -3295,13 +3644,13 @@ impl VoidCastStudioView {
                 compact_btn(
                     "pm-loop",
                     s.play_mode_loop,
-                    if arena.clip_play_mode == ClipPlayMode::Loop { p.preview } else { p.well_bg() },
+                    if arena.clip_play_mode == ClipPlayMode::Loop { p.control_bg() } else { p.well_bg() },
                     if arena.clip_play_mode == ClipPlayMode::Loop {
-                        p.preview_foreground
+                        p.silver_primary()
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     },
-                    p.hairline(),
+                    if arena.clip_play_mode == ClipPlayMode::Loop { p.preview } else { p.hairline() },
                     2.0,
                 )
                 .flex_1()
@@ -3315,13 +3664,13 @@ impl VoidCastStudioView {
                 compact_btn(
                     "pm-bounce",
                     s.play_mode_bounce,
-                    if arena.clip_play_mode == ClipPlayMode::Bounce { p.preview } else { p.well_bg() },
+                    if arena.clip_play_mode == ClipPlayMode::Bounce { p.control_bg() } else { p.well_bg() },
                     if arena.clip_play_mode == ClipPlayMode::Bounce {
-                        p.preview_foreground
+                        p.silver_primary()
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     },
-                    p.hairline(),
+                    if arena.clip_play_mode == ClipPlayMode::Bounce { p.preview } else { p.hairline() },
                     2.0,
                 )
                 .flex_1()
@@ -3335,13 +3684,13 @@ impl VoidCastStudioView {
                 compact_btn(
                     "pm-oneshot",
                     s.play_mode_oneshot,
-                    if arena.clip_play_mode == ClipPlayMode::OneShot { p.preview } else { p.well_bg() },
+                    if arena.clip_play_mode == ClipPlayMode::OneShot { p.control_bg() } else { p.well_bg() },
                     if arena.clip_play_mode == ClipPlayMode::OneShot {
-                        p.preview_foreground
+                        p.silver_primary()
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     },
-                    p.hairline(),
+                    if arena.clip_play_mode == ClipPlayMode::OneShot { p.preview } else { p.hairline() },
                     2.0,
                 )
                 .flex_1()
@@ -3357,16 +3706,20 @@ impl VoidCastStudioView {
                     "pm-pause",
                     s.play_mode_pause,
                     if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
-                        p.primary
+                        p.control_bg()
                     } else {
                         p.well_bg()
                     },
                     if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
-                        p.primary_foreground
+                        p.primary
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     },
-                    p.hairline(),
+                    if arena.clip_play_mode == ClipPlayMode::Pause || !arena.clip_playing {
+                        p.primary
+                    } else {
+                        p.hairline()
+                    },
                     2.0,
                 )
                 .flex_1()
@@ -3386,7 +3739,7 @@ impl VoidCastStudioView {
             div()
                 .w(px(52.0))
                 .text_size(px(10.0))
-                .text_color(to_gpui_rgb(p.muted_foreground))
+                .text_color(to_gpui_rgb(p.steel_secondary()))
                 .child(s.beat_loopr_label),
         );
         for (code, lbl) in loopr_opts {
@@ -3395,8 +3748,8 @@ impl VoidCastStudioView {
                 compact_btn(
                     format!("loopr-{code}"),
                     lbl,
-                    if active { p.primary } else { p.well_bg() },
-                    if active { p.primary_foreground } else { p.secondary_foreground },
+                    if active { p.control_bg() } else { p.well_bg() },
+                    if active { p.primary } else { p.steel_secondary() },
                     if active { p.primary } else { p.hairline() },
                     2.0,
                 )
@@ -3416,7 +3769,7 @@ impl VoidCastStudioView {
             div()
                 .w(px(52.0))
                 .text_size(px(10.0))
-                .text_color(to_gpui_rgb(p.muted_foreground))
+                .text_color(to_gpui_rgb(p.steel_secondary()))
                 .child(s.cue_label),
         );
         for idx in 0..6usize {
@@ -3427,18 +3780,24 @@ impl VoidCastStudioView {
                     format!("cue-btn-{idx}"),
                     format!("{}", idx + 1),
                     if active {
-                        p.preview
-                    } else if cue_pos.is_some() {
                         p.control_bg()
+                    } else if cue_pos.is_some() {
+                        p.panel_header_bg()
                     } else {
                         p.well_bg()
                     },
                     if active {
-                        p.preview_foreground
+                        p.primary
                     } else {
-                        p.secondary_foreground
+                        p.steel_secondary()
                     },
-                    if cue_pos.is_some() { p.preview } else { p.hairline() },
+                    if active {
+                        p.primary
+                    } else if cue_pos.is_some() {
+                        p.preview
+                    } else {
+                        p.hairline()
+                    },
                     2.0,
                 )
                 .flex_1()
@@ -3499,7 +3858,7 @@ impl VoidCastStudioView {
                 label: s.clip_in_label.into(),
                 value_text: SharedString::from(format!("{:.0}%", arena.clip_in_norm * 100.0)),
                 norm: arena.clip_in_norm,
-                fill_color: p.signal_ok,
+                fill_color: p.steel_secondary(),
                 danger_mode: false,
                 bipolar: false,
                 mod_source: ModSource::None,
@@ -3536,7 +3895,7 @@ impl VoidCastStudioView {
                 label: s.clip_out_label.into(),
                 value_text: SharedString::from(format!("{:.0}%", arena.clip_out_norm * 100.0)),
                 norm: arena.clip_out_norm,
-                fill_color: p.signal_ok,
+                fill_color: p.steel_secondary(),
                 danger_mode: false,
                 bipolar: false,
                 mod_source: ModSource::None,
@@ -3622,7 +3981,7 @@ impl VoidCastStudioView {
                                 }
                             ),
                             p.control_bg(),
-                            p.cat_cyan(),
+                            p.silver_primary(),
                             p.hairline(),
                             2.0,
                         )
@@ -3647,16 +4006,20 @@ impl VoidCastStudioView {
                                 }
                             ),
                             if arena.autopilot == AutopilotMode::Next {
-                                p.signal_ok
-                            } else {
                                 p.control_bg()
+                            } else {
+                                p.well_bg()
                             },
                             if arena.autopilot == AutopilotMode::Next {
-                                p.signal_ok_foreground
+                                p.primary
                             } else {
-                                p.secondary_foreground
+                                p.steel_secondary()
                             },
-                            p.hairline(),
+                            if arena.autopilot == AutopilotMode::Next {
+                                p.primary
+                            } else {
+                                p.hairline()
+                            },
                             2.0,
                         )
                         .flex_1()
@@ -3695,7 +4058,7 @@ impl VoidCastStudioView {
                     .child(micro_badge(
                         s.bpm_sync_pill,
                         p.well_bg(),
-                        p.preview,
+                        p.steel_secondary(),
                         Some(p.hairline()),
                         1.5,
                     )),
@@ -3930,13 +4293,13 @@ impl VoidCastStudioView {
                                         compact_btn(
                                             format!("midi-lrn-{idx}"),
                                             s.midi_learn_btn,
-                                            if is_learning { p.primary } else { p.control_bg() },
+                                            if is_learning { p.control_bg() } else { p.panel_bg() },
                                             if is_learning {
-                                                p.primary_foreground
+                                                p.primary
                                             } else {
-                                                p.cat_cyan()
+                                                p.silver_primary()
                                             },
-                                            p.hairline(),
+                                            if is_learning { p.primary } else { p.hairline() },
                                             2.0,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3977,7 +4340,7 @@ impl VoidCastStudioView {
                             .text_color(to_gpui_rgb(if arena.midi_learn_armed.is_some() {
                                 p.primary
                             } else {
-                                p.cat_cyan()
+                                p.steel_secondary()
                             }))
                             .child(s.midi_learn_waiting),
                     )
@@ -3985,7 +4348,6 @@ impl VoidCastStudioView {
                     .into_any_element()
             }
             ArenaBrowserTab::Effects | ArenaBrowserTab::Sources => {
-                let cat_colors = [p.cat_amber(), p.cat_violet(), p.cat_cyan(), p.signal_ok];
                 let mut cat_pills = h_flex().w_full().gap(px(2.5));
                 for c_idx in 0..4u8 {
                     let sel = arena.browser_category == c_idx;
@@ -3994,8 +4356,8 @@ impl VoidCastStudioView {
                             format!("br-cat-{c_idx}"),
                             s.browser_cat_names[usize::from(c_idx)],
                             if sel { p.control_bg() } else { p.well_bg() },
-                            if sel { cat_colors[usize::from(c_idx)] } else { p.muted_foreground },
-                            if sel { cat_colors[usize::from(c_idx)] } else { p.hairline() },
+                            if sel { p.silver_primary() } else { p.steel_secondary() },
+                            if sel { p.preview } else { p.hairline() },
                             2.0,
                         )
                         .flex_1()
@@ -4018,7 +4380,7 @@ impl VoidCastStudioView {
                 let mut mount_target: (bool, u8, &'static str) = (false, 0, "");
 
                 if arena.browser_tab == ArenaBrowserTab::Effects {
-                    for (idx, (name, cost, cat, desc)) in s.browser_effects.iter().enumerate() {
+                    for (idx, (name, cost, _cat, desc)) in s.browser_effects.iter().enumerate() {
                         if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
                             continue;
                         }
@@ -4058,18 +4420,16 @@ impl VoidCastStudioView {
                                     h_flex()
                                         .items_center()
                                         .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .w(px(5.0))
-                                                .h(px(5.0))
-                                                .rounded(px(2.5))
-                                                .bg(to_gpui_rgb(cat_colors[usize::from(*cat) % 4])),
-                                        )
+                                        .child(icon_svg(
+                                            "icons/sparkles.svg",
+                                            px(10.5),
+                                            if is_enabled { p.primary } else { p.steel_tertiary() },
+                                        ))
                                         .child(
                                             div()
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgb(p.foreground))
+                                                .text_color(to_gpui_rgb(p.silver_primary()))
                                                 .child(*name),
                                         ),
                                 )
@@ -4080,15 +4440,15 @@ impl VoidCastStudioView {
                                         .child(
                                             div()
                                                 .text_size(px(9.0))
-                                                .text_color(to_gpui_rgb(p.muted_foreground))
+                                                .text_color(to_gpui_rgb(p.steel_tertiary()))
                                                 .child(*cost),
                                         )
-                                        .child(led_dot(is_enabled, p.signal_ok, p)),
+                                        .child(led_dot(is_enabled, p.primary, p)),
                                 ),
                         );
                     }
                 } else {
-                    for (idx, (name, cost, cat, desc)) in s.browser_sources.iter().enumerate() {
+                    for (idx, (name, cost, _cat, desc)) in s.browser_sources.iter().enumerate() {
                         if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
                             continue;
                         }
@@ -4139,18 +4499,11 @@ impl VoidCastStudioView {
                                         .gap(px(4.0))
                                         .child(
                                             div()
-                                                .w(px(4.0))
-                                                .h(px(4.0))
-                                                .rounded(px(2.0))
-                                                .bg(to_gpui_rgb(cat_colors[usize::from(*cat) % 4])),
-                                        )
-                                        .child(
-                                            div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgb(p.foreground))
+                                                .text_color(to_gpui_rgb(p.silver_primary()))
                                                 .truncate()
                                                 .child(*name),
                                         ),
@@ -4158,7 +4511,7 @@ impl VoidCastStudioView {
                                 .child(
                                     div()
                                         .text_size(px(9.0))
-                                        .text_color(to_gpui_rgb(p.muted_foreground))
+                                        .text_color(to_gpui_rgb(p.steel_tertiary()))
                                         .child(*cost),
                                 ),
                         );
@@ -4182,7 +4535,7 @@ impl VoidCastStudioView {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(9.5))
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_color(to_gpui_rgb(p.steel_secondary()))
                             .truncate()
                             .child(footer_desc),
                     )
@@ -4191,13 +4544,13 @@ impl VoidCastStudioView {
                             "br-mount-btn",
                             s.browser_mount_btn,
                             p.control_bg(),
-                            p.foreground,
+                            p.silver_primary(),
                             p.hairline(),
                             2.0,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_fx_mount {
-                                this.workspace.toggle_or_add_effect(mount_id, mount_name, "WGSL");
+                                this.workspace.toggle_or_add_effect(mount_id, mount_name, "FX");
                             } else {
                                 this.mount_source_to_slot(mount_id, mount_name);
                             }
@@ -4228,7 +4581,7 @@ impl VoidCastStudioView {
     }
 
     // -------------------------------------------------------------------------
-    // 9. BOTTOM HARDWARE TELEMETRY STATUS BAR (22px)
+    // 9. BOTTOM QUIET MONOCHROME BROADCAST STATUS BAR (22px)
     // -------------------------------------------------------------------------
     fn render_hardware_status_bar(&self, on_air: bool) -> Div {
         let p = self.theme.palette;
@@ -4239,23 +4592,24 @@ impl VoidCastStudioView {
 
         let left_text = if on_air {
             format!(
-                "{} · {} · PRO DJ LINK UDP:50001 · STAGELINQ UDP:51337 · LINK {}P",
-                s.on_air_lock_strip, s.midi_status_footer, arena.pro_link.link_peers
+                "{}  |  Pro DJ Link · StageLinQ · Link · SMPTE {}  |  {}",
+                s.on_air_lock_strip, tc, s.midi_status_footer
             )
         } else {
             format!(
-                "{} · PRO DJ LINK [4×CDJ-3000 · DJM-A9] · STAGELINQ [●] · OSC :7000 · ART-NET U01 · SMPTE {}",
-                s.midi_status_footer, tc
+                "Pro DJ Link · StageLinQ · Link · SMPTE {}  |  {}",
+                tc, s.midi_status_footer
             )
         };
 
+        let gpu_short = self.gpu.adapter_name().replace("NVIDIA GeForce ", "");
         let right_text = format!(
-            "{} {} · {:.1} FPS · {} 丢帧 · {:.1}ms · 0 B/f",
-            self.gpu.adapter_name(),
-            self.gpu.backend_name().to_uppercase(),
+            "1920×1080 · {:.1} fps · {} 丢帧 · {}  |  {} · {}",
             snap.fps,
             snap.dropped_frames,
-            self.gpu.last_render_ms
+            s.status_output_ready,
+            self.gpu.backend_name().to_uppercase(),
+            gpu_short,
         );
 
         h_flex()
@@ -4271,14 +4625,14 @@ impl VoidCastStudioView {
             .child(
                 div()
                     .text_size(px(9.5))
-                    .text_color(to_gpui_rgb(p.muted_foreground))
+                    .text_color(to_gpui_rgb(p.steel_secondary()))
                     .child(left_text),
             )
             .child(
                 div()
                     .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(p.signal_ok))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_gpui_rgb(p.steel_secondary()))
                     .child(right_text),
             )
     }
@@ -4395,13 +4749,13 @@ impl VoidCastStudioView {
         let main_split = v_resizable("studio-v-split")
             .child(
                 resizable_panel()
-                    .size(px(400.0))
-                    .size_range(px(300.0)..px(540.0))
+                    .size(px(442.0))
+                    .size_range(px(320.0)..px(560.0))
                     .child(self.render_clip_matrix_panel(cx)),
             )
             .child(
                 resizable_panel()
-                    .size(px(410.0))
+                    .size(px(434.0))
                     .size_range(px(280.0)..px(540.0))
                     .child(
                         v_flex()
@@ -4447,9 +4801,9 @@ impl VoidCastStudioView {
             .w_full()
             .h(px(32.0))
             .flex_shrink_0()
-            .bg(to_gpui_rgb(p.panel_bg()))
+            .bg(panel_header_gradient(p))
             .border_b_1()
-            .border_color(to_gpui_rgb(p.hairline()))
+            .border_color(to_gpui_rgb(p.panel_seam()))
             .px(px(10.0))
             .justify_between()
             .items_center()
@@ -4460,8 +4814,8 @@ impl VoidCastStudioView {
                     .when_some(self.logo_image.clone(), |this, logo| {
                         this.child(
                             img(ImageSource::Render(logo))
-                                .w(px(18.0))
-                                .h(px(18.0))
+                                .w(px(16.0))
+                                .h(px(16.0))
                                 .object_fit(ObjectFit::Contain),
                         )
                     })
@@ -4476,28 +4830,28 @@ impl VoidCastStudioView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.foreground))
+                            .text_color(to_gpui_rgb(p.silver_primary()))
                             .child(SharedString::from(format!("TC {tc}"))),
                     )
                     .child(micro_badge(
                         SharedString::from(format!(
-                            "PRO-LINK {:.2} BPM · DROP {} BARS",
-                            deck0.bpm, deck0.drop_bars_countdown
+                            "{:.2} BPM · BAR {}.{}",
+                            deck0.bpm, deck0.bar_num, deck0.beat_in_bar
                         )),
                         p.well_bg(),
-                        p.cat_cyan(),
+                        p.steel_secondary(),
                         Some(p.hairline()),
                         2.0,
                     ))
                     .child(micro_badge(
                         SharedString::from(format!(
-                            "{} · {:.1} FPS · {}",
+                            "{} · {:.1} fps · {}",
                             self.gpu.adapter_name().replace("NVIDIA GeForce ", ""),
                             snap.fps,
                             s.on_air_lock_badge
                         )),
                         p.well_bg(),
-                        p.signal_ok,
+                        p.steel_secondary(),
                         Some(p.hairline()),
                         2.0,
                     )),
@@ -4507,47 +4861,83 @@ impl VoidCastStudioView {
                     .items_center()
                     .gap(px(5.0))
                     .child(
-                        compact_btn(
-                            "onair-midi-tog",
-                            s.midi_map_btn,
-                            if arena.show_midi_map { p.cat_violet() } else { p.control_bg() },
-                            if arena.show_midi_map { p.primary_foreground } else { p.secondary_foreground },
-                            if arena.show_midi_map { p.cat_violet() } else { p.hairline() },
-                            2.5,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
-                            cx.notify();
-                        })),
+                        div()
+                            .id("onair-midi-tog")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if arena.show_midi_map { p.control_bg() } else { p.panel_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if arena.show_midi_map { p.preview } else { p.hairline() }))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.arena.show_midi_map = !this.workspace.arena.show_midi_map;
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/midi.svg",
+                                px(11.0),
+                                if arena.show_midi_map { p.preview } else { p.steel_secondary() },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if arena.show_midi_map {
+                                        p.preview
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.midi_map_btn),
+                            ),
                     )
                     .child(
-                        compact_btn(
-                            "onair-hotfix-btn",
-                            s.hotfix_overlay_btn,
-                            if hotfix.open { p.primary } else { p.control_bg() },
-                            if hotfix.open {
-                                p.primary_foreground
-                            } else {
-                                p.secondary_foreground
-                            },
-                            if hotfix.open { p.primary } else { p.hairline() },
-                            2.5,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.workspace.hotfix.open {
-                                this.workspace.hotfix.open = false;
-                            } else {
-                                this.workspace.open_hotfix_overlay();
-                            }
-                            cx.notify();
-                        })),
+                        div()
+                            .id("onair-hotfix-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(if hotfix.open { p.control_bg() } else { p.panel_bg() }))
+                            .border_1()
+                            .border_color(to_gpui_rgb(if hotfix.open { p.primary } else { p.hairline() }))
+                            .rounded(px(2.5))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.workspace.hotfix.open {
+                                    this.workspace.hotfix.open = false;
+                                } else {
+                                    this.workspace.open_hotfix_overlay();
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                "icons/sliders.svg",
+                                px(11.0),
+                                if hotfix.open { p.primary } else { p.steel_secondary() },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(if hotfix.open {
+                                        p.silver_primary()
+                                    } else {
+                                        p.steel_secondary()
+                                    }))
+                                    .child(s.hotfix_overlay_btn),
+                            ),
                     )
                     .child(
                         compact_btn(
                             "onair-lang",
                             self.locale.toggle_label(),
-                            p.control_bg(),
-                            p.secondary_foreground,
+                            p.panel_bg(),
+                            p.steel_secondary(),
                             p.hairline(),
                             2.5,
                         )
@@ -4556,18 +4946,30 @@ impl VoidCastStudioView {
                         })),
                     )
                     .child(
-                        compact_btn(
-                            "onair-exit",
-                            s.exit_on_air,
-                            p.well_bg(),
-                            p.secondary_foreground,
-                            p.hairline(),
-                            2.5,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.exit_on_air();
-                            cx.notify();
-                        })),
+                        div()
+                            .id("onair-exit")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(to_gpui_rgb(p.well_bg()))
+                            .border_1()
+                            .border_color(to_gpui_rgb(p.hairline()))
+                            .rounded(px(2.5))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.exit_on_air();
+                                cx.notify();
+                            }))
+                            .child(icon_svg("icons/unlock.svg", px(10.5), p.steel_secondary()))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgb(p.silver_primary()))
+                                    .child(s.exit_on_air),
+                            ),
                     ),
             );
 
@@ -4576,7 +4978,7 @@ impl VoidCastStudioView {
         let fft_r = (0.30 + 0.58 * (self.elapsed_sec * 4.2).sin().abs())
             * arena.layer_strips[2].audio_level.max(0.25);
 
-        // Center Hardware Vision-Mixer T-Bar + CUT/TAKE/FTB/FREEZE + 4 Piano Strobe Pads
+        // Center Hardware Vision-Mixer T-Bar + CUT/TAKE/FTB/FREEZE + 4 Piano Strobe Keycaps
         let v_tbar = view.clone();
         let v_tbar_r = view.clone();
         let tbar_fader = vertical_fader_widget(
@@ -4605,20 +5007,20 @@ impl VoidCastStudioView {
         let piano_pads = v_flex()
             .flex_1()
             .h_full()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .child(
                 h_flex()
                     .w_full()
                     .flex_1()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
-                        compact_btn(
+                        hardware_keycap(
                             "piano-blind",
                             s.piano_pad_names[0],
-                            if arena.piano_flash.blind { p.foreground } else { p.well_bg() },
-                            if arena.piano_flash.blind { p.well_bg() } else { p.foreground },
-                            if arena.piano_flash.blind { p.foreground } else { p.hairline() },
-                            2.5,
+                            Some("icons/zap.svg"),
+                            p.silver_primary(),
+                            arena.piano_flash.blind,
+                            p,
                         )
                         .flex_1()
                         .h_full()
@@ -4630,13 +5032,13 @@ impl VoidCastStudioView {
                         })),
                     )
                     .child(
-                        compact_btn(
+                        hardware_keycap(
                             "piano-strobe",
                             s.piano_pad_names[1],
-                            if arena.piano_flash.strobe { p.primary } else { p.well_bg() },
-                            if arena.piano_flash.strobe { p.primary_foreground } else { p.cat_amber() },
-                            if arena.piano_flash.strobe { p.primary } else { p.hairline() },
-                            2.5,
+                            Some("icons/sparkles.svg"),
+                            p.primary,
+                            arena.piano_flash.strobe,
+                            p,
                         )
                         .flex_1()
                         .h_full()
@@ -4652,15 +5054,15 @@ impl VoidCastStudioView {
                 h_flex()
                     .w_full()
                     .flex_1()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
-                        compact_btn(
+                        hardware_keycap(
                             "piano-glitch",
                             s.piano_pad_names[2],
-                            if arena.piano_flash.glitch { p.cat_cyan() } else { p.well_bg() },
-                            if arena.piano_flash.glitch { p.preview_foreground } else { p.cat_cyan() },
-                            if arena.piano_flash.glitch { p.cat_cyan() } else { p.hairline() },
-                            2.5,
+                            Some("icons/radio.svg"),
+                            p.preview,
+                            arena.piano_flash.glitch,
+                            p,
                         )
                         .flex_1()
                         .h_full()
@@ -4672,13 +5074,13 @@ impl VoidCastStudioView {
                         })),
                     )
                     .child(
-                        compact_btn(
+                        hardware_keycap(
                             "piano-invert",
                             s.piano_pad_names[3],
-                            if arena.piano_flash.invert { p.cat_violet() } else { p.well_bg() },
-                            if arena.piano_flash.invert { p.primary_foreground } else { p.cat_violet() },
-                            if arena.piano_flash.invert { p.cat_violet() } else { p.hairline() },
-                            2.5,
+                            Some("icons/repeat.svg"),
+                            p.steel_secondary(),
+                            arena.piano_flash.invert,
+                            p,
                         )
                         .flex_1()
                         .h_full()
@@ -4697,7 +5099,7 @@ impl VoidCastStudioView {
             .unwrap_or("—")
             .into();
 
-        // Row 2: Broadcast Dual-View + Center T-Bar & Piano Flash Switcher (~272px)
+        // Row 2: Broadcast Dual-View + Center T-Bar & Machined Broadcast Switcher (~272px)
         let upper_dual_view = h_flex()
             .w_full()
             .h(px(272.0))
@@ -4723,20 +5125,21 @@ impl VoidCastStudioView {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(4.5))
                                     .child(led_dot(true, p.preview, p))
+                                    .child(icon_svg("icons/eye.svg", px(11.0), p.preview))
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.preview))
+                                            .text_color(to_gpui_rgb(p.silver_primary()))
                                             .child(s.preview_hero_label),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(pvw_title.clone()),
                             ),
                     )
@@ -4749,7 +5152,7 @@ impl VoidCastStudioView {
                             .bg(to_gpui_rgb(p.well_bg()))
                             .border_1()
                             .border_color(to_gpui_rgb(p.hairline()))
-                            .rounded(px(2.0))
+                            .rounded(px(2.5))
                             .overflow_hidden()
                             .when_some(self.gpu.preview_image.clone(), |this, img_arc| {
                                 this.child(
@@ -4761,7 +5164,7 @@ impl VoidCastStudioView {
                     ),
             )
             .child(
-                // Center (~28%): T-Bar + CUT / TAKE / FTB / FREEZE + 4 Piano Strobe Pads
+                // Center (~28%): Twin-Rail T-Bar + CUT / TAKE / FTB / FREEZE + 4 Piano Keycaps
                 h_flex()
                     .w(px(440.0))
                     .h_full()
@@ -4769,20 +5172,20 @@ impl VoidCastStudioView {
                     .bg(to_gpui_rgb(p.panel_bg()))
                     .border_r_1()
                     .border_color(to_gpui_rgb(p.hairline()))
-                    .p(px(6.0))
-                    .gap(px(6.0))
+                    .p(px(7.0))
+                    .gap(px(8.0))
                     .child(
-                        // T-Bar column
+                        // Twin-rail T-Bar column
                         v_flex()
-                            .w(px(48.0))
+                            .w(px(64.0))
                             .h_full()
                             .items_center()
                             .gap(px(3.0))
                             .child(
                                 div()
                                     .text_size(px(9.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(SharedString::from(format!("A {:.0}%", arena.crossfader * 100.0))),
                             )
                             .child(tbar_fader)
@@ -4790,12 +5193,12 @@ impl VoidCastStudioView {
                                 div()
                                     .text_size(px(8.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.cat_cyan()))
+                                    .text_color(to_gpui_rgb(p.silver_primary()))
                                     .child("T-BAR"),
                             ),
                     )
                     .child(
-                        // Broadcast Switcher + Piano Strobe stack
+                        // Broadcast Switcher Keycaps + Piano Strobe stack
                         v_flex()
                             .flex_1()
                             .h_full()
@@ -4805,15 +5208,15 @@ impl VoidCastStudioView {
                                     .w_full()
                                     .gap(px(5.0))
                                     .child(
-                                        compact_btn(
+                                        hardware_keycap(
                                             "onair-cut",
                                             s.cut_btn,
-                                            p.control_bg(),
-                                            p.foreground,
-                                            p.hairline(),
-                                            2.5,
+                                            Some("icons/zap.svg"),
+                                            p.silver_primary(),
+                                            false,
+                                            p,
                                         )
-                                        .w(px(82.0))
+                                        .w(px(92.0))
                                         .min_h(px(48.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some((l, c)) = this.workspace.arena.selected_clip {
@@ -4823,13 +5226,13 @@ impl VoidCastStudioView {
                                         })),
                                     )
                                     .child(
-                                        compact_btn(
+                                        hardware_keycap(
                                             "onair-take",
                                             s.take_big_btn,
+                                            Some("icons/play.svg"),
                                             p.primary,
-                                            p.primary_foreground,
-                                            p.primary,
-                                            2.5,
+                                            true,
+                                            p,
                                         )
                                         .flex_1()
                                         .min_h(px(48.0))
@@ -4844,17 +5247,13 @@ impl VoidCastStudioView {
                                     .w_full()
                                     .gap(px(5.0))
                                     .child(
-                                        compact_btn(
+                                        hardware_keycap(
                                             "onair-blackout",
                                             s.blackout_big_btn,
-                                            if arena.blackout { p.destructive } else { p.well_bg() },
-                                            if arena.blackout {
-                                                p.destructive_foreground
-                                            } else {
-                                                p.destructive
-                                            },
-                                            if arena.blackout { p.destructive } else { p.hairline() },
-                                            2.5,
+                                            Some("icons/power.svg"),
+                                            p.destructive,
+                                            arena.blackout,
+                                            p,
                                         )
                                         .flex_1()
                                         .min_h(px(48.0))
@@ -4865,17 +5264,13 @@ impl VoidCastStudioView {
                                         })),
                                     )
                                     .child(
-                                        compact_btn(
+                                        hardware_keycap(
                                             "onair-freeze",
                                             s.freeze_big_btn,
-                                            if arena.freeze_hold { p.preview } else { p.well_bg() },
-                                            if arena.freeze_hold {
-                                                p.preview_foreground
-                                            } else {
-                                                p.preview
-                                            },
-                                            if arena.freeze_hold { p.preview } else { p.hairline() },
-                                            2.5,
+                                            Some("icons/lock.svg"),
+                                            p.preview,
+                                            arena.freeze_hold,
+                                            p,
                                         )
                                         .flex_1()
                                         .min_h(px(48.0))
@@ -4906,23 +5301,24 @@ impl VoidCastStudioView {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(4.5))
                                     .child(led_dot(!arena.blackout, p.destructive, p))
+                                    .child(icon_svg("icons/monitor.svg", px(11.0), p.silver_primary()))
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(to_gpui_rgb(p.primary))
+                                            .text_color(to_gpui_rgb(p.silver_primary()))
                                             .child(s.program_hero_label),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(SharedString::from(format!(
-                                        "3840×2160 · {:.1} FPS · {:.1}ms",
-                                        snap.fps, self.gpu.last_render_ms
+                                        "1920×1080 · {:.1} fps",
+                                        snap.fps
                                     ))),
                             ),
                     )
@@ -4944,7 +5340,7 @@ impl VoidCastStudioView {
                                     } else {
                                         p.hairline()
                                     }))
-                                    .rounded(px(2.0))
+                                    .rounded(px(2.5))
                                     .overflow_hidden()
                                     .when_some(self.gpu.program_image.clone(), |this, img_arc| {
                                         this.child(
@@ -4985,81 +5381,116 @@ impl VoidCastStudioView {
             );
 
         // Row 3: Dense Live Performance Surface:
-        // Left (~54%): Quick Scene Triggers S1..S6 + 5x6 Live GPU Clip Matrix
-        let mut scene_col_bar = h_flex().w_full().gap(px(3.0));
+        // Left (~54%): Quick Scene Triggers C1..C6 + 4x6 Live GPU Clip Matrix
+        let mut scene_col_bar = h_flex().w_full().gap(px(3.5));
         for col in 0..6u16 {
             let active = arena.active_column == Some(col);
             scene_col_bar = scene_col_bar.child(
-                compact_btn(
-                    format!("onair-scol-{col}"),
-                    s.cue_names[usize::from(col)],
-                    if active { p.primary } else { p.well_bg() },
-                    if active { p.primary_foreground } else { p.secondary_foreground },
-                    if active { p.primary } else { p.hairline() },
-                    2.0,
-                )
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .px(px(3.0))
-                .min_h(px(36.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.arena.selected_cue = usize::from(col);
-                    let _ = this.workspace.trigger_arena_column(col);
-                    cx.notify();
-                })),
+                div()
+                    .id(SharedString::from(format!("onair-scol-{col}")))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(keycap_gradient(p))
+                    .border_1()
+                    .border_color(to_gpui_rgb(if active { p.primary } else { p.hairline() }))
+                    .rounded(px(2.5))
+                    .overflow_hidden()
+                    .px(px(4.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.arena.selected_cue = usize::from(col);
+                        let _ = this.workspace.trigger_arena_column(col);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(if active {
+                                p.silver_primary()
+                            } else {
+                                p.steel_secondary()
+                            }))
+                            .truncate()
+                            .child(s.cue_names[usize::from(col)]),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.0))
+                            .right(px(4.0))
+                            .bottom(px(2.0))
+                            .h(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(if active {
+                                to_gpui_hsla_alpha(p.primary, 1.0)
+                            } else {
+                                to_gpui_hsla_alpha(p.hairline(), 0.5)
+                            }),
+                    ),
             );
         }
 
-        let mut live_grid = v_flex().w_full().flex_1().min_h_0().gap(px(2.5));
-        for layer_idx in (0..VISIBLE_LAYERS).rev() {
+        let mut live_grid = v_flex().w_full().flex_1().min_h_0().gap(px(3.0));
+        for &layer_idx in WORKSPACE_LAYER_INDICES.iter().rev() {
             let layer_u16 = layer_idx as u16;
-            let mut row = h_flex().w_full().flex_1().min_h_0().gap(px(2.5));
+            let mut row = h_flex().w_full().flex_1().min_h_0().gap(px(3.0));
             for col in 0..6u16 {
                 row = row.child(self.render_clip_cell(layer_u16, col, true, cx));
             }
             live_grid = live_grid.child(row);
         }
 
-        // Right (~25%): 6 Vertical Hardware Channel Faders (L1..L5, MST)
-        let mut fader_cols = h_flex().w_full().flex_1().min_h_0().gap(px(3.0));
-        let fader_labels = ["L1", "L2", "L3", "L4", "L5", s.master_fader_short];
-        for (idx, &flabel) in fader_labels.iter().enumerate() {
-            let is_mst = idx == 5;
-            let val = if is_mst {
-                arena.master_opacity
-            } else {
+        // Right (~25%): 5 Machined Vertical Hardware Channel Faders (L1..L4, MST)
+        let mut fader_cols = h_flex().w_full().flex_1().min_h_0().gap(px(4.0));
+        let fader_defs: [(&str, Option<usize>); 5] = [
+            ("L1", Some(0)),
+            ("L2", Some(1)),
+            ("L3", Some(3)),
+            ("L4", Some(4)),
+            (s.master_fader_short, None),
+        ];
+        for (col_idx, (flabel, model_layer_opt)) in fader_defs.into_iter().enumerate() {
+            let is_mst = model_layer_opt.is_none();
+            let val = if let Some(l_idx) = model_layer_opt {
                 self.workspace
                     .clip_matrix
                     .layer_opacity
-                    .get(idx)
+                    .get(l_idx)
                     .copied()
                     .unwrap_or(1.0)
+            } else {
+                arena.master_opacity
             };
             let pct = (val * 100.0).round() as u32;
             let fill = if is_mst {
                 if val < 0.995 { p.destructive } else { p.primary }
-            } else if idx == 4 {
-                p.cat_violet()
+            } else if model_layer_opt == Some(4) {
+                p.steel_secondary()
             } else {
                 p.primary
             };
-            let bypassed = if is_mst {
-                arena.global_bypass
+            let bypassed = if let Some(l_idx) = model_layer_opt {
+                arena.layer_strips[l_idx].bypassed
             } else {
-                arena.layer_strips[idx].bypassed
+                arena.global_bypass
             };
 
             let v_f = view.clone();
             let v_fr = view.clone();
-            let drag_id = if is_mst {
-                ParamDragId::MasterOpacity
+            let drag_id = if let Some(l_idx) = model_layer_opt {
+                ParamDragId::LayerOpacity(l_idx)
             } else {
-                ParamDragId::LayerOpacity(idx)
+                ParamDragId::MasterOpacity
             };
             let vf = vertical_fader_widget(
                 VerticalFaderSpec {
-                    elem_id: &format!("oa-vf-{idx}"),
+                    elem_id: &format!("oa-vf-{col_idx}"),
                     drag_id,
                     norm_val: val,
                     fill_color: fill,
@@ -5068,20 +5499,20 @@ impl VoidCastStudioView {
                 p,
                 move |nv, _, cx| {
                     v_f.update(cx, |this, cx| {
-                        if is_mst {
-                            this.workspace.arena.master_opacity = nv;
+                        if let Some(l_idx) = model_layer_opt {
+                            let _ = this.workspace.clip_matrix.set_layer_opacity(l_idx as u16, nv);
                         } else {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(idx as u16, nv);
+                            this.workspace.arena.master_opacity = nv;
                         }
                         cx.notify();
                     });
                 },
                 move |_, cx| {
                     v_fr.update(cx, |this, cx| {
-                        if is_mst {
-                            this.workspace.arena.master_opacity = 1.0;
+                        if let Some(l_idx) = model_layer_opt {
+                            let _ = this.workspace.clip_matrix.set_layer_opacity(l_idx as u16, 1.0);
                         } else {
-                            let _ = this.workspace.clip_matrix.set_layer_opacity(idx as u16, 1.0);
+                            this.workspace.arena.master_opacity = 1.0;
                         }
                         cx.notify();
                     });
@@ -5094,46 +5525,50 @@ impl VoidCastStudioView {
                     .min_w_0()
                     .h_full()
                     .items_center()
-                    .gap(px(2.5))
+                    .gap(px(3.0))
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.foreground))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgb(p.silver_primary()))
                             .child(SharedString::from(format!("{pct}%"))),
                     )
                     .child(vf)
                     .child(
                         div()
-                            .id(SharedString::from(format!("oa-vbyp-{idx}")))
+                            .id(SharedString::from(format!("oa-vbyp-{col_idx}")))
                             .w_full()
-                            .py(px(2.0))
-                            .px(px(1.5))
-                            .bg(to_gpui_rgb(p.well_bg()))
+                            .py(px(2.5))
+                            .px(px(2.0))
+                            .bg(keycap_gradient(p))
                             .border_1()
                             .border_color(to_gpui_rgb(p.hairline()))
                             .rounded(px(2.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_mst {
+                                if let Some(l_idx) = model_layer_opt {
+                                    this.workspace.arena.layer_strips[l_idx].bypassed =
+                                        !this.workspace.arena.layer_strips[l_idx].bypassed;
+                                } else {
                                     this.workspace.arena.global_bypass =
                                         !this.workspace.arena.global_bypass;
-                                } else {
-                                    this.workspace.arena.layer_strips[idx].bypassed =
-                                        !this.workspace.arena.layer_strips[idx].bypassed;
                                 }
                                 cx.notify();
                             }))
-                            .child(led_dot(!bypassed, p.signal_ok, p))
+                            .child(icon_svg(
+                                "icons/power.svg",
+                                px(9.5),
+                                if !bypassed { p.silver_primary() } else { p.steel_tertiary() },
+                            ))
                             .child(
                                 div()
                                     .text_size(px(9.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.secondary_foreground))
+                                    .text_color(to_gpui_rgb(p.silver_primary()))
                                     .child(flabel),
                             ),
                     )
@@ -5142,11 +5577,11 @@ impl VoidCastStudioView {
                             div()
                                 .text_size(px(8.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(to_gpui_rgb(p.cat_cyan()))
+                                .text_color(to_gpui_rgb(p.preview))
                                 .child(SharedString::from(if is_mst {
                                     "CC14".to_string()
                                 } else {
-                                    format!("CC0{}", idx + 1)
+                                    format!("CC0{}", col_idx + 1)
                                 })),
                         )
                     }),
@@ -5174,7 +5609,7 @@ impl VoidCastStudioView {
                         p.hairline()
                     }))
                     .rounded(px(2.0))
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .justify_between()
                     .items_center()
                     .cursor_pointer()
@@ -5187,18 +5622,18 @@ impl VoidCastStudioView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(4.5))
                             .child(led_dot(is_cur, p.destructive, p))
                             .child(
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_gpui_rgb(if is_cur {
-                                        p.primary
+                                        p.silver_primary()
                                     } else if is_next {
                                         p.preview
                                     } else {
-                                        p.foreground
+                                        p.steel_secondary()
                                     }))
                                     .child(s.cue_names[idx]),
                             ),
@@ -5206,7 +5641,11 @@ impl VoidCastStudioView {
                     .child(
                         div()
                             .text_size(px(8.5))
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_color(to_gpui_rgb(if is_cur {
+                                p.primary
+                            } else {
+                                p.steel_tertiary()
+                            }))
                             .child(SharedString::from(if is_cur {
                                 "ON-AIR".to_string()
                             } else if is_next {
@@ -5239,13 +5678,16 @@ impl VoidCastStudioView {
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(to_gpui_rgb(p.muted_foreground))
+                                    .text_color(to_gpui_rgb(p.steel_secondary()))
                                     .child(s.live_bank_title),
                             )
                             .child(micro_badge(
-                                s.midi_bank_badge,
+                                match self.locale {
+                                    Locale::ZhCn => "4×6 矩阵",
+                                    Locale::EnUs => "4×6 MATRIX",
+                                },
                                 p.well_bg(),
-                                p.cat_violet(),
+                                p.steel_secondary(),
                                 Some(p.hairline()),
                                 1.5,
                             )),
@@ -5264,7 +5706,7 @@ impl VoidCastStudioView {
                         div()
                             .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_color(to_gpui_rgb(p.steel_secondary()))
                             .pt(px(2.0))
                             .child(s.cue_stack_title),
                     )
@@ -5272,7 +5714,7 @@ impl VoidCastStudioView {
             )
             .child(
                 v_flex()
-                    .w(px(355.0))
+                    .w(px(330.0))
                     .h_full()
                     .flex_shrink_0()
                     .gap(px(4.0))
@@ -5280,7 +5722,7 @@ impl VoidCastStudioView {
                         div()
                             .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgb(p.muted_foreground))
+                            .text_color(to_gpui_rgb(p.steel_secondary()))
                             .child(s.vertical_mixer_title),
                     )
                     .child(fader_cols),
@@ -5290,8 +5732,8 @@ impl VoidCastStudioView {
             .id("onair-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(to_gpui_rgb(p.background))
-            .text_color(to_gpui_rgb(p.foreground))
+            .bg(to_gpui_rgb(p.app_base()))
+            .text_color(to_gpui_rgb(p.silver_primary()))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_global_key(ev, window, cx);
             }))
@@ -5309,7 +5751,7 @@ impl VoidCastStudioView {
                 .w_full()
                 .h(px(36.0))
                 .flex_shrink_0()
-                .bg(to_gpui_rgb(p.control_bg()))
+                .bg(to_gpui_rgb(p.panel_header_bg()))
                 .border_b_1()
                 .border_color(to_gpui_rgb(p.primary))
                 .px(px(10.0))
@@ -5318,7 +5760,7 @@ impl VoidCastStudioView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(to_gpui_rgb(p.foreground))
+                        .text_color(to_gpui_rgb(p.silver_primary()))
                         .child(s.hotfix_banner_text),
                 );
             if hotfix.operator_confirmed {
@@ -5330,63 +5772,91 @@ impl VoidCastStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_rgb(p.signal_ok))
+                                .text_color(to_gpui_rgb(p.silver_primary()))
                                 .child(SharedString::from(format!(
                                     "{}: dx={:+.1} dy={:+.1}px",
                                     s.hotfix_nudge_label, slice.offset_x_px, slice.offset_y_px
                                 ))),
                         )
                         .child(
-                            compact_btn("nudge-l", "◄", p.well_bg(), p.foreground, p.hairline(), 2.0)
-                                .px(px(7.0))
+                            div()
+                                .id("nudge-l")
+                                .p(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(keycap_gradient(p))
+                                .border_1()
+                                .border_color(to_gpui_rgb(p.hairline()))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this.workspace.nudge_slice_mapping(0, -1.0, 0.0);
                                     cx.notify();
-                                })),
+                                }))
+                                .child(icon_svg("icons/chevron-left.svg", px(11.0), p.silver_primary())),
                         )
                         .child(
-                            compact_btn("nudge-u", "▲", p.well_bg(), p.foreground, p.hairline(), 2.0)
-                                .px(px(7.0))
+                            div()
+                                .id("nudge-u")
+                                .p(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(keycap_gradient(p))
+                                .border_1()
+                                .border_color(to_gpui_rgb(p.hairline()))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this.workspace.nudge_slice_mapping(0, 0.0, -1.0);
                                     cx.notify();
-                                })),
+                                }))
+                                .child(icon_svg("icons/chevron-up.svg", px(11.0), p.silver_primary())),
                         )
                         .child(
-                            compact_btn("nudge-d", "▼", p.well_bg(), p.foreground, p.hairline(), 2.0)
-                                .px(px(7.0))
+                            div()
+                                .id("nudge-d")
+                                .p(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(keycap_gradient(p))
+                                .border_1()
+                                .border_color(to_gpui_rgb(p.hairline()))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this.workspace.nudge_slice_mapping(0, 0.0, 1.0);
                                     cx.notify();
-                                })),
+                                }))
+                                .child(icon_svg("icons/chevron-down.svg", px(11.0), p.silver_primary())),
                         )
                         .child(
-                            compact_btn("nudge-r", "►", p.well_bg(), p.foreground, p.hairline(), 2.0)
-                                .px(px(7.0))
+                            div()
+                                .id("nudge-r")
+                                .p(px(5.0))
+                                .rounded(px(2.0))
+                                .bg(keycap_gradient(p))
+                                .border_1()
+                                .border_color(to_gpui_rgb(p.hairline()))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this.workspace.nudge_slice_mapping(0, 1.0, 0.0);
                                     cx.notify();
-                                })),
+                                }))
+                                .child(icon_svg("icons/chevron-right.svg", px(11.0), p.silver_primary())),
                         )
                         .child(micro_badge(
                             s.hotfix_confirmed_badge,
-                            p.signal_ok,
-                            p.signal_ok_foreground,
-                            None,
+                            p.control_bg(),
+                            p.primary,
+                            Some(p.primary),
                             2.0,
                         )),
                 );
             } else {
                 bar = bar.child(
-                    compact_btn(
+                    hardware_keycap(
                         "onair-hotfix-confirm",
                         s.hotfix_confirm_btn,
+                        Some("icons/unlock.svg"),
                         p.primary,
-                        p.primary_foreground,
-                        p.primary,
-                        3.0,
+                        true,
+                        p,
                     )
-                    .px(px(10.0))
+                    .h(px(26.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.confirm_hotfix_overlay();
                         cx.notify();
@@ -5452,7 +5922,9 @@ pub fn launch_native_studio(
     let mut gpu = GpuPreviewPipeline::new();
     gpu.render_splash_assets(0.42);
     gpu.render_tick(&workspace, &telemetry, 0.42, false);
-    gpui::Application::new().run(move |cx: &mut App| {
+    gpui::Application::new()
+        .with_assets(StudioAssets)
+        .run(move |cx: &mut App| {
         gpui_component::init(cx);
         sync_gpui_component_theme(&theme, cx);
         let bounds =
@@ -5500,7 +5972,7 @@ mod tests {
         for id in 0..12u8 {
             assert!(!shader_title(id, s).is_empty());
             assert!(!shader_full_title(id, s).is_empty());
-            assert!(!shader_codec(id).is_empty());
+            assert!(!shader_beat_tag(id, s).is_empty());
         }
         assert!(!fx_clip_title(EffectClipKind::Kaleidoscope, s).is_empty());
         assert_eq!(localized_blend_label(BlendMode::Multiply, s), s.blend_multiply);
