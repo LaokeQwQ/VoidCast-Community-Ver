@@ -754,7 +754,7 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     theme.mode = mode;
     theme.radius = gpui::px(1.0);
     theme.radius_lg = gpui::px(0.0);
-    theme.tile_radius = gpui::px(0.0);
+    theme.window_radius = gpui::px(0.0);
     theme.shadow = false;
     theme.colors.background = to_gpui_hsla(p.arena_panel());
     theme.colors.border = to_gpui_hsla(p.arena_seam());

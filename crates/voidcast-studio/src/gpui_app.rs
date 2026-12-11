@@ -796,21 +796,12 @@ impl VoidCastStudioView {
         }
     }
 
-    fn button_variant(
-        cx: &App,
-        bg: Color,
-        fg: Color,
-        border: Option<Color>,
-    ) -> ButtonCustomVariant {
-        let mut variant = ButtonCustomVariant::new(cx)
+    fn button_variant(cx: &App, bg: Color, fg: Color) -> ButtonCustomVariant {
+        ButtonCustomVariant::new(cx)
             .color(to_gpui_rgb(bg).into())
             .foreground(to_gpui_rgb(fg).into())
             .hover(to_gpui_rgb(bg).into())
-            .active(to_gpui_rgb(bg).into());
-        if let Some(b) = border {
-            variant = variant.border(to_gpui_rgb(b).into());
-        }
-        variant
+            .active(to_gpui_rgb(bg).into())
     }
 
     fn handle_global_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1148,7 +1139,7 @@ impl VoidCastStudioView {
                 .label(label)
                 .xsmall()
                 .compact()
-                .custom(Self::button_variant(cx, p.arena_menu_bar(), p.arena_text(), None))
+                .custom(Self::button_variant(cx, p.arena_menu_bar(), p.arena_text()))
                 .dropdown_menu(move |menu, _, _| {
                     let v0 = v.clone();
                     let v1 = v.clone();
@@ -5713,6 +5704,24 @@ impl Render for VoidCastStudioView {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn studio_application() -> gpui::Application {
+    gpui::Application::with_platform(std::rc::Rc::new(gpui_macos::MacPlatform::new(false)))
+}
+
+#[cfg(target_os = "windows")]
+fn studio_application() -> gpui::Application {
+    gpui::Application::with_platform(std::rc::Rc::new(
+        gpui_windows::WindowsPlatform::new(false)
+            .expect("failed to initialize Windows GPUI platform"),
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn studio_application() -> gpui::Application {
+    panic!("VoidCast native gpui-ui window requires macOS or Windows platform backend")
+}
+
 /// Launches the native Resolume Arena 7 GPU Studio desktop window (`1600x960`).
 pub fn launch_native_studio(
     theme: StudioTheme,
@@ -5726,7 +5735,7 @@ pub fn launch_native_studio(
     let mut gpu = GpuPreviewPipeline::new();
     gpu.render_splash_assets(0.42);
     gpu.render_tick(&workspace, &telemetry, 0.42, false);
-    gpui::Application::new()
+    studio_application()
         .with_assets(StudioAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
