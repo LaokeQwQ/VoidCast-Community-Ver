@@ -1308,8 +1308,8 @@ fn read_utf16be_len_prefixed(data: &[u8], cursor: &mut usize) -> Option<String> 
     *cursor += byte_len;
 
     let mut units = Vec::with_capacity(byte_len / 2);
-    for pair in raw.chunks_exact(2) {
-        units.push(u16::from_be_bytes([pair[0], pair[1]]));
+    for &pair in raw.as_chunks::<2>().0 {
+        units.push(u16::from_be_bytes(pair));
     }
     Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string())
 }

@@ -104,7 +104,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.95.0"
+          toolchain: "1.100.1"
           components: clippy
 
       - name: Run Rust Workspace Clippy (Zero Warnings)
@@ -115,6 +115,10 @@ jobs:
 
       - name: Build Native Core, Presenter & Studio
         run: cargo build -p voidcast-native -p voidcast-presenter -p voidcast-studio
+
+      - name: Check Native GPUI Studio UI (macOS & Windows)
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        run: cargo check -p voidcast-studio --features gpui-ui --all-targets
 
       - name: Run Presenter & Studio Self-Tests
         shell: bash

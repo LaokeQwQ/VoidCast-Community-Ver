@@ -168,7 +168,8 @@ impl StageOutputChannel {
         self.fullscreen_flag.store(fullscreen, Ordering::Release);
 
         let channel = self.clone();
-        let res = cx.open_window(
+        let open_flag = Arc::clone(&self.open_flag);
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar,
@@ -181,11 +182,12 @@ impl StageOutputChannel {
                 cx.new(|cx| StageOutputWindow::new(channel, cx))
             },
         );
-
-        if let Err(err) = res {
-            self.open_flag.store(false, Ordering::Release);
-            return Err(format!("Failed to open Stage Output window: {err}"));
-        }
+        cx.spawn(async move |_cx| {
+            if open_task.await.is_err() {
+                open_flag.store(false, Ordering::Release);
+            }
+        })
+        .detach();
 
         Ok(target)
     }

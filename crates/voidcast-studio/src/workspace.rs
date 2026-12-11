@@ -1980,8 +1980,8 @@ mod tests {
         let mut ws = StudioWorkspace::new();
         ws.trigger_arena_column(2).unwrap();
         assert_eq!(ws.arena.active_column, Some(2));
-        for layer in 0..4 {
-            assert!(ws.clip_matrix.active_slot_per_layer[layer].is_some());
+        for slot in &ws.clip_matrix.active_slot_per_layer[..4] {
+            assert!(slot.is_some());
         }
 
         ws.set_layer_bus(0, CrossfaderBus::A);
@@ -1999,8 +1999,8 @@ mod tests {
 
         ws.eject_all_arena_layers();
         assert_eq!(ws.arena.active_column, None);
-        for layer in 0..4 {
-            assert_eq!(ws.clip_matrix.active_slot_per_layer[layer], None);
+        for slot in &ws.clip_matrix.active_slot_per_layer[..4] {
+            assert_eq!(*slot, None);
         }
     }
 

@@ -7,16 +7,22 @@ description = "VoidCast Tier 2 Native GPU ShadCN Studio UI (GPUI + gpui-componen
 
 [features]
 default = []
-# Native GPU GPUI + gpui-component UI window (verified on Rust 1.95 x86_64-pc-windows-gnu).
-# Kept optional in Phase 0 so 3-OS CI remains fast and free of Linux X11/Wayland dev headers;
+# Native GPU GPUI + gpui-component 0.13 UI window (verified on macOS and Windows).
+# Kept optional in default builds so headless Linux CI stays free of X11/Wayland headers;
 # enable with `--features gpui-ui` to build & launch the full GPU ShadCN Studio window.
-gpui-ui = ["dep:gpui", "dep:gpui-component", "dep:voidcast-native", "dep:image", "dep:smallvec", "dep:midir"]
+gpui-ui = ["dep:gpui", "dep:gpui-macos", "dep:gpui-windows", "dep:gpui-component", "dep:voidcast-native", "dep:image", "dep:smallvec", "dep:midir"]
 
 [dependencies]
 voidcast-abi = { path = "../voidcast-abi" }
 voidcast-native = { path = "../voidcast-native", optional = true }
-gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
-gpui-component = { version = "0.5.1", default-features = false, optional = true }
-image = { version = "0.25", optional = true }
+gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["windows-manifest"], optional = true }
+gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-pre"], optional = true }
+image = { version = "0.25.10", optional = true }
 smallvec = { version = "1", optional = true }
-midir = { version = "0.10", optional = true }
+midir = { version = "0.11.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-macos = { package = "gpui-pre-macos", version = "=0.3.16", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui-windows = { package = "gpui-pre-windows", version = "=0.3.16", optional = true }

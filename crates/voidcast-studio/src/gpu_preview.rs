@@ -100,7 +100,7 @@ pub fn load_png_as_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         let r = px[0];
         let g = px[1];
         let b = px[2];

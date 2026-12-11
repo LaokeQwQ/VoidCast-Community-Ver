@@ -2304,7 +2304,7 @@ pub(crate) mod cpu_fallback {
     ) -> RenderedFrame {
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
         if params.blackout {
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[0] = 0;
                 px[1] = 0;
                 px[2] = 0;
@@ -2453,7 +2453,7 @@ mod tests {
         let mut g_sum = 0u64;
         let mut b_sum = 0u64;
         let mut weighted = 0u64;
-        for (i, px) in frame.bgra.chunks_exact(4).enumerate() {
+        for (i, px) in frame.bgra.as_chunks::<4>().0.iter().enumerate() {
             b_sum += px[0] as u64;
             g_sum += px[1] as u64;
             r_sum += px[2] as u64;
@@ -2481,7 +2481,7 @@ mod tests {
 
             // Alpha must be 255 everywhere and pixels must not be all black/blank.
             let mut non_black = 0usize;
-            for px in frame.bgra.chunks_exact(4) {
+            for px in frame.bgra.as_chunks::<4>().0 {
                 assert_eq!(px[3], 255);
                 if px[0] > 4 || px[1] > 4 || px[2] > 4 {
                     non_black += 1;
@@ -2524,8 +2524,8 @@ mod tests {
 
         let frame = renderer.render_composite(&params, 256, 144);
         assert_eq!(frame.bgra.len(), 256 * 144 * 4);
-        for px in frame.bgra.chunks_exact(4) {
-            assert_eq!(px, [0, 0, 0, 255]);
+        for px in frame.bgra.as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 0, 0, 255]);
         }
         });
     }
@@ -2694,7 +2694,7 @@ mod tests {
         let mut dark_pixels = 0usize;
         let mut clipped_white = 0usize;
         let total = frame.bgra.len() / 4;
-        for px in frame.bgra.chunks_exact(4) {
+        for px in frame.bgra.as_chunks::<4>().0 {
             if px[0] < 18 && px[1] < 18 && px[2] < 18 {
                 dark_pixels += 1;
             }
@@ -2732,7 +2732,7 @@ mod tests {
             let frame = cpu_fallback::render_composite(&params, 128, 72);
             assert_eq!(frame.bgra.len(), 128 * 72 * 4);
             assert!(
-                frame.bgra.chunks_exact(4).any(|px| px[0] > 12 || px[1] > 12 || px[2] > 12),
+                frame.bgra.as_chunks::<4>().0.iter().any(|px| px[0] > 12 || px[1] > 12 || px[2] > 12),
                 "CPU fallback for {:?} produced blank frame",
                 shader
             );
@@ -3014,7 +3014,7 @@ mod tests {
         let tex_w = 32u32;
         let tex_h = 32u32;
         let mut tex_bgra = vec![0u8; (tex_w * tex_h * 4) as usize];
-        for px in tex_bgra.chunks_exact_mut(4) {
+        for px in tex_bgra.as_chunks_mut::<4>().0 {
             px[0] = 220;
             px[1] = 220;
             px[2] = 220;

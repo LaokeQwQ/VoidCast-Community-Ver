@@ -804,7 +804,7 @@ fn fit_even_within_max(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 fn rgba_to_bgra(rgba: &RgbaImage) -> Vec<u8> {
     let raw = rgba.as_raw();
     let mut bgra = Vec::with_capacity(raw.len());
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         bgra.push(px[2]);
         bgra.push(px[1]);
         bgra.push(px[0]);
@@ -815,7 +815,7 @@ fn rgba_to_bgra(rgba: &RgbaImage) -> Vec<u8> {
 
 fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgba.push(px[2]);
         rgba.push(px[1]);
         rgba.push(px[0]);
@@ -835,7 +835,7 @@ fn render_thumbnail_256x144(img: &DynamicImage) -> Vec<u8> {
     let fitted_rgba = fitted.to_rgba8();
 
     let mut out = vec![0u8; (THUMB_WIDTH as usize) * (THUMB_HEIGHT as usize) * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 
@@ -976,7 +976,7 @@ fn decode_complex_hap_section(
                             compressors.extend_from_slice(ipayload);
                         }
                         0x03 => {
-                            for c in ipayload.chunks_exact(4) {
+                            for c in ipayload.as_chunks::<4>().0 {
                                 chunk_sizes.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize);
                             }
                         }
@@ -1840,8 +1840,8 @@ mod tests {
         let raw_chunk = make_hap_section(0xAB, &dxt1_block);
         let bgra_raw = decode_hap_frame(&raw_chunk, 4, 4).unwrap();
         assert_eq!(bgra_raw.len(), 4 * 4 * 4);
-        for px in bgra_raw.chunks_exact(4) {
-            assert_eq!(px, [0, 0, 255, 255]); // BGRA pure red
+        for px in bgra_raw.as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 0, 255, 255]); // BGRA pure red
         }
 
         // Same block Snappy-compressed (0xBB)
@@ -1858,8 +1858,8 @@ mod tests {
         dxt5_block[9] = 0x07;
         let snappy_bc3 = make_hap_section(0xBC, &encode_snappy_literal(&dxt5_block));
         let bgra_bc3 = decode_hap_frame(&snappy_bc3, 4, 4).unwrap();
-        for px in bgra_bc3.chunks_exact(4) {
-            assert_eq!(px, [0, 255, 0, 128]);
+        for px in bgra_bc3.as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 255, 0, 128]);
         }
     }
 
@@ -2024,7 +2024,7 @@ mod tests {
         let (w, h, bgra) = got.expect("expected live BGRA frame from ffmpeg stream");
         assert_eq!((w, h), (256, 144));
         assert_eq!(bgra.len(), 256 * 144 * 4);
-        assert!(bgra.chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+        assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
 
         player.pause();
         assert!(player.is_paused());
