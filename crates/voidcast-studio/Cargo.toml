@@ -15,14 +15,14 @@ gpui-ui = ["dep:gpui", "dep:gpui-macos", "dep:gpui-windows", "dep:gpui-component
 [dependencies]
 voidcast-abi = { path = "../voidcast-abi" }
 voidcast-native = { path = "../voidcast-native", optional = true }
-gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["windows-manifest"], optional = true }
-gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-pre"], optional = true }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"], optional = true }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "86b87785d9020327de46c4447fe1f1aed8a13611", default-features = false, features = ["gpui-pre"], optional = true }
 image = { version = "0.25.10", optional = true }
 smallvec = { version = "1", optional = true }
 midir = { version = "0.11.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui-macos = { package = "gpui-pre-macos", version = "=0.3.16", default-features = false, optional = true }
+gpui-macos = { package = "gpui_platform_macos", version = "=0.3.0", default-features = false, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui-windows = { package = "gpui-pre-windows", version = "=0.3.16", optional = true }
+gpui-windows = { package = "gpui_platform_windows", version = "=0.3.0", optional = true }
