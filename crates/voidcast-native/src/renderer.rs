@@ -2525,7 +2525,7 @@ mod tests {
         let frame = renderer.render_composite(&params, 256, 144);
         assert_eq!(frame.bgra.len(), 256 * 144 * 4);
         for px in frame.bgra.as_chunks::<4>().0 {
-            assert_eq!(px, [0, 0, 0, 255]);
+            assert_eq!(*px, [0, 0, 0, 255]);
         }
         });
     }

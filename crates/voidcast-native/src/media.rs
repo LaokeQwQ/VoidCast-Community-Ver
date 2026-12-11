@@ -1841,7 +1841,7 @@ mod tests {
         let bgra_raw = decode_hap_frame(&raw_chunk, 4, 4).unwrap();
         assert_eq!(bgra_raw.len(), 4 * 4 * 4);
         for px in bgra_raw.as_chunks::<4>().0 {
-            assert_eq!(px, [0, 0, 255, 255]); // BGRA pure red
+            assert_eq!(*px, [0, 0, 255, 255]); // BGRA pure red
         }
 
         // Same block Snappy-compressed (0xBB)
@@ -1859,7 +1859,7 @@ mod tests {
         let snappy_bc3 = make_hap_section(0xBC, &encode_snappy_literal(&dxt5_block));
         let bgra_bc3 = decode_hap_frame(&snappy_bc3, 4, 4).unwrap();
         for px in bgra_bc3.as_chunks::<4>().0 {
-            assert_eq!(px, [0, 255, 0, 128]);
+            assert_eq!(*px, [0, 255, 0, 128]);
         }
     }
 
