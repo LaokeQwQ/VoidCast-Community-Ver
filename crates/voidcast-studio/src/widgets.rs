@@ -843,6 +843,8 @@ pub fn stereo_vu_canvas(
                 let _ = shaped.paint(
                     point(px(bx + (bar_w * 0.5 - 2.5).max(0.0)), px(y0 + h - 11.0)),
                     px(10.0),
+                    gpui::TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );
@@ -1642,6 +1644,8 @@ pub fn node_graph_canvas(
                 let _ = shaped.paint(
                     point(px(px_f(rect.left()) + 6.0), px(px_f(rect.top()) + 10.0)),
                     px(12.0),
+                    gpui::TextAlign::Left,
+                    None,
                     window,
                     _cx,
                 );
@@ -1807,7 +1811,14 @@ pub fn slice_mapping_canvas(
                 } else {
                     px_f(pt.y) - 12.0
                 };
-                let _ = shaped.paint(point(px(lx), px(ly)), px(10.0), window, cx);
+                let _ = shaped.paint(
+                    point(px(lx), px(ly)),
+                    px(10.0),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
 
             let info: SharedString = format!(
@@ -1839,6 +1850,8 @@ pub fn slice_mapping_canvas(
             let _ = shaped.paint(
                 point(px(x0 + w * 0.5 - 88.0), px(y0 + h - 12.0)),
                 px(11.0),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );

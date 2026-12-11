@@ -1003,6 +1003,7 @@ impl VoidCastStudioView {
                 offset: point(px(0.0), px(18.0)),
                 blur_radius: px(40.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             .overflow_hidden()
             .child(hero_banner)
@@ -5671,7 +5672,7 @@ impl Render for VoidCastStudioView {
         if self.first_frame_pending {
             self.first_frame_pending = false;
             win_icon::apply_current_thread_window_icons();
-            self.focus_handle.focus(window);
+            self.focus_handle.focus(window, cx);
         }
         if self.theme_dirty {
             self.theme_dirty = false;
@@ -5742,7 +5743,7 @@ pub fn launch_native_studio(
             sync_gpui_component_theme(&theme, cx);
             let bounds =
                 WindowBounds::Windowed(gpui::Bounds::centered(None, size(px(1600.), px(960.)), cx));
-            let _ = cx.open_window(
+            cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     titlebar: Some(TitlebarOptions {
@@ -5771,7 +5772,8 @@ pub fn launch_native_studio(
                     });
                     cx.new(|cx| Root::new(view, window, cx))
                 },
-            );
+            )
+            .detach();
         });
 }
 
