@@ -5,6 +5,7 @@
 //! async MSDF glyph atlas contract.
 
 pub mod audio;
+pub mod audio_analysis;
 pub mod hwdec;
 pub mod media;
 pub mod msdf;

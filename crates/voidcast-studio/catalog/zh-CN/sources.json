@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "status": {
+    "available": "可用",
+    "experimental": "实验性",
+    "unavailable": "未接入"
+  },
+  "rows": [
+    {
+      "id": "local-media",
+      "name": "本地图片与视频",
+      "backend": "本地文件 · PNG/JPEG/GIF/HAP 与 FFmpeg",
+      "detail": "从文件浏览器载入；静态图、GIF 与常见 Hap 可原生解码，其他格式依赖本机 FFmpeg。",
+      "latency": "本地播放采用后台解码；该来源目前不提供采集延迟读数。"
+    },
+    {
+      "id": "generators",
+      "name": "内置生成画面",
+      "backend": "原生 GPU 着色器",
+      "detail": "可加入素材层或叠加层的空格，支持节拍与效果链。",
+      "latency": "由 GPU 合成帧驱动；单独的生成器输入延迟尚无读数。"
+    },
+    {
+      "id": "lyrics",
+      "name": "手动歌词 · LRC",
+      "backend": "歌词层或叠加层 · 本机字体",
+      "detail": "导入 LRC，预览并设置样式。点一下显示，再点换句；整列触发不会替你切词。",
+      "latency": "按手动触发切句，不自动追随时间戳。"
+    },
+    {
+      "id": "audio-coreaudio",
+      "name": "麦克风 / 调音台输入",
+      "backend": "macOS · CoreAudio",
+      "detail": "在 F8 选定输入并开启，允许麦克风访问。可持续或按需打开。声音只供本机分析，不录制或回放。",
+      "latency": "可调分析采样率和缓冲时长。缓冲时长不代表实测延迟。"
+    },
+    {
+      "id": "audio-wasapi",
+      "name": "麦克风 / 调音台输入",
+      "backend": "Windows · WASAPI",
+      "detail": "按 F8 选择麦克风或声卡，点开启后分析节拍。选设备时不会开始采集。",
+      "latency": "使用设备共享格式。开启后显示实际采样率和缓冲。"
+    },
+    {
+      "id": "audio-output-analysis",
+      "name": "系统声音 / 应用声音",
+      "backend": {
+        "windows": "Windows · WASAPI 回环",
+        "macos": "macOS 14.2+ · Core Audio Tap"
+      },
+      "detail": "F8 选择系统声音，或先让目标应用播放，再选应用声音。只在本机分析，不录音。应用退出后不会切换到整机声音。",
+      "latency": "缓冲和采样率以开启后的实际值为准。"
+    },
+    {
+      "id": "audio-dshow",
+      "name": "麦克风 / 调音台输入",
+      "backend": "Windows · DirectShow · FFmpeg",
+      "detail": "按 F8 选择设备，保存到本机素材库。可持续或按需打开。用鼓组、乐器、人声或贝斯驱动画面，不回放声音。",
+      "latency": "可调分析采样率与采集缓冲（毫秒），不等于实测延迟。"
+    },
+    {
+      "id": "spout-receive",
+      "name": "Spout 2 接收",
+      "backend": "Windows · voidcast-spout 辅助进程 · Spout 2 Runtime",
+      "detail": "已有发送端枚举与帧接收路径；需要 Windows、随包辅助程序及可用 Spout Runtime。",
+      "latency": "按最新帧轮询；当前没有可供预检使用的端到端延迟计数。"
+    },
+    {
+      "id": "spout-output",
+      "name": "Spout 2 发送输出",
+      "backend": "Windows · voidcast-spout 辅助进程 · Spout 2 Runtime",
+      "detail": "共享节目画面的 BGRA 纹理。收到发送端名称后，预检才计入此输出。",
+      "latency": "一次只提交一帧，等待发送确认期间跳过新帧。"
+    },
+    {
+      "id": "ndi-receive",
+      "name": "NDI® 输入 · 机位",
+      "backend": "局域网视频 · NDI Runtime",
+      "detail": "在 F8 刷新来源，先预监再接入素材层或叠加层。停止接收后恢复原画面。",
+      "latency": "优先取最新帧。输入帧率不代表端到端延迟。"
+    },
+    {
+      "id": "ndi-output",
+      "name": "NDI® 输出 · 主画面",
+      "backend": "局域网视频 · NDI Runtime",
+      "detail": "在 F8 点「发送主画面」，导播端选 VoidCast Program。可同时接收机位，不传声音。",
+      "latency": "按本机提交帧计数。请在导播端核对画面。"
+    },
+    {
+      "id": "ip-stream",
+      "name": "网络视频流",
+      "backend": "RTSP / SRT / RTP · 尚未接入",
+      "detail": "需要协议、抖动缓冲、重连和所选网卡路由；现有下载网卡选择不代表实时流接收。",
+      "latency": "接入前需定义端到端延迟与缓冲深度；当前没有该输入。"
+    },
+    {
+      "id": "usb-capture",
+      "name": "USB 摄像头 / UVC 采集卡",
+      "backend": "Windows 图形版 · DirectShow · FFmpeg",
+      "detail": "F8 → 查找采集卡，选择兼容模式或请求 720p30、1080p30/60。仅视频，需 FFmpeg。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "sdi-capture",
+      "name": "HDMI / SDI 专业采集卡",
+      "backend": "DeckLink / AJA / Magewell 等厂商 SDK 尚未接入",
+      "detail": "需要按设备 SDK 提供者、格式、时钟与帧丢失状态适配；不会仅因设备有网卡就出现。",
+      "latency": "需读取设备时钟和 SDK 缓冲深度，并报告丢帧。"
+    },
+    {
+      "id": "window-capture",
+      "name": "桌面窗口捕获",
+      "backend": "Windows 图形版 · Windows Graphics Capture",
+      "detail": "F8 → 选择窗口 / 屏幕，核对预监后接入 L1–L4，不随工程保存。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "game-capture",
+      "name": "游戏画面捕获",
+      "backend": "Windows 图形版 · Windows Graphics Capture",
+      "detail": "在 F8 选择无边框游戏窗口。独占全屏和受保护内容可能不可用。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "android-scrcpy",
+      "name": "安卓手机 · scrcpy",
+      "backend": "Windows 图形版 · Windows Graphics Capture",
+      "detail": "先自行连接设备并启动 scrcpy，再在 F8 选择投屏窗口。Studio 不管理 ADB。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "browser",
+      "name": "浏览器页面",
+      "backend": "Windows 图形版 · Windows Graphics Capture",
+      "detail": "通过 F8 选择外部浏览器窗口；不是按网址加载，也不采集声音。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "powerpoint",
+      "name": "PowerPoint 演示文稿",
+      "backend": "Windows 图形版 · Windows Graphics Capture",
+      "detail": "通过 F8 选择幻灯片放映窗口，不要选演讲者视图。切页仍由 PowerPoint 控制。",
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+    },
+    {
+      "id": "text",
+      "name": "外部实时字幕",
+      "backend": "外部字幕流尚未接入",
+      "detail": "可用 LRC 歌词格手动换句；不接收外部字幕流，也不自动转写语音。",
+      "latency": "没有字幕流延迟读数。"
+    }
+  ]
+}

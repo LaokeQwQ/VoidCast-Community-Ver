@@ -1,0 +1,71 @@
+name: 社区插件提交
+description: 讨论场景、控制器映射或 SDK 清单。申请收录场景请提交 PR。
+title: "[插件] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里收集公开评审资料，创建议题不会发布插件。
+        **市场投稿**：目前只收录 `show-template` 中的 `look-v1` 场景，编号以 `community.` 开头。请按[插件包指南](https://github.com/LaokeQwQ/VoidCast-Community-Ver/blob/main/docs/PLUGINS.zh-CN.md)提交源码目录和索引改动的 PR，不提交打好的包。
+        **其他类型**：F7 也能从本机导入效果组、四拍乐句和控制器映射。`wgsl-effect` 和 `wasm-node` 可讨论 SDK 清单，但 F7 不加载这两类插件。
+        请勿上传可执行程序、商业 SDK、私有密钥或客户工程。
+        插件运行异常请使用「缺陷报告」，并注明插件 ID 和版本。
+  - type: input
+    id: identity
+    attributes:
+      label: 插件 ID 和版本
+      placeholder: "例如：community.ripple 1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 清单中的 kind
+      options:
+        - wgsl-effect
+        - wasm-node
+        - controller-map
+        - show-template
+    validations:
+      required: true
+  - type: textarea
+    id: purpose
+    attributes:
+      label: 使用场景和操作方式
+      description: 模板请注明 profile（look-v1、rack-v1 或 gesture-v1）。说明用途、输入和输出、触发与停止方式。需要控制器时注明型号和映射。
+    validations:
+      required: true
+  - type: textarea
+    id: manifest
+    attributes:
+      label: manifest.json
+      description: 粘贴清单。entry_point 应为相对路径，sha256 对应载荷而非压缩包；默认沙箱不开放文件系统和网络。
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: provenance
+    attributes:
+      label: 来源与许可
+      description: 请提供公开项目或版本说明链接、作者、许可证和第三方素材归属。请勿提供临时授权链接。
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 验证步骤和结果
+      description: 写明社区版版本、平台、验证方法及已知限制。仅验证清单时请注明尚未在宿主中运行。
+      placeholder: |
+        测试版本和平台：
+        步骤与预期：
+        实测结果：
+        未验证或已知限制：
+    validations:
+      required: true
+  - type: checkboxes
+    id: rights
+    attributes:
+      label: 提交确认
+      options:
+        - label: 我有权公开提交上述资料，已注明第三方内容的来源及许可。
+          required: true

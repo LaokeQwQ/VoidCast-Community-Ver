@@ -26,7 +26,7 @@ const (
 )
 
 // Compile-time power-of-two check for LEDFeedbackRingSize.
-var _ [LEDFeedbackRingSize & (LEDFeedbackRingSize - 1)]byte
+var _ [0]byte = [LEDFeedbackRingSize & (LEDFeedbackRingSize - 1)]byte{}
 
 var (
 	ErrInvalidSlot       = errors.New("mod: invalid param slot id")
@@ -222,7 +222,7 @@ func (m *ModEngine) EvaluateAll(in ModFrameInput) {
 	if m == nil {
 		return
 	}
-	if in.DtSec < 0 {
+	if !(in.DtSec >= 0) || math.IsInf(in.DtSec, 0) {
 		in.DtSec = 0
 	}
 	if in.BPM <= 0 {
@@ -477,7 +477,7 @@ func OSCAddr(path string) ShortcutAddr {
 }
 
 func (a ShortcutAddr) equals(b ShortcutAddr) bool {
-	if a.Proto != b.Proto || a.Channel != b.Channel || a.Control != b.Control || a.OSCPathLen != b.OSCPathLen {
+	if a.OSCPathLen > MaxOSCPathBytes || a.Proto != b.Proto || a.Channel != b.Channel || a.Control != b.Control || a.OSCPathLen != b.OSCPathLen {
 		return false
 	}
 	for i := uint8(0); i < a.OSCPathLen; i++ {
@@ -614,7 +614,7 @@ func (r *ShortcutRouter) CommitLearn(addr ShortcutAddr) (uint16, error) {
 
 // AddBinding installs a ShortcutBinding directly in the first free slot (or updates an identical addr+slot).
 func (r *ShortcutRouter) AddBinding(b ShortcutBinding) (uint16, error) {
-	if r == nil || int(b.SlotID) >= MaxParamSlots {
+	if r == nil || int(b.SlotID) >= MaxParamSlots || b.Addr.OSCPathLen > MaxOSCPathBytes {
 		return 0, ErrInvalidBinding
 	}
 	if b.RangeMin == 0 && b.RangeMax == 0 {
@@ -649,6 +649,12 @@ func (r *ShortcutRouter) AddBinding(b ShortcutBinding) (uint16, error) {
 // HandleInput routes an incoming hardware/network value in [0, 1] to matching bindings,
 // applying Invert, RangeMin/RangeMax, VDMX6 SoftTakeover, and MIDI LED feedback with zero allocations.
 func (r *ShortcutRouter) HandleInput(engine *ModEngine, addr ShortcutAddr, rawNorm float64) InputResult {
+	return r.handleInput(engine, addr, rawNorm, InvalidSlotID)
+}
+
+// User mappings have already converted each target's mode independently.
+// Public HandleInput still broadcasts a single raw hardware value to all bindings.
+func (r *ShortcutRouter) handleInput(engine *ModEngine, addr ShortcutAddr, rawNorm float64, onlySlot uint16) InputResult {
 	var res InputResult
 	if r == nil || engine == nil {
 		return res
@@ -657,7 +663,8 @@ func (r *ShortcutRouter) HandleInput(engine *ModEngine, addr ShortcutAddr, rawNo
 
 	for i := 0; i < MaxBindings; i++ {
 		b := &r.Bindings[i]
-		if !b.Active || !b.Addr.equals(addr) || int(b.SlotID) >= MaxParamSlots {
+		if !b.Active || (onlySlot != InvalidSlotID && onlySlot != b.SlotID) ||
+			!b.Addr.equals(addr) || int(b.SlotID) >= MaxParamSlots {
 			continue
 		}
 		res.Matched = true
@@ -784,7 +791,7 @@ func (r *ShortcutRouter) DrainLEDFeedback(dst []LEDFeedbackEvent) int {
 		return 0
 	}
 	count := 0
-	for count < len(dst) && r.ledHead < r.ledTail {
+	for count < len(dst) && r.ledHead != r.ledTail {
 		dst[count] = r.ledRing[r.ledHead&(LEDFeedbackRingSize-1)]
 		r.ledHead++
 		count++
@@ -794,7 +801,7 @@ func (r *ShortcutRouter) DrainLEDFeedback(dst []LEDFeedbackEvent) int {
 
 // LEDFeedbackPending returns the number of queued MIDI LED feedback events.
 func (r *ShortcutRouter) LEDFeedbackPending() int {
-	if r == nil || r.ledTail < r.ledHead {
+	if r == nil {
 		return 0
 	}
 	return int(r.ledTail - r.ledHead)
@@ -821,7 +828,7 @@ func (m *ModEngine) nextUnitFloat() float64 {
 }
 
 func clamp01(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
 	if v > 1 {
@@ -831,6 +838,9 @@ func clamp01(v float64) float64 {
 }
 
 func frac(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	r := v - math.Floor(v)
 	if r < 0 {
 		r += 1.0

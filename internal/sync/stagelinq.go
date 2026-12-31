@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	stdsync "sync"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -32,6 +34,7 @@ var (
 	ErrStageLinQBadMagic    = errors.New("stagelinq: invalid frame magic")
 	ErrStageLinQBadString   = errors.New("stagelinq: malformed UTF-16BE string")
 	ErrStageLinQBadDeck     = errors.New("stagelinq: invalid deck index")
+	ErrStageLinQBadBeat     = errors.New("stagelinq: invalid beat record or count")
 )
 
 // StageLinQDevice describes a discovered StageLinQ peer from UDP 51337 (noscan).
@@ -321,6 +324,15 @@ func (e *StageLinQEngine) IngestBeatInfo(pkt []byte, nowNS int64) (StageLinQBeat
 		return ev, ErrStageLinQShortPacket
 	}
 
+	// Verify the complete frame before writing any decks. A non-finite phase
+	// would otherwise propagate through the master clock to the entire show.
+	for pos := 13; pos < 13+int(count)*recSize; pos += recSize {
+		for field := pos + 4; field < pos+recSize; field += 8 {
+			if !finiteClock(math.Float64frombits(binary.BigEndian.Uint64(pkt[field:]))) {
+				return ev, ErrStageLinQBadBeat
+			}
+		}
+	}
 	ev.Clock = clock
 	ev.PlayerCount = count
 
@@ -432,7 +444,7 @@ func (e *StageLinQEngine) selectMasterDeckLocked() uint8 {
 
 // EncodeStageLinQDiscovery writes an `airD` discovery frame into dst with 0 allocs.
 func EncodeStageLinQDiscovery(dst []byte, token [16]byte, source, action, software, version string, servicePort uint16) (int, error) {
-	needed := 20 + 4*(4) + 2*(len(source)+len(action)+len(software)+len(version)) + 2
+	needed := 38 + utf16Bytes(source) + utf16Bytes(action) + utf16Bytes(software) + utf16Bytes(version)
 	if len(dst) < needed {
 		return 0, ErrStageLinQShortPacket
 	}
@@ -449,7 +461,7 @@ func EncodeStageLinQDiscovery(dst []byte, token [16]byte, source, action, softwa
 
 // EncodeStageLinQStateMap writes a `smaa` key-value StateMap frame into dst with 0 allocs.
 func EncodeStageLinQStateMap(dst []byte, msgID uint32, key, jsonValue string) (int, error) {
-	needed := 8 + 4 + len(key)*2 + 4 + len(jsonValue)*2
+	needed := 16 + utf16Bytes(key) + utf16Bytes(jsonValue)
 	if len(dst) < needed {
 		return 0, ErrStageLinQShortPacket
 	}
@@ -474,6 +486,9 @@ type StageLinQBeatRecord struct {
 // EncodeStageLinQBeatInfo writes a `beat` BeatInfo frame into dst with 0 allocs.
 func EncodeStageLinQBeatInfo(dst []byte, clock uint64, records []StageLinQBeatRecord) (int, error) {
 	const recSize = 28
+	if len(records) > 255 {
+		return 0, ErrStageLinQBadBeat
+	}
 	needed := 13 + len(records)*recSize
 	if len(dst) < needed {
 		return 0, ErrStageLinQShortPacket
@@ -495,41 +510,61 @@ func EncodeStageLinQBeatInfo(dst []byte, clock uint64, records []StageLinQBeatRe
 	return pos, nil
 }
 
+func utf16Bytes(s string) int {
+	n := 0
+	for _, r := range s {
+		n += 2 * utf16.RuneLen(r)
+	}
+	return n
+}
+
 func encodeUTF16BEString(dst []byte, pos int, s string) int {
-	byteLen := len(s) * 2
-	binary.BigEndian.PutUint32(dst[pos:pos+4], uint32(byteLen))
+	start := pos
 	pos += 4
-	for i := 0; i < len(s); i++ {
-		dst[pos] = 0
-		dst[pos+1] = s[i]
+	for _, r := range s {
+		if r > 0xffff {
+			hi, lo := utf16.EncodeRune(r)
+			binary.BigEndian.PutUint16(dst[pos:], uint16(hi))
+			pos += 2
+			r = lo
+		}
+		binary.BigEndian.PutUint16(dst[pos:], uint16(r))
 		pos += 2
 	}
+	binary.BigEndian.PutUint32(dst[start:], uint32(pos-start-4))
 	return pos
 }
 
 func decodeUTF16BEString(pkt []byte, pos int, dst []byte) (uint8, int, error) {
-	if pos+4 > len(pkt) {
+	if pos < 0 || pos > len(pkt)-4 {
 		return 0, pos, ErrStageLinQShortPacket
 	}
-	byteLen := int(binary.BigEndian.Uint32(pkt[pos : pos+4]))
+	byteLen := int(binary.BigEndian.Uint32(pkt[pos:]))
 	pos += 4
-	if byteLen < 0 || byteLen%2 != 0 || pos+byteLen > len(pkt) {
+	if byteLen < 0 || byteLen%2 != 0 || byteLen > len(pkt)-pos {
 		return 0, pos, ErrStageLinQBadString
 	}
-	var outLen int
-	for i := 0; i < byteLen; i += 2 {
-		hi := pkt[pos+i]
-		lo := pkt[pos+i+1]
-		if outLen < len(dst) {
-			if hi == 0 {
-				dst[outLen] = lo
-			} else {
-				dst[outLen] = '?'
+	end := pos + byteLen
+	outLen := 0
+	for pos < end && outLen < len(dst) {
+		r := rune(binary.BigEndian.Uint16(pkt[pos:]))
+		pos += 2
+		if utf16.IsSurrogate(r) {
+			if pos >= end {
+				return 0, pos, ErrStageLinQBadString
 			}
-			outLen++
+			r = utf16.DecodeRune(r, rune(binary.BigEndian.Uint16(pkt[pos:])))
+			pos += 2
+			if r == utf8.RuneError {
+				return 0, pos, ErrStageLinQBadString
+			}
 		}
+		if outLen+utf8.RuneLen(r) > len(dst) {
+			break
+		}
+		outLen += utf8.EncodeRune(dst[outLen:], r)
 	}
-	return uint8(outLen), pos + byteLen, nil
+	return uint8(outLen), end, nil
 }
 
 func parseDeckStateKey(key []byte) (deckIdx uint8, prop []byte, ok bool) {
@@ -644,18 +679,59 @@ func parseStateJSONString(val []byte, dst *[StageLinQTextMaxLen]byte) uint8 {
 		return 0
 	}
 	idx++
-	var n uint8
-	for idx < len(val) && val[idx] != '"' {
-		if val[idx] == '\\' && idx+1 < len(val) {
+	n := 0
+	for idx < len(val) && val[idx] != '"' && n < len(dst) {
+		r, size := utf8.DecodeRune(val[idx:])
+		idx += size
+		if r == '\\' {
+			if idx >= len(val) {
+				break
+			}
+			r = rune(val[idx])
 			idx++
+			switch r {
+			case 'u':
+				r, idx = jsonUnicodeEscape(val, idx)
+			case 'n':
+				r = '\n'
+			case 'r':
+				r = '\r'
+			case 't':
+				r = '\t'
+			case 'b':
+				r = '\b'
+			case 'f':
+				r = '\f'
+			}
 		}
-		if int(n) < len(dst) {
-			dst[n] = val[idx]
-			n++
+		if n+utf8.RuneLen(r) > len(dst) {
+			break
 		}
-		idx++
+		n += utf8.EncodeRune(dst[n:], r)
 	}
-	return n
+	return uint8(n)
+}
+
+func jsonUnicodeEscape(val []byte, pos int) (rune, int) {
+	if pos+4 > len(val) {
+		return utf8.RuneError, len(val)
+	}
+	first, err := strconv.ParseUint(string(val[pos:pos+4]), 16, 16)
+	pos += 4
+	if err != nil {
+		return utf8.RuneError, pos
+	}
+	r := rune(first)
+	if !utf16.IsSurrogate(r) {
+		return r, pos
+	}
+	if pos+6 <= len(val) && val[pos] == '\\' && val[pos+1] == 'u' {
+		second, err := strconv.ParseUint(string(val[pos+2:pos+6]), 16, 16)
+		if err == nil {
+			return utf16.DecodeRune(r, rune(second)), pos + 6
+		}
+	}
+	return utf8.RuneError, pos
 }
 
 func findJSONKeyValueStart(jsonBytes []byte, key string) int {

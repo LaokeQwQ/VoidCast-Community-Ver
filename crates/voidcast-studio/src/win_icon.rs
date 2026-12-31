@@ -75,14 +75,19 @@ mod imp {
             let base = 6 + i * 16;
             let w_byte = ico[base];
             let h_byte = ico[base + 1];
-            let w = if w_byte == 0 { 256u16 } else { u16::from(w_byte) };
-            let h = if h_byte == 0 { 256u16 } else { u16::from(h_byte) };
-            let size_bytes = u32::from_le_bytes([
-                ico[base + 8],
-                ico[base + 9],
-                ico[base + 10],
-                ico[base + 11],
-            ]) as usize;
+            let w = if w_byte == 0 {
+                256u16
+            } else {
+                u16::from(w_byte)
+            };
+            let h = if h_byte == 0 {
+                256u16
+            } else {
+                u16::from(h_byte)
+            };
+            let size_bytes =
+                u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                    as usize;
             let offset = u32::from_le_bytes([
                 ico[base + 12],
                 ico[base + 13],
@@ -133,7 +138,11 @@ mod imp {
                         16,
                         0,
                     );
-                    if h.is_null() { None } else { Some(h as usize) }
+                    if h.is_null() {
+                        None
+                    } else {
+                        Some(h as usize)
+                    }
                 })
                 .unwrap_or(0);
 
@@ -149,7 +158,11 @@ mod imp {
                         sz,
                         0,
                     );
-                    if h.is_null() { None } else { Some(h as usize) }
+                    if h.is_null() {
+                        None
+                    } else {
+                        Some(h as usize)
+                    }
                 })
                 .unwrap_or(0);
 
@@ -183,7 +196,11 @@ mod imp {
         }
         unsafe {
             let tid = GetCurrentThreadId();
-            EnumThreadWindows(tid, apply_icon_to_hwnd, (icons as *const CachedIcons) as isize);
+            EnumThreadWindows(
+                tid,
+                apply_icon_to_hwnd,
+                (icons as *const CachedIcons) as isize,
+            );
         }
     }
 
@@ -216,7 +233,6 @@ mod imp {
             bi_clr_important: u32,
         }
 
-        const SRCCOPY: u32 = 0x00CC0020;
         const BI_RGB: u32 = 0;
         const DIB_RGB_COLORS: u32 = 0;
         const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -224,9 +240,17 @@ mod imp {
 
         #[link(name = "user32")]
         extern "system" {
-            fn IsWindowVisible(hwnd: Hwnd) -> Bool;
             fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
-            fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+            fn GetSystemMetrics(index: i32) -> i32;
+            fn SetWindowPos(
+                hwnd: Hwnd,
+                insert_after: Hwnd,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> Bool;
             fn PrintWindow(hwnd: Hwnd, hdc_blt: *mut c_void, n_flags: u32) -> Bool;
             fn GetDC(hwnd: Hwnd) -> *mut c_void;
             fn ReleaseDC(hwnd: Hwnd, hdc: *mut c_void) -> i32;
@@ -249,17 +273,6 @@ mod imp {
             fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
             fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
             fn DeleteObject(ho: *mut c_void) -> Bool;
-            fn BitBlt(
-                hdc: *mut c_void,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                hdc_src: *mut c_void,
-                x1: i32,
-                y1: i32,
-                rop: u32,
-            ) -> Bool;
             fn GetDIBits(
                 hdc: *mut c_void,
                 hbm: *mut c_void,
@@ -271,127 +284,204 @@ mod imp {
             ) -> i32;
         }
 
-        unsafe extern "system" fn find_visible_hwnd(hwnd: Hwnd, lparam: isize) -> Bool {
-            if unsafe { IsWindowVisible(hwnd) } != 0 {
-                let mut r = Rect::default();
-                if unsafe { GetWindowRect(hwnd, &mut r) } != 0
-                    && (r.right - r.left) >= 800
-                    && (r.bottom - r.top) >= 500
-                {
-                    let out = unsafe { &mut *(lparam as *mut Hwnd) };
-                    *out = hwnd;
-                    return 0;
-                }
+        unsafe extern "system" fn find_studio_hwnd(hwnd: Hwnd, lparam: isize) -> Bool {
+            // Automated captures can be launched hidden. Visibility is not a
+            // requirement of PrintWindow; never activate the test window.
+            let mut r = Rect::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) } != 0
+                && (r.right - r.left) >= 800
+                && (r.bottom - r.top) >= 500
+            {
+                let out = unsafe { &mut *(lparam as *mut Hwnd) };
+                *out = hwnd;
+                return 0;
             }
             1
         }
 
-        pub fn capture_current_thread_window_png(path: &str) -> Result<(), String> {
+        /// GPUI's DirectComposition swapchain is not painted when the host
+        /// requests SW_HIDE. Let DWM render only this application's HWND beyond
+        /// all displays. Keep it at the back and never activate the window.
+        pub fn prepare_studio_capture() {
+            const SM_XVIRTUALSCREEN: i32 = 76;
+            const SM_CXVIRTUALSCREEN: i32 = 78;
+            const SWP_NOSIZE: u32 = 1;
+            const SWP_NOACTIVATE: u32 = 0x10;
+            const SWP_SHOWWINDOW: u32 = 0x40;
+            let mut hwnd: Hwnd = std::ptr::null_mut();
             unsafe {
-                let mut hwnd: Hwnd = std::ptr::null_mut();
                 EnumThreadWindows(
                     GetCurrentThreadId(),
-                    find_visible_hwnd,
+                    find_studio_hwnd,
                     (&mut hwnd as *mut Hwnd) as isize,
                 );
-                if hwnd.is_null() {
-                    return Err("no visible studio HWND found (>=800x500)".to_string());
-                }
-                SetForegroundWindow(hwnd);
-
-                let mut rect = Rect::default();
-                let dwm_hr = DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_EXTENDED_FRAME_BOUNDS,
-                    (&mut rect as *mut Rect).cast(),
-                    std::mem::size_of::<Rect>() as u32,
-                );
-                if dwm_hr != 0 {
-                    GetWindowRect(hwnd, &mut rect);
-                }
-
-                let mut w_rect = Rect::default();
-                GetWindowRect(hwnd, &mut w_rect);
-                let full_w = (w_rect.right - w_rect.left).max(1);
-                let full_h = (w_rect.bottom - w_rect.top).max(1);
-                let crop_x = (rect.left - w_rect.left).max(0);
-                let crop_y = (rect.top - w_rect.top).max(0);
-                let w = (rect.right - rect.left).clamp(1, full_w);
-                let h = (rect.bottom - rect.top).clamp(1, full_h);
-
-                let screen_dc = GetDC(std::ptr::null_mut());
-                if screen_dc.is_null() {
-                    return Err("GetDC(NULL) failed".to_string());
-                }
-                let full_dc = CreateCompatibleDC(screen_dc);
-                let full_bmp = CreateCompatibleBitmap(screen_dc, full_w, full_h);
-                let old_full = SelectObject(full_dc, full_bmp);
-                let pw_ok = PrintWindow(hwnd, full_dc, PW_RENDERFULLCONTENT) != 0;
-
-                let mem_dc = CreateCompatibleDC(screen_dc);
-                let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-                let old = SelectObject(mem_dc, bmp);
-                if pw_ok {
-                    BitBlt(mem_dc, 0, 0, w, h, full_dc, crop_x, crop_y, SRCCOPY);
-                } else {
-                    BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY);
-                }
-                SelectObject(full_dc, old_full);
-                DeleteObject(full_bmp);
-                DeleteDC(full_dc);
-                SelectObject(mem_dc, old);
-
-                let mut bmi = BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: w,
-                    bi_height: -h,
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: BI_RGB,
-                    bi_size_image: 0,
-                    bi_x_pels_per_meter: 0,
-                    bi_y_pels_per_meter: 0,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                };
-                let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-                let rows = GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    h as u32,
-                    bgra.as_mut_ptr().cast(),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
-                DeleteObject(bmp);
-                DeleteDC(mem_dc);
-                ReleaseDC(std::ptr::null_mut(), screen_dc);
-
-                if rows == 0 {
-                    return Err("GetDIBits returned 0".to_string());
-                }
-
-                let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-                for px in bgra.as_chunks::<4>().0 {
-                    rgb.push(px[2]);
-                    rgb.push(px[1]);
-                    rgb.push(px[0]);
-                }
-                let img = image::RgbImage::from_raw(w as u32, h as u32, rgb)
-                    .ok_or_else(|| "failed to build RgbImage".to_string())?;
-                if let Some(parent) = std::path::Path::new(path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
+                if !hwnd.is_null() {
+                    let right =
+                        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    if right > 0 {
+                        let bottom = std::ptr::without_provenance_mut(1);
+                        SetWindowPos(
+                            hwnd,
+                            bottom,
+                            right + 32,
+                            0,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
                     }
                 }
-                img.save(path).map_err(|e| e.to_string())
             }
+        }
+
+        // A capture is limited to one of this Studio thread's windows. Never
+        // sample the desktop, even when PrintWindow fails or another app is
+        // covering the UI. Release the bitmap before reading it with GetDIBits.
+        fn read_window(hwnd: Hwnd, width: i32, height: i32) -> Result<Vec<u8>, String> {
+            if width <= 0 || height <= 0 || width as i64 * height as i64 > 64 * 1024 * 1024 {
+                return Err("Invalid Studio capture dimensions".into());
+            }
+            let mut bgra = vec![0; width as usize * height as usize * 4];
+            let mut info = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            };
+            // No early returns once we own the scratch objects.
+            unsafe {
+                let source = GetDC(hwnd);
+                if source.is_null() {
+                    return Err("GetDC(Studio) failed".into());
+                }
+                let dc = CreateCompatibleDC(source);
+                let bitmap = CreateCompatibleBitmap(source, width, height);
+                ReleaseDC(hwnd, source);
+                let mut rows = 0;
+                if !dc.is_null() && !bitmap.is_null() {
+                    let old = SelectObject(dc, bitmap);
+                    if !old.is_null() && old as isize != -1 {
+                        let printed = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+                        let unselected = SelectObject(dc, old) == bitmap;
+                        if printed != 0 && unselected {
+                            rows = GetDIBits(
+                                dc,
+                                bitmap,
+                                0,
+                                height as u32,
+                                bgra.as_mut_ptr().cast(),
+                                &mut info,
+                                DIB_RGB_COLORS,
+                            );
+                        }
+                    }
+                }
+                if !dc.is_null() {
+                    DeleteDC(dc);
+                }
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                if rows != height {
+                    return Err("Studio did not return a complete window image".into());
+                }
+            }
+            Ok(bgra)
+        }
+
+        fn publish(path: &std::path::Path, image: &image::RgbImage) -> Result<(), String> {
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                || !crate::resolume::plain_path(path)
+                || path.exists()
+            {
+                return Err("Expected a new local .png file without links".into());
+            }
+            let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+            let parent = path.parent().ok_or("Invalid capture directory")?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            image
+                .write_to(temp.as_file_mut(), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            temp.as_file().sync_all().map_err(|e| e.to_string())?;
+            temp.persist_noclobber(path)
+                .map_err(|e| e.error.to_string())?;
+            Ok(())
+        }
+
+        pub fn capture_current_thread_window_png(path: &str) -> Result<(), String> {
+            let mut hwnd: Hwnd = std::ptr::null_mut();
+            let mut full = Rect::default();
+            let mut bounds = Rect::default();
+            unsafe {
+                EnumThreadWindows(
+                    GetCurrentThreadId(),
+                    find_studio_hwnd,
+                    (&mut hwnd as *mut Hwnd) as isize,
+                );
+                if hwnd.is_null() || GetWindowRect(hwnd, &mut full) == 0 {
+                    return Err("No Studio window found (>=800x500)".into());
+                }
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut bounds as *mut Rect).cast(),
+                    std::mem::size_of::<Rect>() as u32,
+                ) != 0
+                {
+                    bounds = full;
+                }
+            }
+            let width = full.right - full.left;
+            let height = full.bottom - full.top;
+            let pixels = read_window(hwnd, width, height)?;
+            let left = (bounds.left - full.left).max(0);
+            let top = (bounds.top - full.top).max(0);
+            let right = (bounds.right - full.left).min(width);
+            let bottom = (bounds.bottom - full.top).min(height);
+            if left >= right || top >= bottom {
+                return Err("Invalid Studio crop bounds".into());
+            }
+            let img =
+                image::RgbImage::from_fn((right - left) as u32, (bottom - top) as u32, |x, y| {
+                    let i = 4
+                        * ((y as usize + top as usize) * width as usize
+                            + x as usize
+                            + left as usize);
+                    image::Rgb([pixels[i + 2], pixels[i + 1], pixels[i]])
+                });
+            if img.as_raw().iter().all(|&v| v == 0) {
+                return Err("Empty Studio window capture".into());
+            }
+            publish(std::path::Path::new(path), &img)
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn capture_creates_new_png_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("one.png");
+            let img = image::RgbImage::from_pixel(2, 3, image::Rgb([32, 45, 78]));
+            publish(&path, &img).unwrap();
+            assert_eq!(img, image::open(&path).unwrap().to_rgb8());
+            assert!(publish(&path, &image::RgbImage::new(10, 10)).is_err());
+            assert_eq!(img, image::open(&path).unwrap().to_rgb8());
+            assert!(publish(&path.with_extension("txt"), &img).is_err());
+            assert_eq!(1, dir.path().read_dir().unwrap().count());
         }
     }
 
     #[cfg(feature = "gpui-ui")]
-    pub use capture::capture_current_thread_window_png;
+    pub use capture::{capture_current_thread_window_png, prepare_studio_capture};
 
     #[cfg(test)]
     mod tests {
@@ -412,7 +502,7 @@ mod imp {
 pub use imp::apply_current_thread_window_icons;
 
 #[cfg(all(target_os = "windows", feature = "gpui-ui"))]
-pub use imp::capture_current_thread_window_png;
+pub use imp::{capture_current_thread_window_png, prepare_studio_capture};
 
 #[cfg(not(target_os = "windows"))]
 pub fn apply_current_thread_window_icons() {}

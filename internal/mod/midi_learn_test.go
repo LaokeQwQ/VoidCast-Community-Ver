@@ -196,3 +196,59 @@ func BenchmarkMIDILearnRouteAndLED(b *testing.B) {
 		_ = umap.EmitLEDFeedbackBatch(&ledOut)
 	}
 }
+
+func TestSharedMIDIControlAppliesEachMappingOnce(t *testing.T) {
+	m := NewBlankUserMap()
+	var r ShortcutRouter
+	var eng ModEngine
+	eng.Reset()
+	for _, target := range []UserMapTarget{
+		{SlotID: 1, Mode: ModeAbsolute},
+		{SlotID: 2, Mode: ModeValueSnap, SnapValue: 0.25},
+	} {
+		if _, err := m.BindControl(MIDIKindCC, 0, 7, target, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.RouteMIDI(MIDIMessage{Status: MIDIStatusCC, Data1: 7, Data2: 127}, &eng, &r)
+	if eng.Slots[1].Value != 1 || eng.Slots[2].Value != 0.25 || r.LEDFeedbackPending() != 2 {
+		t.Fatalf("cross-wired mappings: absolute=%v snap=%v feedback=%d", eng.Slots[1].Value, eng.Slots[2].Value, r.LEDFeedbackPending())
+	}
+}
+
+func TestRelativeInversionAccumulatesInHardwareSpace(t *testing.T) {
+	for _, r := range []*ShortcutRouter{nil, {}} {
+		m := NewBlankUserMap()
+		var eng ModEngine
+		eng.Reset()
+		_ = eng.ConfigureSlot(1, ParamSlot{Source: ModConstant, Value: 0.75})
+		_, err := m.BindControl(MIDIKindCC, 0, 7, UserMapTarget{
+			SlotID: 1, Mode: ModeRelative2sComp, Invert: true, RelativeStep: 0.125,
+		}, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []float64{0.625, 0.5} {
+			m.RouteMIDI(MIDIMessage{Status: MIDIStatusCC, Data1: 7, Data2: 1}, &eng, r)
+			if got := eng.Slots[1].Value; got != want {
+				t.Fatalf("inverted encoder: got %v want %v", got, want)
+			}
+		}
+	}
+}
+
+func TestImportFailurePreservesMapAndRouter(t *testing.T) {
+	m := NewBlankUserMap()
+	var r ShortcutRouter
+	_, _ = m.BindControl(MIDIKindNote, 0, 12, UserMapTarget{SlotID: 1, Mode: ModeToggle}, &r)
+	before, beforeRouter := *m, r
+	for _, bad := range []string{
+		`{"version":1,"bindings":[{"slot_id":5},{"slot_id":256}]}`,
+		`{"version":2,"bindings":[]}`,
+		`{"version":1,"bindings":[{"kind":9}]}`,
+	} {
+		if err := m.ImportJSON([]byte(bad), &r); err == nil || *m != before || r != beforeRouter {
+			t.Fatalf("bad import accepted or replaced live controls: %s", bad)
+		}
+	}
+}

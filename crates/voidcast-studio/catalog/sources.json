@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "core_rows": 20,
+  "rows": [
+    {
+      "order": 10,
+      "id": "local-media",
+      "direction": "input",
+      "group": "file",
+      "platform": "all",
+      "policy": "available"
+    },
+    {
+      "order": 20,
+      "id": "generators",
+      "direction": "input",
+      "group": "generator",
+      "platform": "all",
+      "policy": "available"
+    },
+    {
+      "order": 30,
+      "id": "lyrics",
+      "direction": "input",
+      "group": "text",
+      "platform": "all",
+      "policy": "gui-available"
+    },
+    {
+      "order": 40,
+      "id": "audio-coreaudio",
+      "direction": "input",
+      "group": "audio",
+      "platform": "macos",
+      "policy": "gui-experimental"
+    },
+    {
+      "order": 50,
+      "id": "audio-wasapi",
+      "direction": "input",
+      "group": "audio",
+      "platform": "windows",
+      "policy": "windows-input"
+    },
+    {
+      "order": 60,
+      "id": "audio-output-analysis",
+      "direction": "input",
+      "group": "audio",
+      "platform": "desktop",
+      "policy": "gui-experimental"
+    },
+    {
+      "order": 70,
+      "id": "audio-dshow",
+      "direction": "input",
+      "group": "audio",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 100,
+      "id": "spout-receive",
+      "direction": "input",
+      "group": "network",
+      "platform": "all",
+      "policy": "experimental"
+    },
+    {
+      "order": 110,
+      "id": "spout-output",
+      "direction": "output",
+      "group": "network",
+      "platform": "all",
+      "policy": "experimental"
+    },
+    {
+      "order": 120,
+      "id": "ndi-receive",
+      "direction": "input",
+      "group": "network",
+      "platform": "all",
+      "policy": "ndi",
+      "aliases": [
+        "ndi输入",
+        "ndi接收",
+        "ndiinput",
+        "ndireceive",
+        "ndipreview",
+        "ndi收发"
+      ]
+    },
+    {
+      "order": 130,
+      "id": "ndi-output",
+      "direction": "output",
+      "group": "network",
+      "platform": "all",
+      "policy": "ndi",
+      "aliases": [
+        "ndi输出",
+        "ndi发送",
+        "ndioutput",
+        "ndisend",
+        "ndiprogram",
+        "ndi收发"
+      ]
+    },
+    {
+      "order": 140,
+      "id": "ip-stream",
+      "direction": "input",
+      "group": "network",
+      "platform": "all",
+      "policy": "unavailable"
+    },
+    {
+      "order": 150,
+      "id": "usb-capture",
+      "direction": "input",
+      "group": "capture",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 160,
+      "id": "sdi-capture",
+      "direction": "input",
+      "group": "capture",
+      "platform": "all",
+      "policy": "unavailable"
+    },
+    {
+      "order": 170,
+      "id": "window-capture",
+      "direction": "input",
+      "group": "desktop",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 180,
+      "id": "game-capture",
+      "direction": "input",
+      "group": "desktop",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 190,
+      "id": "android-scrcpy",
+      "direction": "input",
+      "group": "mobile",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 200,
+      "id": "browser",
+      "direction": "input",
+      "group": "desktop",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 210,
+      "id": "powerpoint",
+      "direction": "input",
+      "group": "document",
+      "platform": "all",
+      "policy": "windows-input"
+    },
+    {
+      "order": 220,
+      "id": "text",
+      "direction": "input",
+      "group": "text",
+      "platform": "all",
+      "policy": "unavailable"
+    }
+  ]
+}

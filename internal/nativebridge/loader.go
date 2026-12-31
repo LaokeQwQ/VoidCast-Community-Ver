@@ -1,6 +1,8 @@
 package nativebridge
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // ExpectedABIVersion is the exact C-ABI handshake version exported by voidcast-native.
@@ -27,12 +30,21 @@ type nativeFuncs struct {
 	shutdown    func() int32
 }
 
+// Re-opening a library returns the same OS handle and Rust runtime. Each
+// Bridge still owns its loader reference, but only the first client may
+// initialize the runtime and only the last may reset its shared pools.
+var runtimeOwners = struct {
+	sync.Mutex
+	refs map[uintptr]int
+}{refs: make(map[uintptr]int)}
+
 // Bridge manages the CGO-free purego dynamic binding to voidcast-native cdylib.
 type Bridge struct {
 	mu     sync.Mutex
 	handle uintptr
 	funcs  nativeFuncs
 	inited bool
+	unload func(uintptr) error
 }
 
 // Load dynamically loads the voidcast-native shared library at libPath,
@@ -56,6 +68,7 @@ func Load(libPath string) (*Bridge, error) {
 	return &Bridge{
 		handle: handle,
 		funcs:  fns,
+		unload: closeNativeLibrary,
 	}, nil
 }
 
@@ -107,10 +120,14 @@ func (b *Bridge) Init() error {
 	if b.inited {
 		return nil
 	}
-	rc := b.funcs.nativeInit()
-	if rc != 0 {
-		return fmt.Errorf("%w: voidcast_native_init returned %d", ErrNativeCallFailed, rc)
+	runtimeOwners.Lock()
+	defer runtimeOwners.Unlock()
+	if runtimeOwners.refs[b.handle] == 0 {
+		if rc := b.funcs.nativeInit(); rc != 0 {
+			return fmt.Errorf("%w: voidcast_native_init returned %d", ErrNativeCallFailed, rc)
+		}
 	}
+	runtimeOwners.refs[b.handle]++
 	b.inited = true
 	return nil
 }
@@ -134,7 +151,11 @@ func (b *Bridge) ProbeGPU() (string, error) {
 	if int(rc) > len(buf) {
 		return "", fmt.Errorf("%w: written length %d exceeds buffer %d", ErrNativeCallFailed, rc, len(buf))
 	}
-	return string(buf[:rc]), nil
+	payload := buf[:rc]
+	if !utf8.Valid(payload) || !json.Valid(payload) || bytes.TrimSpace(payload)[0] != '{' {
+		return "", fmt.Errorf("%w: invalid GPU adapter JSON", ErrNativeCallFailed)
+	}
+	return string(payload), nil
 }
 
 // SubmitBatch dispatches a coarse-grained batch command buffer across the purego FFI boundary.
@@ -147,13 +168,16 @@ func (b *Bridge) SubmitBatch(cmd []byte) error {
 	if b.handle == 0 || b.funcs.submitBatch == nil {
 		return ErrNotLoaded
 	}
+	if !b.inited {
+		return fmt.Errorf("%w: submit requires Init", ErrNativeCallFailed)
+	}
 	var ptr *byte
 	if len(cmd) > 0 {
 		ptr = &cmd[0]
 	}
 	rc := b.funcs.submitBatch(ptr, uintptr(len(cmd)))
 	runtime.KeepAlive(cmd)
-	if rc < 0 {
+	if rc != 0 {
 		return fmt.Errorf("%w: voidcast_native_submit_batch returned %d", ErrNativeCallFailed, rc)
 	}
 	return nil
@@ -166,14 +190,25 @@ func (b *Bridge) Shutdown() error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.handle == 0 || b.funcs.shutdown == nil {
+	return b.shutdownLocked()
+}
+
+func (b *Bridge) shutdownLocked() error {
+	if !b.inited {
 		return nil
 	}
-	rc := b.funcs.shutdown()
-	b.inited = false
-	if rc != 0 {
-		return fmt.Errorf("%w: voidcast_native_shutdown returned %d", ErrNativeCallFailed, rc)
+	runtimeOwners.Lock()
+	defer runtimeOwners.Unlock()
+	if runtimeOwners.refs[b.handle] > 1 {
+		runtimeOwners.refs[b.handle]--
+	} else {
+		if rc := b.funcs.shutdown(); rc != 0 {
+			// Keep ownership and the module loaded so Close can retry safely.
+			return fmt.Errorf("%w: voidcast_native_shutdown returned %d", ErrNativeCallFailed, rc)
+		}
+		delete(runtimeOwners.refs, b.handle)
 	}
+	b.inited = false
 	return nil
 }
 
@@ -187,17 +222,14 @@ func (b *Bridge) Close() error {
 	if b.handle == 0 {
 		return nil
 	}
-	var firstErr error
-	if b.inited && b.funcs.shutdown != nil {
-		if rc := b.funcs.shutdown(); rc != 0 {
-			firstErr = fmt.Errorf("%w: voidcast_native_shutdown returned %d", ErrNativeCallFailed, rc)
-		}
-		b.inited = false
+	if err := b.shutdownLocked(); err != nil {
+		return err
 	}
-	if err := closeNativeLibrary(b.handle); err != nil && firstErr == nil {
-		firstErr = err
+	if err := b.unload(b.handle); err != nil {
+		return err
 	}
 	b.handle = 0
 	b.funcs = nativeFuncs{}
-	return firstErr
+	b.unload = nil
+	return nil
 }

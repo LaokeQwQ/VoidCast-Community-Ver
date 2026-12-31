@@ -1,0 +1,299 @@
+{
+  "schema": 1,
+  "sample": { "original": "原图", "after": "效果样图", "manual_only": "仅手动" },
+  "beat_suffix": " 次/拍",
+  "folds_suffix": " 瓣",
+  "groups": [
+    { "key": "all", "name": "全部", "hint": "" },
+    { "key": "motion", "name": "运镜", "hint": "推镜、旋转、变形" },
+    { "key": "filters", "name": "滤镜", "hint": "银盐、热谱、网点" },
+    { "key": "light", "name": "光影", "hint": "高光、扫束、明暗" },
+    { "key": "color", "name": "色彩", "hint": "调色、双色、反相" },
+    { "key": "space", "name": "空间", "hint": "折叠、对称、拼贴" },
+    { "key": "break", "name": "故障", "hint": "色散、撕裂、复古" }
+  ],
+  "effects": [
+    {
+      "key": "chroma_grade",
+      "name": "色彩分级 Chroma",
+      "category": "光学",
+      "description": "调节画面饱和度，1 为中性",
+      "parameter": "饱和度",
+      "aliases": ["调色", "饱和度"],
+      "pad": "调色"
+    },
+    {
+      "key": "rgb_shift",
+      "name": "色散偏移 RGB Shift",
+      "category": "色散",
+      "description": "三色通道沿水平方向错开",
+      "parameter": "水平错位",
+      "aliases": ["冲击", "色散", "错位", "分色"],
+      "pad": "色散"
+    },
+    {
+      "key": "vignette",
+      "name": "舞台暗角 Vignette",
+      "category": "暗角",
+      "description": "边缘渐晕收束聚焦主舞台视觉",
+      "parameter": "半径",
+      "aliases": ["压暗", "边缘", "暗边", "聚焦"],
+      "pad": "暗角"
+    },
+    {
+      "key": "beat_strobe",
+      "name": "节拍频闪 Strobe",
+      "category": "频闪",
+      "description": "严格锁相 BPM 的硬切频闪门",
+      "parameter": "每拍次数",
+      "aliases": ["频闪", "爆闪"],
+      "pad": "频闪"
+    },
+    {
+      "key": "stage_bloom",
+      "name": "舞台辉光 Bloom",
+      "category": "辉光",
+      "description": "电影级高光溢出光学辉光",
+      "parameter": "高光增益",
+      "aliases": ["柔光", "发光", "泛光"],
+      "pad": "辉光"
+    },
+    {
+      "key": "hex_kaleido",
+      "name": "六角万花筒 Kaleido",
+      "category": "几何",
+      "description": "可调 6-12 瓣极坐标对称万花筒",
+      "parameter": "对称瓣数",
+      "aliases": ["万花筒", "镜像"],
+      "pad": "万花筒",
+      "inline": "万花"
+    },
+    {
+      "key": "mirror_x",
+      "name": "水平镜像 Mirror X",
+      "category": "镜像",
+      "description": "双侧水平镜像对称舞台构图",
+      "parameter": "镜面范围",
+      "aliases": ["左右翻转", "镜像"],
+      "pad": "镜像"
+    },
+    {
+      "key": "glitch_tear",
+      "name": "数字撕裂 Glitch",
+      "category": "故障",
+      "description": "扫描线相位撕裂与色相脉冲",
+      "parameter": "撕裂幅度",
+      "aliases": ["故障", "信号", "干扰", "断裂"],
+      "pad": "撕裂"
+    },
+    {
+      "key": "beat_refraction",
+      "name": "节拍折射",
+      "category": "节奏",
+      "description": "跟随拍点折射画面，适合鼓点与落拍",
+      "parameter": "波纹深度",
+      "aliases": ["水波", "折射", "脉冲", "波纹"],
+      "pad": "折射"
+    },
+    {
+      "key": "luma_flow",
+      "name": "色阶流光",
+      "category": "色彩",
+      "description": "沿亮度等高线流动的彩色光带",
+      "parameter": "流光占比",
+      "aliases": ["流光", "霓虹"],
+      "pad": "流光"
+    },
+    {
+      "key": "color_edges",
+      "name": "彩色边缘",
+      "category": "轮廓",
+      "description": "强调素材轮廓和色彩变化",
+      "parameter": "描边强度",
+      "aliases": ["边缘", "描边", "线稿"],
+      "pad": "彩边"
+    },
+    {
+      "key": "radial_split",
+      "name": "径向像差",
+      "category": "光学",
+      "description": "从画面中心向外扩散的通道偏移",
+      "parameter": "径向偏移",
+      "aliases": ["冲击", "色散", "分色", "像差"],
+      "pad": "像差"
+    },
+    {
+      "key": "pixelate",
+      "name": "像素化",
+      "category": "像素",
+      "description": "把画面分成方块，随输出尺寸等比缩放",
+      "parameter": "像素块",
+      "aliases": ["马赛克", "像素", "复古"],
+      "pad": "像素"
+    },
+    {
+      "key": "posterize",
+      "name": "海报色阶",
+      "category": "色彩",
+      "description": "减少色阶，保留明暗轮廓",
+      "parameter": "色阶压缩",
+      "aliases": ["色阶", "海报", "漫画"],
+      "pad": "色阶"
+    },
+    {
+      "key": "hue_rotate",
+      "name": "色相旋转",
+      "category": "色彩",
+      "description": "沿色环旋转，360° 回到原色",
+      "parameter": "色相角度",
+      "aliases": ["变色", "转色", "色相"],
+      "pad": "色相"
+    },
+    {
+      "key": "invert",
+      "name": "负片反相",
+      "category": "色彩",
+      "description": "混合正片与负片色调",
+      "parameter": "反相比例",
+      "aliases": ["反色", "反相", "底片"],
+      "pad": "反相"
+    },
+    {
+      "key": "beat_shutter",
+      "name": "节拍百叶",
+      "category": "节奏",
+      "description": "条带随节拍错开，局部明暗交替",
+      "parameter": "遮幅深度",
+      "aliases": ["百叶", "开合", "快门"],
+      "pad": "百叶"
+    },
+    {
+      "key": "ink_tide",
+      "name": "墨潮",
+      "category": "光影",
+      "description": "以素材亮度为底，跟随拍点铺开水墨",
+      "parameter": "墨色浓度",
+      "aliases": ["水墨", "墨迹", "晕染"],
+      "pad": "墨潮"
+    },
+    {
+      "key": "prism_tiles",
+      "name": "棱镜拼贴",
+      "category": "几何",
+      "description": "将画面折叠成镜面对称的拼贴",
+      "parameter": "折叠幅度",
+      "aliases": ["拼贴", "多屏", "分屏", "平铺"],
+      "pad": "拼贴"
+    },
+    {
+      "key": "orbit_twist",
+      "name": "轨道旋涡",
+      "category": "几何",
+      "description": "围绕中心随节拍扭转画面",
+      "parameter": "旋涡幅度",
+      "aliases": ["旋转", "漩涡", "旋涡"],
+      "pad": "旋涡"
+    },
+    {
+      "key": "frame_zoom",
+      "name": "画面缩放",
+      "category": "几何",
+      "description": "从中心放大，支持按频段或鼓点触发",
+      "parameter": "放大幅度",
+      "aliases": ["推镜", "冲击", "放大", "缩放", "呼吸"],
+      "pad": "缩放"
+    },
+    {
+      "key": "light_sweep",
+      "name": "聚光扫束",
+      "category": "光影",
+      "description": "每拍从左到右扫过一道斜光，冷白渐变为琥珀色",
+      "parameter": "扫光强度",
+      "aliases": ["扫光", "灯光", "光束"],
+      "pad": "扫束"
+    },
+    {
+      "key": "duotone",
+      "name": "双色调",
+      "category": "色彩",
+      "description": "暗部染成靛紫色，高光染成杏金色，保留明暗层次",
+      "parameter": "染色浓度",
+      "aliases": ["双色", "渐变", "映射"],
+      "pad": "双色"
+    },
+    {
+      "key": "lens",
+      "name": "鱼眼",
+      "category": "光学",
+      "description": "放大画面中心，越靠近边缘弯曲越轻",
+      "parameter": "鱼眼弯曲",
+      "aliases": ["鱼眼", "广角", "镜头"],
+      "pad": "鱼眼"
+    },
+    {
+      "key": "scan_lines",
+      "name": "扫描线",
+      "category": "节奏",
+      "description": "柔和的暗线随节拍向下移动",
+      "parameter": "暗线深度",
+      "aliases": ["扫描线", "复古", "电视"],
+      "pad": "扫描线",
+      "inline": "扫描"
+    },
+    {
+      "key": "silver_print",
+      "name": "银盐柔调",
+      "category": "胶片",
+      "description": "淡去原色，保留冷影、暖白和细微的胶片颗粒",
+      "parameter": "银盐浓度",
+      "aliases": ["颗粒", "黑白", "单色", "胶片", "银盐", "复古"],
+      "pad": "银盐"
+    },
+    {
+      "key": "heat_map",
+      "name": "热谱渐变",
+      "category": "节奏",
+      "description": "暗部染成紫蓝，亮部转为琥珀色，色带随拍点横移",
+      "parameter": "热谱浓度",
+      "aliases": ["热浪", "红外", "热成像", "伪彩", "渐变", "变色", "红蓝"],
+      "pad": "热谱"
+    },
+    {
+      "key": "halftone",
+      "name": "雕版网点",
+      "category": "印刷",
+      "description": "用大小不同的斜排网点，把画面印成深蓝和暖白两色",
+      "parameter": "印墨浓度",
+      "aliases": ["漫画", "波普", "印刷", "半调", "雕版", "网点"],
+      "pad": "网点"
+    }
+  ],
+  "drums": [
+    { "key": "impact", "name": "冲击" },
+    { "key": "tear", "name": "撕裂" },
+    { "key": "pixel", "name": "像素" },
+    { "key": "edge", "name": "描边" },
+    { "key": "twist", "name": "漩涡" },
+    { "key": "prism", "name": "棱镜" },
+    { "key": "flow", "name": "流彩" },
+    { "key": "ink", "name": "水墨" }
+  ],
+  "presets": [
+    { "key": "ink_at_dusk", "name": "宣纸入夜" },
+    { "key": "prism_hall", "name": "万象棱镜" },
+    { "key": "drum_blinds", "name": "鼓点百叶" },
+    { "key": "gravity_loop", "name": "引力回环" },
+    { "key": "arcade", "name": "街机电波" },
+    { "key": "neon_cut", "name": "霓虹剪影" },
+    { "key": "vocal_glow", "name": "人声柔光" },
+    { "key": "kick_push", "name": "底鼓推镜" },
+    { "key": "bass_lens", "name": "贝斯鱼眼" },
+    { "key": "tape_drums", "name": "鼓组磁带" },
+    { "key": "sweep_in", "name": "换歌扫光" },
+    { "key": "afterglow", "name": "慢歌暮色" },
+    { "key": "drum_push", "name": "鼓组推镜" },
+    { "key": "inst_flow", "name": "旋律流光" },
+    { "key": "drum_print", "name": "鼓组印刷" },
+    { "key": "bass_heat", "name": "贝斯热浪" }
+  ]
+}

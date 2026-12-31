@@ -1,61 +1,51 @@
-# VoidCast Open-Core Boundary Specification
+# Community source and capability boundaries
 
-> **Public Repository**: `github.com/LaokeQwQ/VoidCast-Community-Ver` (VoidCast Community Edition)  
-> **Private Repository**: `github.com/LaokeQwQ/VoidCast-Pro` (VoidCast Pro Commercial Distribution)  
-> **Contract Package**: [`pkg/prohook`](../../pkg/prohook/hooks.go)
+[Editions · 版本对比](../EDITIONS.md) lists the features people can use in the
+current desktop release. Use that page for product comparisons. A Go interface
+name, a reserved project field or an SDK example is not an announcement that a
+desktop feature ships.
 
----
+## Building the open repository
 
-## 1. Physical Separation Principle (Redline R12)
+The public tree contains the Community desktop, native rendering and the Go
+helpers. The checkout must compile without a private workspace, a licence key
+or a special environment variable. Third-party runtimes, local profiles,
+private projects and signing material do not belong in source control.
 
-VoidCast enforces Open-Core boundaries through **two orthogonal defenses**:
+- See [the build instructions](../../README.md) for Go, Rust and platform tools.
+- See [the plugin guide](../PLUGINS.md) for the formats Studio can use now.
+- See [LICENSE](../../LICENSE), the [plugin exception](../../LICENSE-EXCEPTION-PLUGINS.md)
+  and [NOTICE](../../NOTICE) for terms and third-party notices.
 
-1. **Legal Defense**:
-   - Public source code is dual-licensed under **GNU AGPL-3.0** and a **Commercial License** ([`LICENSE`](../../LICENSE)).
-   - Community `.voidpkg` plugins (WGSL shaders, sandboxed WASM nodes, controller maps, show templates) are explicitly exempted from AGPL-3.0 copyleft propagation under [`LICENSE-EXCEPTION-PLUGINS.md`](../../LICENSE-EXCEPTION-PLUGINS.md), allowing creators to publish or sell plugins freely.
-2. **Physical Defense**:
-   - Commercial Pro modules (active-active/standby cluster redundancy, multi-projector curved mesh warp & edge-blend, 3D glTF camera calibration, ILDA laser vector output, isolated C++ FFGL 2.2 bridge, multi-track nonlinear timeline, signed OS anti-kill installers, and Ed25519 license verification) **do not exist anywhere in the public repository**.
-   - The public codebase defines only pure Go interfaces in `pkg/prohook` and injects the stateless `CEProvider` by default.
+## What the Go contract means
 
----
+[`pkg/prohook`](../../pkg/prohook/hooks.go) declares a capability provider for
+Go consumers. The bundled `CEProvider` reports four active layers, two logical
+outputs, a 3840 × 2160 limit at 60 Hz and no nested subgraphs or HDR10. Those
+are the values returned by this provider, **not** benchmarks or a description
+of every renderer. Do not use a hook to infer which physical screens, frame
+rates or formats a user's machine supports.
 
-## 2. Capability Matrix (CE vs Pro)
+Cluster sync, mapping, laser and FFGL are extension points, not processors in
+this checkout. Callers must handle unavailable capabilities. A lease interface
+does not impose a subscription or a trial on Community.
 
-| Domain | VoidCast CE (`CEProvider`) | VoidCast Pro (`VoidCast-Pro` private repo) | Contract Interface (`pkg/prohook`) |
-| :--- | :--- | :--- | :--- |
-| **Active Layers** | Up to **4 active layers**; flat graph only (`AllowNestedSubgraphs() == false`) | Unlimited active layers + nested subgraphs | `LayerCap` |
-| **Logical Outputs** | Up to **2 logical outputs**, max **3840×2160 @ 60Hz**, SDR (`AllowHDR10() == false`) | Unlimited output matrix, 8K/ultrawide, 10-bit HDR10 LED pipeline | `OutputCap` |
-| **Crash Freeze-Hold** | Single primary output freeze-hold + Studio isolation | Full multi-output freeze-hold + OS anti-kill service installers + diagnostic black box | Tier 0 `voidcast-presenter` |
-| **Playback & Sync** | Clip matrix + sliding Deck pre-warm | Nonlinear multi-track timeline, Cue List, hardware SMPTE LTC / PTP genlock | Engine / `internal/sync` |
-| **Projection & Laser** | Single-slice 4-corner perspective (`MaxProjectors() == 1`, `SupportsEdgeBlend() == false`) | Multi-projector curved warp/edge-blend, 3D camera calibration, ILDA laser frames | `MappingHook`, `LaserHook` |
-| **Legacy Plugins** | `.voidpkg` WGSL + WASM sandbox only (`FFGLBridge().Enabled() == false`) | Isolated child-process C++ FFGL 2.2 bridge (`SpawnIsolatedPlugin`) | `FFGLBridgeHook` |
-| **Dual-Machine Redundancy** | No-op (`ClusterSync().Enabled() == false`, role `"standalone"`) | Active-Active / Active-Standby heartbeat & frame-accurate failover | `ClusterSyncHook` |
-| **Licensing** | Free, no license check (`VerifyOfflineLease() == nil`) | Offline Ed25519 signed lease + device binding + **30-day venue grace period** | `LicenseLease` |
+## Compatibility and review
 
----
+Project fields and local preferences can outlive a build. Reading and writing
+a shared setting must not activate a device, start a network service or grant
+assistant privileges. Keep unsupported media or driver choices distinguishable
+from working ones; never substitute an unrelated live input.
 
-## 3. `pkg/prohook` Integration Contract
+Before release, run `go test ./...`, `cargo test --locked --workspace` and the
+desktop tests described in the README from a fresh checkout. Check the actual
+staged files, including untracked assets, notices and helper sources. No
+proprietary binaries or edition-specific commercial implementation should be
+required to build the public targets.
 
-All Go engine subsystems (`cmd/voidcastd`, `internal/state`, `internal/graph`) accept a `prohook.CapabilityProvider` dependency at startup:
+## 给贡献者
 
-- **Community Builds**: Instantiate `prohook.NewCEProvider()`, enforcing `MaxActiveLayers() == 4`, `MaxLogicalOutputs() == 2`, `3840x2160@60Hz`, and returning `prohook.ErrProFeatureRequired` if Pro-only capabilities (such as `FFGLBridge().SpawnIsolatedPlugin`) are invoked.
-- **Commercial Pro Builds**: Link the private `github.com/LaokeQwQ/VoidCast-Pro` implementation module during commercial CI releases, supplying `ProProvider` which implements `CapabilityProvider` and backs `ClusterSyncHook`, `MappingHook`, `LaserHook`, `FFGLBridgeHook`, and `LicenseLease`.
-- **Helper Guards**:
-  - `prohook.CheckLayerAllocation(provider, activeLayers)` validates layer budgets consistently across CE and Pro.
-  - `prohook.CheckOutputSpec(provider, outputCount, width, height, hz)` validates output matrix budgets before Pre-Flight / surface creation.
-
----
-
-## 4. Offline Ed25519 Subscription Lease & 30-Day Venue Grace Period
-
-Live venues, theaters, and touring rigs frequently operate in air-gapped FOH networks. VoidCast Pro licensing is explicitly designed so **an active show is never interrupted or blacked out by network loss**:
-
-1. **Signed Offline Lease**:
-   - The license file is a compact JSON/CBOR payload signed with **Ed25519** by the VoidCast Pro licensing authority, containing `license_id`, `org`, `tier`, `device_fingerprint_hash`, `issued_at_utc`, `expires_at_utc`, and `grace_days` (default `30`).
-   - Verification runs 100% locally against the embedded Ed25519 public key without making blocking HTTP calls during show startup or On-Air runtime.
-2. **30-Day Venue Grace Period**:
-   - If the signed lease has passed `expires_at_utc` but remains within `expires_at_utc + 30 days`:
-     - `LicenseLease.InVenueGracePeriod()` returns `true` and `GraceDaysRemaining()` reports remaining days.
-     - `voidcastd` and `voidcast-studio` surface a non-blocking warning banner in Authoring mode while preserving **full On-Air capability**.
-3. **Never Lock Mid-Show**:
-   - Once `voidcastd` enters `On-Air` mode, lease expiry checks NEVER degrade, watermark, or terminate stage output. Any license expiration transitions are evaluated solely at cold start or upon returning to `Authoring` mode.
+要判断某项功能能不能在现场用，请看[版本对比](../EDITIONS.md)，不要从接口名推断。
+比如 `FFGLBridgeHook` 只是 Go 的扩展接口，社区版不会因此加载 FFGL。
+两版能读取相同的显示偏好，不代表会共享聊天、激活设备或启动服务。
+发布前请用干净检出的社区源码构建，并核对安装器、示例工程与双语目录是否齐全。

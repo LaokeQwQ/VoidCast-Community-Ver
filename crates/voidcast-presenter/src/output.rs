@@ -204,6 +204,23 @@ impl VirtualOutput {
     pub fn handle_surface_tick(&mut self, tick: SurfaceTick) -> OutputAction {
         self.internal_clock_ticks = self.internal_clock_ticks.saturating_add(1);
 
+        if tick == SurfaceTick::Timeout {
+            self.timeout_count = self.timeout_count.saturating_add(1);
+        }
+        // Late events from an obsolete swapchain do not prove that the original
+        // display has returned. Only reattach_by_edid may release DisplayLost.
+        if let OutputAttachment::OffscreenVirtual { reason, .. } = self.attachment {
+            match reason {
+                OffscreenReason::DisplayLost => return OutputAction::RunOffscreenVirtual,
+                OffscreenReason::ZeroSizedSurface
+                    if !matches!(tick, SurfaceTick::Outdated { .. } | SurfaceTick::Lost) =>
+                {
+                    return OutputAction::RunOffscreenVirtual;
+                }
+                _ => {}
+            }
+        }
+
         match tick {
             SurfaceTick::Success => match self.attachment {
                 OutputAttachment::Attached {
@@ -266,10 +283,7 @@ impl VirtualOutput {
                 };
                 OutputAction::RunOffscreenVirtual
             }
-            SurfaceTick::Timeout => {
-                self.timeout_count = self.timeout_count.saturating_add(1);
-                OutputAction::RetryNextVsync
-            }
+            SurfaceTick::Timeout => OutputAction::RetryNextVsync,
             SurfaceTick::Outdated { width, height } => {
                 if width == 0 || height == 0 {
                     let (w, h) = self.last_dimensions();
@@ -447,6 +461,38 @@ mod tests {
         );
         assert_eq!(out.port_name, "HDMI-A-2");
         assert_eq!(out.reattach_count(), 1);
+    }
+
+    #[test]
+    fn lost_surface_stays_virtual_until_valid_edid_reattachment() {
+        let mut out = VirtualOutput::new("A", "DP", 1280, 720, OutputTargetPlatform::Windows, true);
+        for tick in [
+            SurfaceTick::Lost,
+            SurfaceTick::Success,
+            SurfaceTick::Outdated { width: 1920, height: 1080 },
+            SurfaceTick::Timeout,
+            SurfaceTick::Occluded,
+            SurfaceTick::Suboptimal,
+        ] {
+            assert_eq!(out.handle_surface_tick(tick), OutputAction::RunOffscreenVirtual);
+        }
+        assert_eq!(out.internal_clock_ticks(), 6);
+        assert_eq!(out.timeout_count(), 1);
+        assert!(out.reattach_by_edid("B", "DP", 1920, 1080).is_err());
+        assert_eq!(out.handle_surface_tick(SurfaceTick::Success), OutputAction::RunOffscreenVirtual);
+        out.reattach_by_edid("A", "DP", 1280, 720).unwrap();
+        assert_eq!(out.handle_surface_tick(SurfaceTick::Success), OutputAction::Present);
+    }
+
+    #[test]
+    fn minimized_surface_requires_positive_dimensions_to_resume() {
+        let mut out = VirtualOutput::new("A", "DP", 1280, 720, OutputTargetPlatform::Windows, true);
+        out.handle_surface_tick(SurfaceTick::Outdated { width: 0, height: 720 });
+        out.handle_surface_tick(SurfaceTick::Occluded);
+        assert_eq!(out.handle_surface_tick(SurfaceTick::Success), OutputAction::RunOffscreenVirtual);
+        out.handle_surface_tick(SurfaceTick::Outdated { width: 640, height: 480 });
+        out.handle_surface_tick(SurfaceTick::Occluded);
+        assert_eq!(out.handle_surface_tick(SurfaceTick::Success), OutputAction::Present);
     }
 
     #[test]

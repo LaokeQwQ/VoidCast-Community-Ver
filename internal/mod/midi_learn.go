@@ -352,6 +352,11 @@ func (m *UserMappingEngine) RouteMIDI(msg MIDIMessage, eng *ModEngine, router *S
 				if step <= 0 {
 					step = 1.0 / 64.0
 				}
+				// cur is the applied value. Move back into hardware space before
+				// adding the delta; the normal output path inverts exactly once.
+				if e.Target.Invert {
+					cur = 1 - cur
+				}
 				norm = clamp01(cur + float64(delta)*step)
 				shouldApply = true
 			}
@@ -388,7 +393,7 @@ func (m *UserMappingEngine) RouteMIDI(msg MIDIMessage, eng *ModEngine, router *S
 
 		addr := shortcutAddrForEntry(e.Kind, e.Channel, e.Control)
 		if router != nil && eng != nil {
-			rr := router.HandleInput(eng, addr, norm)
+			rr := router.handleInput(eng, addr, norm, e.Target.SlotID)
 			if rr.Matched {
 				res.Applied = rr.Applied
 				res.Value = rr.Value
@@ -614,13 +619,20 @@ func (m *UserMappingEngine) ImportJSON(data []byte, router *ShortcutRouter) erro
 	if err := json.Unmarshal(data, &preset); err != nil {
 		return err
 	}
-	m.Reset()
-	if router != nil {
-		router.Reset()
+	if preset.Version != 1 || preset.Bindings == nil {
+		return ErrInvalidBinding
 	}
-	m.LEDTable = preset.LEDTable
+	// Build the map away from live controls. A bad entry must not partially
+	// reset the current mappings, their takeover state or queued LEDs.
+	var next UserMappingEngine
+	next.Reset()
+	next.LEDTable = preset.LEDTable
 	for _, b := range preset.Bindings {
-		if _, err := m.BindControl(b.Kind, b.Channel, b.Control, UserMapTarget{
+		if b.Kind > MIDIKindPitchBend || b.Channel > 15 || b.Control > 127 ||
+			b.Mode > ModeValueSnap || b.Scope > ScopeLayerByPosition || b.SoftTakeover > SoftTakeoverFade {
+			return ErrInvalidBinding
+		}
+		if _, err := next.BindControl(b.Kind, b.Channel, b.Control, UserMapTarget{
 			SlotID:       b.SlotID,
 			Scope:        b.Scope,
 			LayerIndex:   b.LayerIndex,
@@ -633,8 +645,18 @@ func (m *UserMappingEngine) ImportJSON(data []byte, router *ShortcutRouter) erro
 			RangeMax:     b.RangeMax,
 			SnapValue:    b.SnapValue,
 			RelativeStep: b.RelativeStep,
-		}, router); err != nil {
+		}, nil); err != nil {
 			return err
+		}
+	}
+	*m = next
+	if router != nil {
+		// MaxUserMappings == MaxBindings, so the rebuilt router always fits.
+		router.Reset()
+		for i := range m.Entries {
+			if m.Entries[i].Active {
+				m.syncRouterBinding(&m.Entries[i], router)
+			}
 		}
 	}
 	return nil

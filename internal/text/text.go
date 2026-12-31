@@ -5,7 +5,11 @@ import (
 	"math"
 )
 
-var ErrEmptyText = errors.New("text: empty shaping input")
+var (
+	ErrEmptyText = errors.New("text: empty shaping input")
+	errFontSize  = errors.New("text: font size must be finite and positive")
+	errMSDFRange = errors.New("text: msdf range must be finite and non-negative")
+)
 
 // GlyphInstance is a pointer-free (noscan) shaped glyph placement record for MSDF rendering.
 type GlyphInstance struct {
@@ -45,11 +49,11 @@ func ValidateRequest(req ShapeRequest) error {
 	}
 	fs := float64(req.FontSize)
 	if math.IsNaN(fs) || math.IsInf(fs, 0) || req.FontSize <= 0 {
-		return errors.New("text: font size must be finite and positive")
+		return errFontSize
 	}
 	mr := float64(req.MSDFRange)
 	if math.IsNaN(mr) || math.IsInf(mr, 0) || req.MSDFRange < 0 {
-		return errors.New("text: msdf range must be finite and non-negative")
+		return errMSDFRange
 	}
 	return nil
 }

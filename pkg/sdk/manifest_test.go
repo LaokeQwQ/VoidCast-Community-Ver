@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -113,5 +114,19 @@ func TestManifestRejectsPermissionsAndBadDigest(t *testing.T) {
 	}
 	if parsed.ID != "a.b" {
 		t.Fatalf("unexpected parsed ID %q", parsed.ID)
+	}
+}
+
+func TestParseManifestDoesNotSilentlyRewriteInvalidUTF8(t *testing.T) {
+	valid := []byte(`{
+		"schema_version":"1", "id":"org.test", "name":"音效", "version":"1.0",
+		"kind":"wgsl-effect", "entry_point":"main.wgsl", "sha256":"` + strings.Repeat("0", 64) + `"
+	}`)
+	if m, err := ParseManifest(valid); err != nil || m.Name != "音效" {
+		t.Fatalf("valid UTF-8 name: %q, %v", m.Name, err)
+	}
+	invalid := bytes.Replace(valid, []byte("音效"), []byte{0xff}, 1)
+	if _, err := ParseManifest(invalid); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("invalid UTF-8 must not be converted to a different name: %v", err)
 	}
 }

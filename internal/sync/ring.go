@@ -10,7 +10,7 @@ const RingCapacity = 1024
 // Compile-time invariants: RingCapacity >= 1 and power of two.
 const _ uint = RingCapacity - 1
 
-var _ [RingCapacity & (RingCapacity - 1)]byte
+var _ [0]byte = [RingCapacity & (RingCapacity - 1)]byte{}
 
 // ClockEvent is a pointer-free (noscan) audio/stage clock event pushed across the SPSC ring.
 type ClockEvent struct {

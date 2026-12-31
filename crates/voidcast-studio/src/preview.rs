@@ -33,7 +33,7 @@ pub enum PreviewError {
 impl fmt::Display for PreviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidHeader => write!(f, "invalid SHM ring header magic/version"),
+            Self::InvalidHeader => write!(f, "invalid SHM ring layout or version"),
             Self::BufferTooSmall => write!(f, "SHM backing region smaller than declared ring"),
             Self::UnalignedHeader => write!(f, "SHM base pointer not 8-byte aligned"),
             Self::InvalidSlotIndex => write!(f, "SHM active_slot exceeds slot_count"),
@@ -46,7 +46,10 @@ impl std::error::Error for PreviewError {}
 /// Aligned backing buffer for in-process / IPC SHM ring slices (64-byte header + N frame slots).
 #[repr(C, align(8))]
 pub struct AlignedShmStorage {
-    bytes: Vec<u8>,
+    // Align the allocation, not just the Vec descriptor. Keep the ABI length
+    // separate so any tail padding is never counted as part of the mapping.
+    words: Vec<u64>,
+    byte_len: usize,
 }
 
 impl AlignedShmStorage {
@@ -55,36 +58,34 @@ impl AlignedShmStorage {
         if !header.is_valid() {
             return Err(PreviewError::InvalidHeader);
         }
-        let slot_len = (header.stride as usize)
-            .checked_mul(header.height as usize)
-            .ok_or(PreviewError::BufferTooSmall)?;
-        let ring_bytes = slot_len
-            .checked_mul(header.slot_count as usize)
-            .ok_or(PreviewError::BufferTooSmall)?;
-        let total = core::mem::size_of::<ShmRingHeader>()
-            .checked_add(ring_bytes)
-            .ok_or(PreviewError::BufferTooSmall)?;
-        let mut bytes = vec![0u8; total];
-        unsafe {
-            core::ptr::write(bytes.as_mut_ptr() as *mut ShmRingHeader, header);
+        if header.active_slot >= header.slot_count {
+            return Err(PreviewError::InvalidSlotIndex);
         }
-        Ok(Self { bytes })
+        let byte_len = header.checked_ring_byte_len().ok_or(PreviewError::BufferTooSmall)?;
+        let word_len = byte_len.div_ceil(core::mem::size_of::<u64>());
+        let mut words = Vec::<u64>::new();
+        words.try_reserve_exact(word_len).map_err(|_| PreviewError::BufferTooSmall)?;
+        words.resize(word_len, 0);
+        unsafe {
+            core::ptr::write(words.as_mut_ptr().cast::<ShmRingHeader>(), header);
+        }
+        Ok(Self { words, byte_len })
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        self.bytes.as_ptr()
+        self.words.as_ptr().cast()
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.bytes.as_mut_ptr()
+        self.words.as_mut_ptr().cast()
     }
 
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.byte_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.byte_len == 0
     }
 }
 
@@ -95,6 +96,8 @@ pub struct ShmPreviewConsumer {
     frames_consumed: u64,
     frames_dropped_by_producer: u64,
     torn_retries: u64,
+    // Keep the previous published frame intact if all bounded attempts fail.
+    scratch: Vec<u8>,
 }
 
 impl ShmPreviewConsumer {
@@ -104,6 +107,7 @@ impl ShmPreviewConsumer {
             frames_consumed: 0,
             frames_dropped_by_producer: 0,
             torn_retries: 0,
+            scratch: Vec::new(),
         }
     }
 
@@ -132,7 +136,9 @@ impl ShmPreviewConsumer {
     ///
     /// # Safety
     /// `shm_base` must point to a valid mapped region of at least `shm_byte_len` bytes
-    /// valid for concurrent reads for the duration of this call.
+    /// valid for reads throughout this call, with immutable geometry and an
+    /// atomically published slot and sequence. The producer must not mutate
+    /// the bytes being copied. Use a new consumer on a new producer generation.
     pub unsafe fn poll_latest_raw(
         &mut self,
         shm_base: *const u8,
@@ -148,20 +154,25 @@ impl ShmPreviewConsumer {
         }
 
         let hdr_ptr = shm_base as *const ShmRingHeader;
-        // Read immutable geometry snapshot
-        let hdr_copy = unsafe { core::ptr::read_volatile(hdr_ptr) };
+        // Copy only immutable geometry. A volatile whole-header read would
+        // race the atomic stores to active_slot and write_seq.
+        let hdr_copy = unsafe {
+            ShmRingHeader {
+                magic: (*hdr_ptr).magic,
+                version: (*hdr_ptr).version,
+                slot_count: (*hdr_ptr).slot_count,
+                width: (*hdr_ptr).width,
+                height: (*hdr_ptr).height,
+                stride: (*hdr_ptr).stride,
+                pixel_format: (*hdr_ptr).pixel_format,
+                ..Default::default()
+            }
+        };
         if !hdr_copy.is_valid() {
             return Err(PreviewError::InvalidHeader);
         }
-        let slot_len = (hdr_copy.stride as usize)
-            .checked_mul(hdr_copy.height as usize)
-            .ok_or(PreviewError::BufferTooSmall)?;
-        let ring_bytes = slot_len
-            .checked_mul(hdr_copy.slot_count as usize)
-            .ok_or(PreviewError::BufferTooSmall)?;
-        let required = header_size
-            .checked_add(ring_bytes)
-            .ok_or(PreviewError::BufferTooSmall)?;
+        let slot_len = hdr_copy.checked_slot_byte_len().ok_or(PreviewError::BufferTooSmall)?;
+        let required = hdr_copy.checked_ring_byte_len().ok_or(PreviewError::BufferTooSmall)?;
         if shm_byte_len < required {
             return Err(PreviewError::BufferTooSmall);
         }
@@ -169,7 +180,7 @@ impl ShmPreviewConsumer {
         // Bounded non-blocking attempts (max 3) to grab an un-lapped slot
         for _ in 0..3 {
             let seq_before = unsafe { ShmRingHeader::atomic_load_write_seq(hdr_ptr) };
-            if seq_before == 0 || seq_before == self.last_seen_seq {
+            if seq_before <= self.last_seen_seq {
                 return Ok(None);
             }
 
@@ -178,42 +189,29 @@ impl ShmPreviewConsumer {
                 return Err(PreviewError::InvalidSlotIndex);
             }
 
-            if slot_len > 0 {
-                let slot_offset = (active_slot as usize)
-                    .checked_mul(slot_len)
-                    .and_then(|off| header_size.checked_add(off))
-                    .ok_or(PreviewError::BufferTooSmall)?;
-                let slot_end = slot_offset
-                    .checked_add(slot_len)
-                    .ok_or(PreviewError::BufferTooSmall)?;
-                if slot_end > shm_byte_len {
-                    return Err(PreviewError::BufferTooSmall);
-                }
-                if out_frame.len() != slot_len {
-                    out_frame.resize(slot_len, 0);
-                }
-                let src_ptr = unsafe { shm_base.add(slot_offset) };
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src_ptr, out_frame.as_mut_ptr(), slot_len);
-                }
-            } else {
-                out_frame.clear();
+            // The checked total length and slot index above bound this offset.
+            let slot_offset = header_size + active_slot as usize * slot_len;
+            if self.scratch.len() < slot_len {
+                self.scratch.try_reserve_exact(slot_len - self.scratch.len())
+                    .map_err(|_| PreviewError::BufferTooSmall)?;
+            }
+            self.scratch.resize(slot_len, 0);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    shm_base.add(slot_offset),
+                    self.scratch.as_mut_ptr(),
+                    slot_len,
+                );
             }
 
             fence(Ordering::Acquire);
             let seq_after = unsafe { ShmRingHeader::atomic_load_write_seq(hdr_ptr) };
-
-            // Once write_seq advances by >= (slot_count - 1), the producer's next in-flight
-            // write can already be touching `active_slot` (or for 1-slot rings, any seq advance).
-            let lap_threshold = if hdr_copy.slot_count <= 1 {
-                1
-            } else {
-                u64::from(hdr_copy.slot_count - 1)
-            };
-            if seq_after.saturating_sub(seq_before) >= lap_threshold {
+            let slot_after = unsafe { ShmRingHeader::atomic_load_active_slot(hdr_ptr) };
+            if seq_after != seq_before || slot_after != active_slot {
                 self.torn_retries = self.torn_retries.saturating_add(1);
                 continue;
             }
+            core::mem::swap(out_frame, &mut self.scratch);
 
             let skipped = if self.last_seen_seq == 0 {
                 seq_before.saturating_sub(1)
@@ -256,31 +254,28 @@ pub fn write_drop_oldest_frame(storage: &mut AlignedShmStorage, seq: u64, payloa
     let total_len = storage.len();
     let base = storage.as_mut_ptr();
     let hdr_ptr = base as *mut ShmRingHeader;
-    let (slot_count, slot_len) = unsafe {
+    let (next_slot, slot_len) = unsafe {
         let hdr = &*hdr_ptr;
         assert!(hdr.is_valid(), "invalid ShmRingHeader in storage");
-        let slot_len = (hdr.stride as usize)
-            .checked_mul(hdr.height as usize)
-            .expect("slot byte length overflow");
-        (hdr.slot_count, slot_len)
+        let slot_len = hdr.checked_slot_byte_len().expect("slot byte length overflow");
+        if seq <= hdr.write_seq || payload.len() < slot_len {
+            return;
+        }
+        ((hdr.active_slot + 1) % hdr.slot_count, slot_len)
     };
-    let next_slot = ((seq.saturating_sub(1)) % u64::from(slot_count)) as u32;
-    let copy_len = slot_len.min(payload.len());
     let slot_offset = (next_slot as usize)
         .checked_mul(slot_len)
         .and_then(|off| header_size.checked_add(off))
         .expect("slot offset overflow");
     assert!(
         slot_offset
-            .checked_add(copy_len)
+            .checked_add(slot_len)
             .is_some_and(|end| end <= total_len),
         "slot write exceeds backing storage"
     );
 
     unsafe {
-        if copy_len > 0 {
-            core::ptr::copy_nonoverlapping(payload.as_ptr(), base.add(slot_offset), copy_len);
-        }
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), base.add(slot_offset), slot_len);
         fence(Ordering::Release);
         ShmRingHeader::atomic_store_active_slot(hdr_ptr, next_slot);
         ShmRingHeader::atomic_store_write_seq(hdr_ptr, seq);
@@ -331,6 +326,54 @@ mod tests {
         assert_eq!(buf, vec![11u8; 32]);
         assert_eq!(consumer.frames_consumed(), 2);
         assert_eq!(consumer.frames_dropped_by_producer(), 9);
+    }
+
+    #[test]
+    fn planar_frames_preserve_uv_and_slot_boundaries() {
+        use voidcast_abi::{PIXEL_FORMAT_NV12, PIXEL_FORMAT_P010};
+
+        for (pixel_format, stride) in [(PIXEL_FORMAT_NV12, 8), (PIXEL_FORMAT_P010, 16)] {
+            let hdr = ShmRingHeader {
+                width: 5, height: 3, stride, pixel_format, ..Default::default()
+            };
+            let mut shm = AlignedShmStorage::new(hdr).unwrap();
+            let slot_bytes = stride as usize * 5;
+            assert_eq!(shm.len(), 64 + 3 * slot_bytes);
+            assert_eq!(shm.as_ptr() as usize % 8, 0);
+            let mut consumer = ShmPreviewConsumer::new();
+            let mut buf = Vec::new();
+            for seq in 1..=5 {
+                let mut frame = vec![seq as u8; slot_bytes];
+                frame[stride as usize * 3..].fill(0xb0 + seq as u8);
+                write_drop_oldest_frame(&mut shm, seq, &frame);
+                let meta = consumer.poll_latest(&shm, &mut buf).unwrap().unwrap();
+                assert_eq!(meta.write_seq, seq);
+                assert_eq!(meta.byte_len, frame.len());
+                assert_eq!(buf, frame);
+            }
+            let truncated = unsafe {
+                consumer.poll_latest_raw(shm.as_ptr(), shm.len() - 1, &mut buf)
+            };
+            assert_eq!(truncated, Err(PreviewError::BufferTooSmall));
+        }
+    }
+
+    #[test]
+    fn no_incomplete_or_regressed_preview_is_published() {
+        let hdr = ShmRingHeader { width: 1, height: 1, stride: 4, ..Default::default() };
+        let mut shm = AlignedShmStorage::new(hdr).unwrap();
+        let mut consumer = ShmPreviewConsumer::new();
+        let mut frame = Vec::new();
+        write_drop_oldest_frame(&mut shm, 21, &[1, 2, 3, 4]);
+        consumer.poll_latest(&shm, &mut frame).unwrap().unwrap();
+        write_drop_oldest_frame(&mut shm, 22, &[0, 0]);
+        assert_eq!(consumer.poll_latest(&shm, &mut frame), Ok(None));
+        unsafe {
+            ShmRingHeader::atomic_store_write_seq(shm.as_mut_ptr().cast(), 20);
+        }
+        assert_eq!(consumer.poll_latest(&shm, &mut frame), Ok(None));
+        assert_eq!(consumer.last_seen_seq(), 21);
+        assert_eq!(frame, [1, 2, 3, 4]);
     }
 
     #[test]

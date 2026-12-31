@@ -100,3 +100,18 @@ func BenchmarkTelemetryFrame64EncodeDecode(b *testing.B) {
 		frame.FrameSeq++
 	}
 }
+
+func TestDecodeTelemetryRejectsUnknownVersionOrMode(t *testing.T) {
+	var buf [TelemetrySize]byte
+	for _, version := range []uint16{0, TelemetryVersion, TelemetryVersion + 1} {
+		for _, mode := range []uint16{ModeAuthoring, ModeOnAir, ModeHotFix, ModeHotFix + 1, 0xffff} {
+			f := TelemetryFrame64{Magic: TelemetryMagic, Version: version, Mode: mode}
+			f.EncodeArray(&buf)
+			got, err := DecodeTelemetryFrame64(buf[:])
+			wantOK := version == TelemetryVersion && mode <= ModeHotFix
+			if (err == nil) != wantOK || (wantOK && got != f) {
+				t.Fatalf("version=%d mode=%d err=%v want valid=%v", version, mode, err, wantOK)
+			}
+		}
+	}
+}

@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "id": "community.blue-hour",
+  "name": "Blue Hour",
+  "version": "1.0.0",
+  "kind": "show-template",
+  "author": "VoidCast Community",
+  "license": "AGPL-3.0-or-later",
+  "sha256": "689df4c6e7cad692eb5a989ee18b812cce69d7912305846e22a3a7e58c854410",
+  "entry_point": "payload.json",
+  "engine_api_min": "1",
+  "permissions": {
+    "allow_network": false,
+    "allow_filesystem": false
+  }
+}

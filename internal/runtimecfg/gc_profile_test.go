@@ -2,7 +2,9 @@ package runtimecfg
 
 import (
 	"errors"
+	"math"
 	"runtime/debug"
+	"strconv"
 	"testing"
 )
 
@@ -43,6 +45,20 @@ func TestGCProfileSwitching(t *testing.T) {
 	curGC := debug.SetGCPercent(100)
 	if curGC != -1 || curLim != DefaultOnAirMemLimit {
 		t.Fatalf("runtime/debug values mismatch: gc=%d lim=%d", curGC, curLim)
+	}
+
+	if strconv.IntSize == 64 {
+		// SetGCPercent actually accepts int32. A larger int must not wrap
+		// into a negative value and silently disable garbage collection.
+		p := AuthoringProfile()
+		p.GOGC = math.MaxInt32
+		p.GOGC++
+		if _, err := mgr.Apply(p); !errors.Is(err, ErrInvalidProfile) {
+			t.Errorf("oversized GOGC: %v, want ErrInvalidProfile", err)
+		}
+		if mgr.Current() != snapAir.Profile {
+			t.Error("invalid Apply changed the active profile")
+		}
 	}
 
 	// Custom limit.

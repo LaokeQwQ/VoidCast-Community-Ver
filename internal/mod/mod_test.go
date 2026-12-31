@@ -389,3 +389,37 @@ func BenchmarkModEngineEval(b *testing.B) {
 		eng.EvaluateAll(in)
 	}
 }
+
+func TestLEDRingWrapAndInvalidOSCAddress(t *testing.T) {
+	var r ShortcutRouter
+	r.ledHead, r.ledTail = ^uint32(0)-3, ^uint32(0)-3
+	for i := 0; i < LEDFeedbackRingSize+2; i++ {
+		r.pushLEDFeedback(LEDFeedbackEvent{BindingID: uint16(i)})
+	}
+	var out [LEDFeedbackRingSize]LEDFeedbackEvent
+	if r.LEDFeedbackPending() != len(out) || r.DrainLEDFeedback(out[:]) != len(out) {
+		t.Error("LED queue stalled across counter wrap")
+	} else {
+		for i, event := range out {
+			if event.BindingID != uint16(i+2) {
+				t.Fatalf("wrong FIFO order at %d: %+v", i, event)
+			}
+		}
+	}
+	bad := ShortcutAddr{Proto: ProtoOSC, OSCPathLen: MaxOSCPathBytes + 1}
+	if _, err := r.AddBinding(ShortcutBinding{Addr: bad}); err != ErrInvalidBinding {
+		t.Fatal("accepted impossible OSC path length")
+	}
+}
+
+func TestNonFiniteModulationDoesNotPoisonFollowingFrames(t *testing.T) {
+	var m ModEngine
+	m.Reset()
+	_ = m.ConfigureSlot(1, ParamSlot{Source: ModAudioFFT, FFT: AudioFFTConfig{Gain: 1, Fall: 4}})
+	m.EvaluateAll(ModFrameInput{FFTLow: 0.8})
+	m.EvaluateAll(ModFrameInput{FFTLow: math.NaN(), DtSec: math.NaN()})
+	m.EvaluateAll(ModFrameInput{FFTLow: 1})
+	if m.Slots[1].Value != 1 {
+		t.Fatalf("valid frame after invalid FFT left value %v", m.Slots[1].Value)
+	}
+}

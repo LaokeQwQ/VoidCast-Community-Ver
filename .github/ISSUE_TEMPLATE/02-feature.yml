@@ -1,0 +1,39 @@
+name: 功能与体验建议
+description: 描述一次演出、排练或编排中的具体操作，希望怎样改进。
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索相似议题，一次只提一个场景。无需提供客户名称、真实工程或受限素材。
+  - type: textarea
+    id: situation
+    attributes:
+      label: 你当时想完成什么？
+      description: 描述使用的模式、控制方式和遇到的困难。现有操作要几步，最容易误操作的是哪一步？
+      placeholder: 例如：我想在下一拍切换背景，同时保留上层的活动标识。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎样操作？
+      description: 按操作顺序说明界面或控制器需要做什么。也可以写下目前的替代办法。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 怎样判断改好了？
+      description: 给出一组可以在排练中验证的输入和预期结果。涉及主输出时，说明取消或误触时应保留什么画面。
+      placeholder: |
+        操作前：
+        执行：
+        应看到：
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: 兼容性或限制
+      description: 是否依赖特定平台、外设、素材格式或旧工程？如有草图可直接附上。

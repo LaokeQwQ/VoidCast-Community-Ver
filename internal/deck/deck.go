@@ -213,7 +213,7 @@ type ClipSlot struct {
 
 // DefaultClipSlot returns a ready-to-load ClipSlot with standard Resolume defaults.
 func DefaultClipSlot(clipID uint32, durationSec float64) ClipSlot {
-	if durationSec <= 0 {
+	if durationSec <= 0 || !finite(durationSec) {
 		durationSec = 10.0
 	}
 	return ClipSlot{
@@ -304,6 +304,9 @@ type DeckEngine struct {
 
 	Layers [MaxLayers]Layer
 	Decks  [MaxDecks]Deck
+
+	// TargetActiveLayer and TargetFreeLayer can route a cell to a different row.
+	sourceLayer [MaxLayers]uint8
 }
 
 // Reset initializes the DeckEngine with default composition mixer and layer states without allocating.
@@ -348,19 +351,19 @@ func (e *DeckEngine) SetSlot(deck, layer, col uint8, slot ClipSlot) error {
 	if col >= MaxCols {
 		return ErrInvalidColumn
 	}
-	if slot.InPoint < 0 || slot.OutPoint > 1 || slot.InPoint >= slot.OutPoint {
+	if !(slot.InPoint >= 0 && slot.InPoint < slot.OutPoint && slot.OutPoint <= 1) {
 		return ErrInvalidTrim
 	}
-	if slot.DurationSec <= 0 {
+	if slot.DurationSec <= 0 || !finite(slot.DurationSec) {
 		slot.DurationSec = 10.0
 	}
-	if slot.Speed == 0 {
+	if slot.Speed == 0 || !finite(slot.Speed) {
 		slot.Speed = 1.0
 	}
 	if slot.Direction == 0 {
 		slot.Direction = 1
 	}
-	if slot.RandomIntervalSec <= 0 {
+	if slot.RandomIntervalSec <= 0 || !finite(slot.RandomIntervalSec) {
 		slot.RandomIntervalSec = 0.25
 	}
 	slot.Playhead = clamp(slot.Playhead, slot.InPoint, slot.OutPoint)
@@ -377,7 +380,7 @@ func (e *DeckEngine) SetLayerConfig(layer uint8, opacity, audioVolume float64, b
 	if e == nil || layer >= MaxLayers {
 		return ErrInvalidLayer
 	}
-	if opacity < 0 || opacity > 1 || audioVolume < 0 || audioVolume > 1 {
+	if !(opacity >= 0 && opacity <= 1 && audioVolume >= 0 && audioVolume <= 1) {
 		return ErrInvalidOpacity
 	}
 	l := &e.Layers[layer]
@@ -386,7 +389,7 @@ func (e *DeckEngine) SetLayerConfig(layer uint8, opacity, audioVolume float64, b
 	l.BlendMode = blend
 	l.MaskMode = mask
 	l.Bus = bus
-	if autoTransitionMs < 0 {
+	if autoTransitionMs < 0 || !finite(autoTransitionMs) {
 		autoTransitionMs = 0
 	}
 	l.TransitionDurationMs = autoTransitionMs
@@ -411,7 +414,7 @@ func (e *DeckEngine) EffectiveLayerOpacity(layer uint8) float64 {
 		return 0.0
 	}
 	anySolo := false
-	for i := 0; i < int(e.LayerCount); i++ {
+	for i := 0; i < int(e.LayerCount) && i < MaxLayers; i++ {
 		if e.Layers[i].Solo {
 			anySolo = true
 			break
@@ -479,8 +482,7 @@ func (e *DeckEngine) TriggerClip(layer, col uint8) error {
 	if e.Layers[targetLayer].LockContent {
 		return ErrLayerLocked
 	}
-	if src.BeatSnap != BeatSnapOff {
-		q := src.BeatSnap.Beats()
+	if q := src.BeatSnap.Beats(); q > 0 {
 		nextGrid := math.Floor(e.TotalBeats/q+1.0+1e-9) * q
 		e.Layers[targetLayer].Pending = PendingTrigger{
 			Pending:    true,
@@ -512,7 +514,7 @@ func (e *DeckEngine) ReleaseClip(layer, col uint8) error {
 			e.Layers[l].Pending.Pending = false
 		}
 		if e.Layers[l].HasActiveClip && e.Layers[l].ActiveDeck == e.ActiveDeck &&
-			e.Layers[l].ActiveCol == col && e.Layers[l].LiveClip.TriggerStyle == TriggerPiano {
+			e.sourceLayer[l] == layer && e.Layers[l].ActiveCol == col && e.Layers[l].LiveClip.TriggerStyle == TriggerPiano {
 			e.ejectLayerLocked(l)
 		}
 	}
@@ -585,14 +587,20 @@ func (e *DeckEngine) Step(dtSec float64, bpm float64, beatPhase float64) StepSta
 	}
 	stats.MasterOpacityDanger = e.IsMasterOpacityDanger()
 
-	if dtSec < 0 {
+	if dtSec < 0 || !finite(dtSec) {
 		dtSec = 0
 	}
-	if bpm <= 0 {
+	if bpm <= 0 || !finite(bpm) {
 		bpm = 120.0
 	}
 
 	dtBeats := dtSec * (bpm / 60.0)
+	if !finite(dtBeats) {
+		dtBeats = 0
+	}
+	if !finite(beatPhase) {
+		beatPhase = e.lastInputBeat
+	}
 	e.advanceBeatClock(dtBeats, beatPhase)
 
 	for li := uint8(0); li < e.LayerCount && li < MaxLayers; li++ {
@@ -718,7 +726,7 @@ func (e *DeckEngine) fireClipImmediate(deck, srcLayer, col, targetLayer uint8) e
 
 	// Toggle style: re-triggering the currently active clip ejects it.
 	if src.TriggerStyle == TriggerToggle && layer.HasActiveClip &&
-		layer.ActiveDeck == deck && layer.ActiveCol == col {
+		layer.ActiveDeck == deck && e.sourceLayer[targetLayer] == srcLayer && layer.ActiveCol == col {
 		e.ejectLayerLocked(targetLayer)
 		return nil
 	}
@@ -761,6 +769,8 @@ func (e *DeckEngine) fireClipImmediate(deck, srcLayer, col, targetLayer uint8) e
 		nextClip.Playhead = nextClip.InPoint
 	}
 
+	e.detachSource(targetLayer)
+	e.sourceLayer[targetLayer] = srcLayer
 	layer.HasActiveClip = true
 	layer.ActiveDeck = deck
 	layer.ActiveCol = col
@@ -769,11 +779,37 @@ func (e *DeckEngine) fireClipImmediate(deck, srcLayer, col, targetLayer uint8) e
 	return nil
 }
 
+func (e *DeckEngine) detachSource(layer uint8) {
+	l := &e.Layers[layer]
+	if !l.HasActiveClip || l.ActiveDeck >= MaxDecks || l.ActiveCol >= MaxCols {
+		return
+	}
+	src := e.sourceLayer[layer]
+	// The same source can still be running on a second free target.
+	for i := uint8(0); i < MaxLayers; i++ {
+		other := &e.Layers[i]
+		if i != layer && other.HasActiveClip && other.ActiveDeck == l.ActiveDeck &&
+			e.sourceLayer[i] == src && other.ActiveCol == l.ActiveCol {
+			e.syncLiveClipToDeckSlot(i)
+			return
+		}
+	}
+	dst := &e.Decks[l.ActiveDeck].Slots[src][l.ActiveCol]
+	if dst.ClipID == l.LiveClip.ClipID {
+		dst.Active = false
+		dst.Holding = false
+	}
+}
+
 func (e *DeckEngine) ejectLayerLocked(layer uint8) {
 	l := &e.Layers[layer]
-	if l.HasActiveClip && l.ActiveDeck < MaxDecks && l.ActiveCol < MaxCols && l.ActiveDeck == e.ActiveDeck {
-		e.Decks[l.ActiveDeck].Slots[layer][l.ActiveCol].Active = false
-	}
+	e.detachSource(layer)
+	l.HasOutgoingClip = false
+	l.OutgoingClip = ClipSlot{}
+	l.OutgoingDeck = InvalidIndex
+	l.OutgoingCol = InvalidIndex
+	l.TransitionProgress = 1
+	l.TransitionWeight = 1
 	l.HasActiveClip = false
 	l.LiveClip.Active = false
 	l.LiveClip.Holding = false
@@ -786,8 +822,8 @@ func (e *DeckEngine) syncLiveClipToDeckSlot(layer uint8) {
 	if !l.HasActiveClip || l.ActiveDeck >= MaxDecks || l.ActiveCol >= MaxCols {
 		return
 	}
-	if l.ActiveDeck == e.ActiveDeck || !l.LiveClip.Persistent {
-		dst := &e.Decks[l.ActiveDeck].Slots[layer][l.ActiveCol]
+	dst := &e.Decks[l.ActiveDeck].Slots[e.sourceLayer[layer]][l.ActiveCol]
+	if dst.Occupied && dst.ClipID == l.LiveClip.ClipID {
 		dst.Active = l.LiveClip.Active
 		dst.Holding = l.LiveClip.Holding
 		dst.Playhead = l.LiveClip.Playhead
@@ -815,6 +851,9 @@ func (e *DeckEngine) advanceClip(c *ClipSlot, dtSec, bpm float64) bool {
 	}
 
 	stepNorm := (speed * dtSec) / c.DurationSec
+	if !finite(stepNorm) {
+		return false
+	}
 
 	// BeatLoopr constrains playhead inside [BeatLooprAnchor, BeatLooprAnchor + loopNorm].
 	if c.BeatLoopr != BeatLooprOff {
@@ -828,7 +867,8 @@ func (e *DeckEngine) advanceClip(c *ClipSlot, dtSec, bpm float64) bool {
 			c.BeatLooprElapsedBeats += float64(dir) * stepNorm
 			rel := c.Playhead - c.BeatLooprAnchor
 			if rel < 0 {
-				rel = 0
+				// A loop near the trim end may already have wrapped to InPoint.
+				rel += span
 			}
 			rel += float64(dir) * stepNorm
 			rel = modPositive(rel, loopNorm)
@@ -867,18 +907,32 @@ func (e *DeckEngine) advanceClip(c *ClipSlot, dtSec, bpm float64) bool {
 		}
 
 	case PlayPingPong:
-		for next > c.OutPoint || next < c.InPoint {
-			if next > c.OutPoint {
-				next = c.OutPoint - (next - c.OutPoint)
-				c.Direction = -1
-				completed = true
-				c.LoopCompleted++
-			} else if next < c.InPoint {
-				next = c.InPoint + (c.InPoint - next)
-				c.Direction = 1
-				completed = true
-				c.LoopCompleted++
+		// Fold a large time step into one round trip instead of iterating over
+		// every crossing (tiny trims can require billions of reflections).
+		if next > c.OutPoint || next < c.InPoint {
+			boundary, direction := c.OutPoint, int8(-1)
+			if next < c.InPoint {
+				boundary, direction = c.InPoint, 1
 			}
+			distance := math.Abs(next - boundary)
+			crossings := math.Ceil(distance / span)
+			if finite(crossings) {
+				c.LoopCompleted += uint32(math.Mod(crossings, 1<<32))
+			}
+			phase := math.Mod(distance, 2*span)
+			if phase > span || phase == 0 {
+				direction = -direction
+				if phase > span {
+					phase = 2*span - phase
+				}
+			}
+			if boundary == c.OutPoint {
+				next = boundary - phase
+			} else {
+				next = boundary + phase
+			}
+			c.Direction = direction
+			completed = true
 		}
 		c.Playhead = clamp(next, c.InPoint, c.OutPoint)
 
@@ -1030,8 +1084,12 @@ func (e *DeckEngine) nextUnitFloat() float64 {
 	return float64(e.nextRand()>>11) / float64(uint64(1)<<53)
 }
 
+func finite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func clamp(v, lo, hi float64) float64 {
-	if v < lo {
+	if math.IsNaN(v) || v < lo {
 		return lo
 	}
 	if v > hi {

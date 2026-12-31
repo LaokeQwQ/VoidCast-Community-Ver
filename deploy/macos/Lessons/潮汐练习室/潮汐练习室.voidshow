@@ -1,0 +1,598 @@
+{
+  "version": 7,
+  "track_layout": {
+    "tracks": [
+      {
+        "name": "L1 · 主画面",
+        "color": 1,
+        "group": 0,
+        "role": "material"
+      },
+      {
+        "name": "L2 · 歌词叠加",
+        "color": 4,
+        "group": 0,
+        "role": "overlay"
+      },
+      {
+        "name": "L3 · 跟拍输入",
+        "color": 0,
+        "group": 1,
+        "role": "audio"
+      },
+      {
+        "name": "L4 · 轻效果",
+        "color": 2,
+        "group": 1,
+        "role": "effect"
+      }
+    ],
+    "groups": [
+      "光与字",
+      "跟拍与效果"
+    ]
+  },
+  "deck": 0,
+  "names": [
+    "潮汐练习室",
+    "自由创作"
+  ],
+  "layer_names": [
+    [
+      null,
+      null,
+      null,
+      null
+    ],
+    [
+      null,
+      null,
+      null,
+      null
+    ]
+  ],
+  "columns": [
+    "微澜",
+    "绸带",
+    "银汐",
+    "礁石",
+    "双潮",
+    "六瓣",
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "bpm": 112.0,
+  "master": 1.0,
+  "crossfader": 0.5,
+  "bypass": false,
+  "strips": [
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 0.9,
+      "level": 0.85,
+      "transition": 0.6,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.55,
+      "transition": 0.6,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.64,
+      "transition": 0.6,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 0.42,
+      "level": 0.0,
+      "transition": 0.6,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "knobs": [
+    [
+      0.08,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.54,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.5,
+      0
+    ],
+    [
+      0.5,
+      0
+    ],
+    [
+      0.1,
+      0
+    ]
+  ],
+  "effects": [],
+  "layer_effects": [
+    [],
+    [],
+    [],
+    []
+  ],
+  "clip_effects": [],
+  "clip_controls": [
+    {
+      "row": 0,
+      "col": 0,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.38,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.58,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.38,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.4,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 0,
+      "col": 4,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.6,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.28,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 0,
+      "col": 5,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.52,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.24,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 0.42,
+      "reverse": false,
+      "cues": [
+        0.0,
+        0.25,
+        0.5,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 0.24,
+      "scale": 1.12,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    }
+  ],
+  "clips": [
+    {
+      "row": 0,
+      "col": 0,
+      "label": "微澜",
+      "pinned": false,
+      "shader": 10,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "label": "绸带",
+      "pinned": false,
+      "shader": 11,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "label": "银汐",
+      "pinned": false,
+      "shader": 7,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "label": "礁石",
+      "pinned": false,
+      "shader": 6,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 4,
+      "label": "双潮",
+      "pinned": false,
+      "shader": 10,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 5,
+      "label": "六瓣",
+      "pinned": false,
+      "shader": 11,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "label": "一间海",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": null,
+      "lyrics": {
+        "document": {
+          "title": "一间海",
+          "artist": null,
+          "album": null,
+          "lines": [
+            {
+              "at_ms": 0,
+              "text": "水面松了一口气"
+            },
+            {
+              "at_ms": 2000,
+              "text": "你抬手，岸线就弯了"
+            },
+            {
+              "at_ms": 4000,
+              "text": "就在这一秒"
+            },
+            {
+              "at_ms": 6000,
+              "text": "我们把海装进一间房"
+            }
+          ]
+        },
+        "style": {
+          "font_family": "sans-serif",
+          "font_size_px": 68.0,
+          "color": [
+            0.92,
+            0.99,
+            1.0,
+            1.0
+          ],
+          "outline_color": [
+            0.0,
+            0.0,
+            0.0,
+            0.82
+          ],
+          "outline_width_px": 3.0,
+          "shadow_color": [
+            0.0,
+            0.0,
+            0.0,
+            0.55
+          ],
+          "shadow_blur_px": 9.0,
+          "position": [
+            0.5,
+            0.77
+          ],
+          "max_width": 0.88,
+          "uppercase": false
+        },
+        "binding": null
+      }
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "label": "借半拍",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": null,
+      "lyrics": {
+        "document": {
+          "title": "借半拍",
+          "artist": null,
+          "album": null,
+          "lines": [
+            {
+              "at_ms": 0,
+              "text": "借我半拍"
+            },
+            {
+              "at_ms": 2000,
+              "text": "把夜风揉进光里"
+            },
+            {
+              "at_ms": 4000,
+              "text": "下一拍还你"
+            }
+          ]
+        },
+        "style": {
+          "font_family": "sans-serif",
+          "font_size_px": 86.0,
+          "color": [
+            1.0,
+            0.89,
+            0.66,
+            1.0
+          ],
+          "outline_color": [
+            0.0,
+            0.0,
+            0.0,
+            0.82
+          ],
+          "outline_width_px": 3.0,
+          "shadow_color": [
+            0.0,
+            0.0,
+            0.0,
+            0.55
+          ],
+          "shadow_blur_px": 12.0,
+          "position": [
+            0.5,
+            0.49
+          ],
+          "max_width": 0.88,
+          "uppercase": false
+        },
+        "binding": {
+          "track_id": 0,
+          "clip_id": null,
+          "clear_on_other_clip_on_track": true
+        }
+      }
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "label": "水光叠加",
+      "pinned": false,
+      "shader": 10,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 2,
+      "col": 0,
+      "label": "Audio input",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": null,
+      "audio_input": true
+    },
+    {
+      "row": 3,
+      "col": 3,
+      "label": "柔光",
+      "pinned": false,
+      "shader": 1,
+      "effect": 4,
+      "file": null
+    },
+    {
+      "row": 3,
+      "col": 4,
+      "label": "镜像",
+      "pinned": false,
+      "shader": 10,
+      "effect": 1,
+      "file": null
+    },
+    {
+      "row": 3,
+      "col": 5,
+      "label": "万花筒",
+      "pinned": false,
+      "shader": 8,
+      "effect": 0,
+      "file": null
+    }
+  ]
+}

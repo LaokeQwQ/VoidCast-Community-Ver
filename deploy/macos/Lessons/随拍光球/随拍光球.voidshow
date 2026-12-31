@@ -1,0 +1,414 @@
+{
+  "version": 7,
+  "track_layout": {
+    "tracks": [
+      {
+        "name": "L1 · 静水",
+        "color": 1,
+        "group": 0,
+        "role": "material"
+      },
+      {
+        "name": "L2 · 流光",
+        "color": 0,
+        "group": 0,
+        "role": "overlay"
+      },
+      {
+        "name": "L3 · 音频输入",
+        "color": 4,
+        "group": 1,
+        "role": "audio"
+      },
+      {
+        "name": "L4 · 自由效果",
+        "color": 2,
+        "group": 1,
+        "role": "effect"
+      }
+    ],
+    "groups": [
+      "背景与流光",
+      "音频与效果"
+    ]
+  },
+  "deck": 0,
+  "names": [
+    "随拍光球",
+    "自由创作"
+  ],
+  "layer_names": [
+    [
+      null,
+      null,
+      null,
+      null
+    ],
+    [
+      null,
+      null,
+      null,
+      null
+    ]
+  ],
+  "columns": [
+    "青潮",
+    "青潮 · 大",
+    "晚霞",
+    "晚霞 · 大",
+    "银波",
+    "光隧道",
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "bpm": 120.0,
+  "master": 1.0,
+  "crossfader": 0.5,
+  "bypass": false,
+  "strips": [
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.85,
+      "transition": 0.15,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.55,
+      "transition": 0.15,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.64,
+      "transition": 0.15,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "blend": 0,
+      "bus": 0,
+      "bypass": false,
+      "solo": false,
+      "opacity": 1.0,
+      "level": 0.0,
+      "transition": 0.15,
+      "scale": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "rotation": 0.0,
+      "mod_sources": [
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "knobs": [
+    [
+      0.0,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.5,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.0,
+      0
+    ],
+    [
+      0.5,
+      0
+    ],
+    [
+      0.5,
+      0
+    ],
+    [
+      0.0,
+      0
+    ]
+  ],
+  "effects": [],
+  "layer_effects": [
+    [],
+    [],
+    [],
+    []
+  ],
+  "clip_effects": [],
+  "clip_controls": [
+    {
+      "row": 1,
+      "col": 1,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 1.0,
+      "reverse": false,
+      "cues": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.192,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 1.0,
+      "reverse": false,
+      "cues": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 1.0,
+      "scale": 1.192,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 1,
+      "col": 4,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 1.0,
+      "reverse": false,
+      "cues": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 0.55,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    },
+    {
+      "row": 1,
+      "col": 5,
+      "in_norm": 0.0,
+      "out_norm": 1.0,
+      "mode": 0,
+      "speed": 1.0,
+      "reverse": false,
+      "cues": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "beat_loopr": null,
+      "fit_mode": 2,
+      "opacity": 0.55,
+      "scale": 1.0,
+      "pos_x": 0.0,
+      "pos_y": 0.0,
+      "rotation_deg": 0.0
+    }
+  ],
+  "clips": [
+    {
+      "row": 0,
+      "col": 0,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "label": "青潮",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/cyan.png"
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "label": "青潮 · 大",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/cyan.png"
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "label": "晚霞",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/coral.png"
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "label": "晚霞 · 大",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/coral.png"
+    },
+    {
+      "row": 2,
+      "col": 0,
+      "label": "Audio input",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": null,
+      "audio_input": true
+    },
+    {
+      "row": 0,
+      "col": 4,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 1,
+      "col": 4,
+      "label": "银波",
+      "pinned": false,
+      "shader": 2,
+      "effect": null,
+      "file": null
+    },
+    {
+      "row": 0,
+      "col": 5,
+      "label": "静水",
+      "pinned": false,
+      "shader": null,
+      "effect": null,
+      "file": "media/pool.png"
+    },
+    {
+      "row": 1,
+      "col": 5,
+      "label": "光隧道",
+      "pinned": false,
+      "shader": 8,
+      "effect": null,
+      "file": null
+    }
+  ]
+}

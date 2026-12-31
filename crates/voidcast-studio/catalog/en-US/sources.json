@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "locale": "en-US",
+  "status": {
+    "available": "AVAILABLE",
+    "experimental": "EXPERIMENTAL",
+    "unavailable": "NOT INTEGRATED"
+  },
+  "rows": [
+    {
+      "id": "local-media",
+      "name": "Local images and video",
+      "backend": "Local files · PNG/JPEG/GIF/HAP and FFmpeg",
+      "detail": "Load through the file browser. Stills, GIF and common Hap files have native paths; other formats may need FFmpeg.",
+      "latency": "Playback decodes in a worker; no capture-latency metric is exposed for this source."
+    },
+    {
+      "id": "generators",
+      "name": "Built-in generators",
+      "backend": "Native GPU shaders",
+      "detail": "Add to an empty Material or Overlay pad. Supports beat sync and effect chains.",
+      "latency": "Driven by GPU-composited frames; there is no separate generator-input latency reading."
+    },
+    {
+      "id": "lyrics",
+      "name": "Lyric pads · LRC",
+      "backend": "Lyrics or Overlay · local fonts",
+      "detail": "Import LRC, preview and style it. Tap to show, tap again to advance. Launching a column never advances the lines.",
+      "latency": "Manually stepped, not timed to the LRC clock."
+    },
+    {
+      "id": "audio-coreaudio",
+      "name": "Microphone / mixer input",
+      "backend": "macOS · CoreAudio",
+      "detail": "Choose and start an input in F8, then allow microphone access. Keep it open or use on demand. Analysis only, no recording or playback.",
+      "latency": "Adjust analysis rate and buffer duration. The buffer is not a latency measurement."
+    },
+    {
+      "id": "audio-wasapi",
+      "name": "Microphone / mixer input",
+      "backend": "Windows · WASAPI",
+      "detail": "Choose a mic or interface in F8. Analysis starts only when you enable it.",
+      "latency": "Uses the shared device format. View the actual rate and buffer after starting."
+    },
+    {
+      "id": "audio-output-analysis",
+      "name": "System audio / App audio",
+      "backend": {
+        "windows": "Windows · WASAPI loopback",
+        "macos": "macOS 14.2+ · Core Audio Tap"
+      },
+      "detail": "Select system audio in F8 or play sound in an app and select it. No recording or fallback to the full mix.",
+      "latency": "View the actual sample rate and buffer after starting."
+    },
+    {
+      "id": "audio-dshow",
+      "name": "Microphone / mixer input",
+      "backend": "Windows · DirectShow · FFmpeg",
+      "detail": "Choose a device in F8. Keep it open or use it on demand. Drum, Inst, Vocal and Bass drive visuals without audio playback.",
+      "latency": "Analysis rate and capture buffer (ms) are adjustable, not measured latency."
+    },
+    {
+      "id": "spout-receive",
+      "name": "Spout 2 receive",
+      "backend": "Windows · voidcast-spout helper · Spout 2 runtime",
+      "detail": "Sender discovery and frame receive are implemented; needs Windows, the bundled helper and a working Spout runtime.",
+      "latency": "Polls the latest frame; no end-to-end latency counter is available to preflight yet."
+    },
+    {
+      "id": "spout-output",
+      "name": "Spout 2 send output",
+      "backend": "Windows · voidcast-spout helper · Spout 2 runtime",
+      "detail": "Shares the Program BGRA texture. Preflight counts it only when the helper confirms the sender name.",
+      "latency": "One frame in flight; skips new frames while waiting for confirmation."
+    },
+    {
+      "id": "ndi-receive",
+      "name": "NDI® input · Camera",
+      "backend": "LAN video · NDI Runtime",
+      "detail": "Refresh sources in F8. Preview, then take a feed to a material or overlay layer. Stop to restore the layer.",
+      "latency": "Latest frame first. Input fps does not measure end-to-end latency."
+    },
+    {
+      "id": "ndi-output",
+      "name": "NDI® output · Program",
+      "backend": "LAN video · NDI Runtime",
+      "detail": "Send Program in F8. Select VoidCast Program at the switcher. Camera input can stay live. Video only.",
+      "latency": "Counts locally submitted frames. Check the picture at the switcher."
+    },
+    {
+      "id": "ip-stream",
+      "name": "Network video stream",
+      "backend": "RTSP / SRT / RTP · not connected",
+      "detail": "Needs protocol handling, jitter buffering, reconnect and NIC routing; the download adapter setting does not receive live streams.",
+      "latency": "End-to-end latency and buffer depth need definition before integration; this input is not available today."
+    },
+    {
+      "id": "usb-capture",
+      "name": "USB camera / UVC capture",
+      "backend": "Windows GUI · DirectShow · FFmpeg",
+      "detail": "F8 → List video devices. Auto or request 720p30/1080p30/60. Video only; needs FFmpeg.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "sdi-capture",
+      "name": "HDMI / SDI capture card",
+      "backend": "Vendor SDKs such as DeckLink, AJA and Magewell are not connected",
+      "detail": "Requires per-vendor SDK, format, clock and dropped-frame adapters; a NIC does not make this source available.",
+      "latency": "Must read the device clock and SDK buffer depth and report dropped frames."
+    },
+    {
+      "id": "window-capture",
+      "name": "Window capture",
+      "backend": "Windows GUI · Windows Graphics Capture",
+      "detail": "F8 → Window / screen. Preview, then route to L1–L4. Not saved.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "game-capture",
+      "name": "Game capture",
+      "backend": "Windows GUI · Windows Graphics Capture",
+      "detail": "Select a borderless window in F8. Protected or exclusive fullscreen content may be unavailable.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "android-scrcpy",
+      "name": "Android · scrcpy",
+      "backend": "Windows GUI · Windows Graphics Capture",
+      "detail": "Start scrcpy separately, then select its window in F8. No ADB management.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "browser",
+      "name": "Browser page",
+      "backend": "Windows GUI · Windows Graphics Capture",
+      "detail": "Select an external browser window in F8. No embedded browser, URL loading or audio.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "powerpoint",
+      "name": "PowerPoint presentation",
+      "backend": "Windows GUI · Windows Graphics Capture",
+      "detail": "Choose the slide show window in F8, not Presenter View. Change slides in PowerPoint.",
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+    },
+    {
+      "id": "text",
+      "name": "Live caption feed",
+      "backend": "No external caption feed",
+      "detail": "Use LRC pads for manual lines. External caption streams and speech transcription are not supported.",
+      "latency": "No caption-stream latency reading."
+    }
+  ]
+}

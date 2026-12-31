@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -45,5 +46,24 @@ func TestDaemonCLIModesAndRedlines(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{"--mode=invalid"}, &out, &errBuf); code != 2 {
 		t.Fatalf("--mode=invalid exit=%d, want 2", code)
+	}
+}
+
+func TestModeDryRunDoesNotClaimOrAlterLiveState(t *testing.T) {
+	originalGC := debug.SetGCPercent(137)
+	originalLimit := debug.SetMemoryLimit(777 << 20)
+	defer debug.SetGCPercent(originalGC)
+	defer debug.SetMemoryLimit(originalLimit)
+	for _, mode := range []string{"authoring", "on-air"} {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--mode=" + mode}, &out, &errBuf); code != 0 {
+			t.Fatalf("dry run %s: exit %d: %s", mode, code, errBuf.String())
+		}
+		if gotGC, gotLimit := debug.SetGCPercent(137), debug.SetMemoryLimit(-1); gotGC != 137 || gotLimit != 777<<20 {
+			t.Errorf("mode %s changed process runtime: gc=%d limit=%d", mode, gotGC, gotLimit)
+		}
+		if text := out.String(); !strings.Contains(text, "dry-run mode="+mode) || !strings.Contains(text, "preflight=not-run") || strings.Contains(text, "ready") {
+			t.Errorf("unexpected dry-run message: %q", text)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // PluginKind enumerates the allowed .voidpkg community plugin asset types.
@@ -76,6 +77,11 @@ func IsValidKind(k PluginKind) bool {
 // ParseManifest decodes JSON bytes into a Manifest and validates it under the
 // default zero-network and zero-filesystem sandbox policy.
 func ParseManifest(data []byte) (Manifest, error) {
+	// encoding/json otherwise replaces invalid bytes with U+FFFD, silently
+	// changing package identifiers or entry names.
+	if !utf8.Valid(data) {
+		return Manifest{}, fmt.Errorf("%w: expected UTF-8", ErrInvalidManifest)
+	}
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return Manifest{}, fmt.Errorf("%w: %v", ErrInvalidManifest, err)

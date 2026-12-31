@@ -1,0 +1,53 @@
+{
+  "schema_version": "1",
+  "items": [
+    {
+      "id": "community.blue-hour",
+      "name": "Blue Hour",
+      "version": "1.0.0",
+      "kind": "show-template",
+      "author": "VoidCast Community",
+      "license": "AGPL-3.0-or-later",
+      "sha256": "689df4c6e7cad692eb5a989ee18b812cce69d7912305846e22a3a7e58c854410",
+      "profile": "look-v1",
+      "min_studio": "0.3.0",
+      "preview": {
+        "en": "Open on dark pillars. Fade a little refracted light over their edges for the first lift.",
+        "zh-CN": "开场先留深色石柱，音乐开始铺开时，慢慢推入一层折射光。"
+      },
+      "source": "Original pairing of the built-in Obsidian Pillars and Crystal Refraction generators."
+    },
+    {
+      "id": "community.mercury-fold",
+      "name": "Mercury Fold",
+      "version": "1.0.0",
+      "kind": "show-template",
+      "author": "VoidCast Community",
+      "license": "AGPL-3.0-or-later",
+      "sha256": "e98f43ebc6c4fd0081e436bf20559fc03bd2fd0c1d33dc76edbde01f36f4dc90",
+      "profile": "look-v1",
+      "min_studio": "0.3.0",
+      "preview": {
+        "en": "Start with liquid chrome. Bring the ribbon forward over eight beats, then let it sink back.",
+        "zh-CN": "让液态金属铺满底层。用八拍推近缎带，再让它沉回水面。"
+      },
+      "source": "Original pairing of the built-in Liquid Mercury and Kinetic Ribbon generators."
+    },
+    {
+      "id": "community.vanishing-point",
+      "name": "Vanishing Point",
+      "version": "1.0.0",
+      "kind": "show-template",
+      "author": "VoidCast Community",
+      "license": "AGPL-3.0-or-later",
+      "sha256": "7eb4ecdc6db03b79e803eaf85425d56ca3a2d7c007e3a71d645f7daa32f46f3e",
+      "profile": "look-v1",
+      "min_studio": "0.3.0",
+      "preview": {
+        "en": "Build depth with a grid and floating pillars. Bring in the ribbon on the next phrase.",
+        "zh-CN": "用透视网格和悬浮石柱拉开纵深，等到下一乐句再引入缎带。"
+      },
+      "source": "Original arrangement of the built-in Architectural Grid, Obsidian Pillars and Kinetic Ribbon generators."
+    }
+  ]
+}

@@ -204,21 +204,18 @@ impl TelemetryBank {
         count
     }
 
-    /// Computes average FPS over currently buffered samples.
+    /// Actual throughput is frames divided by total elapsed time. An arithmetic
+    /// mean of instantaneous FPS overstates performance whenever frames stall.
     pub fn average_fps(&self) -> f32 {
-        if self.len == 0 {
-            return 0.0;
+        let mut count = 0;
+        let mut elapsed_ms = 0.0;
+        for sample in &self.ring[..self.len] {
+            if sample.frame_time_ms > 0.0 {
+                count += 1;
+                elapsed_ms += f64::from(sample.frame_time_ms);
+            }
         }
-        let mut sum = 0.0f32;
-        for i in 0..self.len {
-            let idx = if self.len == TELEMETRY_HISTORY_CAP {
-                (self.write_idx + i) % TELEMETRY_HISTORY_CAP
-            } else {
-                i
-            };
-            sum += self.ring[idx].fps;
-        }
-        sum / self.len as f32
+        if count == 0 { 0.0 } else { (count as f64 * 1000.0 / elapsed_ms) as f32 }
     }
 }
 
@@ -273,6 +270,16 @@ mod tests {
         assert!((latest.bpm - 128.50).abs() < 0.001);
         assert_eq!(latest.dropped_frames, 1);
         assert_eq!(latest.health_flags, 0b1011);
+    }
+
+    #[test]
+    fn throughput_counts_slow_frames_by_elapsed_time() {
+        let mut bank = TelemetryBank::new();
+        bank.ingest(&sample_frame(0, 0));
+        assert_eq!(bank.average_fps(), 0.0);
+        bank.ingest(&sample_frame(1, 10_000));
+        bank.ingest(&sample_frame(2, 40_000));
+        assert_eq!(bank.average_fps(), 40.0);
     }
 
     #[test]

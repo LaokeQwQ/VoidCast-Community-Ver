@@ -29,6 +29,7 @@ const (
 var (
 	ErrShortTelemetryBuffer = errors.New("protocol: buffer smaller than 64 bytes")
 	ErrBadTelemetryMagic    = errors.New("protocol: invalid telemetry magic")
+	ErrBadTelemetryHeader   = errors.New("protocol: unsupported telemetry version or mode")
 )
 
 // TelemetryFrame64 is a pointer-free (noscan), cache-line-aligned (64 bytes)
@@ -109,6 +110,9 @@ func DecodeTelemetryFrame64(src []byte) (TelemetryFrame64, error) {
 	out.Magic = magic
 	out.Version = binary.LittleEndian.Uint16(src[4:6])
 	out.Mode = binary.LittleEndian.Uint16(src[6:8])
+	if out.Version != TelemetryVersion || out.Mode > ModeHotFix {
+		return TelemetryFrame64{}, ErrBadTelemetryHeader
+	}
 	out.FrameSeq = binary.LittleEndian.Uint64(src[8:16])
 	out.FrameTimeUs = binary.LittleEndian.Uint32(src[16:20])
 	out.GpuTimeUs = binary.LittleEndian.Uint32(src[20:24])

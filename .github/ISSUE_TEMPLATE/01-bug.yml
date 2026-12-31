@@ -1,0 +1,62 @@
+name: 缺陷报告
+description: 报告复现得出的异常、卡顿、闪退或输出问题。
+title: "[缺陷] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有议题。这里是社区版公开仓库，不要上传客户工程、原始转储或含个人信息的日志。
+        演出正在进行时，请先保证现场输出，等排练时再复现。
+  - type: input
+    id: version
+    attributes:
+      label: 社区版版本
+      description: 填写发布版本号或源码提交号。自行构建时请注明启用的特性。
+      placeholder: "例如：v0.3.0，Windows 安装包"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 系统版本、显卡和驱动。涉及输出请补充分辨率、刷新率和输出数量；涉及外设请说明连接方式。
+      placeholder: "例如：Windows 11，RTX 3060，预监和一块 1080p 60 Hz 外接屏"
+    validations:
+      required: true
+  - type: dropdown
+    id: impact
+    attributes:
+      label: 影响范围
+      options:
+        - 主输出异常或演出中断
+        - 预监或控台异常，主输出正常
+        - 启动、导入、保存或重新打开失败
+        - 其他或暂未确认
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最短复现步骤
+      description: 尽量从空白工程或内置素材开始。注明编排还是演出模式、复现频率，有无可用的临时恢复方法。
+      placeholder: |
+        1. 在编排模式打开……
+        2. 按下……再松开……
+        3. 重复 5 次，其中 2 次出现……
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期和实际结果
+      description: 如果涉及画面，请分开描述预监和主输出；没有接屏就写未接屏。
+      placeholder: |
+        预期：
+        实际：
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充证据
+      description: 可附脱敏截图、最少量错误文本、上一个正常版本或同一场景的性能数据。请遮盖令牌、路径、IP、设备标识和客户资料。

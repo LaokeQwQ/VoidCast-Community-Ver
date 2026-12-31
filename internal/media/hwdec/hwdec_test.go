@@ -108,3 +108,35 @@ func TestLRUSessionPoolValidationAndCloseErrors(t *testing.T) {
 		t.Fatalf("expected ErrSessionClosed after Close, got %v", err)
 	}
 }
+
+func TestResizeRetiresOnlyTheChangedDecoder(t *testing.T) {
+	fac := &mockFactory{}
+	pool, err := NewLRUSessionPool(2, fac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := pool.Acquire("other", 320, 240)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := pool.Acquire("camera", 1920, 1080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := pool.Acquire("camera", 1280, 720)
+	if err != nil || next.Width != 1280 || next.Height != 720 || first.Handle == next.Handle {
+		t.Fatalf("decoder not resized: %+v (%v)", next, err)
+	}
+	if pool.Len() != 2 || pool.EvictionCount() != 0 || len(fac.closed) != 1 || fac.closed[0] != "camera" {
+		t.Fatalf("wrong retirement: %v", fac.closed)
+	}
+	if got, err := pool.Acquire("other", 320, 240); err != nil || got != other {
+		t.Fatalf("lost other decoder: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil || len(fac.closed) != 3 {
+		t.Fatalf("expected 3 closes, got %v", fac.closed)
+	}
+}

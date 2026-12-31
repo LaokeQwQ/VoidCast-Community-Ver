@@ -1,0 +1,307 @@
+{
+  "schema": 1,
+  "sample": { "original": "Original", "after": "FX sample", "manual_only": "Manual only" },
+  "beat_suffix": "/beat",
+  "folds_suffix": " folds",
+  "groups": [
+    { "key": "all", "name": "All", "hint": "" },
+    { "key": "motion", "name": "Motion", "hint": "Push, twist, bend" },
+    { "key": "filters", "name": "Filters", "hint": "Film, heat, dots" },
+    { "key": "light", "name": "Light", "hint": "Glow, sweep, shade" },
+    { "key": "color", "name": "Color", "hint": "Grade, tint, invert" },
+    { "key": "space", "name": "Space", "hint": "Fold, mirror, tile" },
+    { "key": "break", "name": "Glitch", "hint": "Split, tear, degrade" }
+  ],
+  "effects": [
+    {
+      "key": "chroma_grade",
+      "name": "Chroma Grade",
+      "category": "Optics",
+      "description": "Adjust saturation around a neutral value of 1",
+      "parameter": "Saturation",
+      "aliases": ["saturation"],
+      "pad": "Grade",
+      "inline": "Grd"
+    },
+    {
+      "key": "rgb_shift",
+      "name": "RGB Shift",
+      "category": "Dispersion",
+      "description": "Horizontal RGB channel offset",
+      "parameter": "Shift",
+      "aliases": ["glitch", "chromatic", "aberration", "rgb"],
+      "pad": "Shift",
+      "inline": "RGB"
+    },
+    {
+      "key": "vignette",
+      "name": "Vignette",
+      "category": "Optics",
+      "description": "Stage perimeter optical falloff",
+      "parameter": "Radius",
+      "aliases": ["vignette"],
+      "pad": "Vign"
+    },
+    {
+      "key": "beat_strobe",
+      "name": "Beat Strobe",
+      "category": "Strobe",
+      "description": "BPM phase-locked strobe shutter",
+      "parameter": "Pulse rate",
+      "aliases": ["strobe", "flash"],
+      "pad": "Flash"
+    },
+    {
+      "key": "stage_bloom",
+      "name": "Stage Bloom",
+      "category": "Bloom",
+      "description": "Cinematic highlight radiance bloom",
+      "parameter": "Glow",
+      "aliases": ["glow", "bloom"],
+      "pad": "Bloom",
+      "inline": "Glow"
+    },
+    {
+      "key": "hex_kaleido",
+      "name": "Hex Kaleido",
+      "category": "Geometry",
+      "description": "6-to-12 fold radial mirror prism",
+      "parameter": "Folds",
+      "aliases": ["kaleidoscope"],
+      "pad": "Hex"
+    },
+    {
+      "key": "mirror_x",
+      "name": "Mirror X",
+      "category": "Mirror",
+      "description": "Bilateral horizontal stage symmetry",
+      "parameter": "Mirror",
+      "aliases": ["flip", "mirror"],
+      "pad": "Flip"
+    },
+    {
+      "key": "glitch_tear",
+      "name": "Glitch Tear",
+      "category": "Glitch",
+      "description": "Scanline phase tear & chroma pulse",
+      "parameter": "Tear",
+      "aliases": ["distortion", "glitch"],
+      "pad": "Tear"
+    },
+    {
+      "key": "beat_refraction",
+      "name": "Beat Refraction",
+      "category": "Pulse",
+      "description": "Refract the image with the beat",
+      "parameter": "Refraction",
+      "aliases": ["pulse", "ripple"],
+      "pad": "Bend"
+    },
+    {
+      "key": "luma_flow",
+      "name": "Luma Flow",
+      "category": "Color",
+      "description": "Moving ribbons along luminance contours",
+      "parameter": "Flow",
+      "aliases": ["neon", "flow"],
+      "pad": "Flow"
+    },
+    {
+      "key": "color_edges",
+      "name": "Color Edges",
+      "category": "Outline",
+      "description": "Trace chromatic contours",
+      "parameter": "Outline",
+      "aliases": ["outline", "edge"],
+      "pad": "Edge"
+    },
+    {
+      "key": "radial_split",
+      "name": "Radial Split",
+      "category": "Optics",
+      "description": "Spread channels outward from the center",
+      "parameter": "Radial",
+      "aliases": ["chromatic", "rgb"],
+      "pad": "Split",
+      "inline": "RGB+"
+    },
+    {
+      "key": "pixelate",
+      "name": "Pixelate",
+      "category": "Pixel",
+      "description": "Square blocks scaled to the output size",
+      "parameter": "Block size",
+      "aliases": ["pixel", "block"],
+      "pad": "Pixel",
+      "inline": "Pix"
+    },
+    {
+      "key": "posterize",
+      "name": "Posterize",
+      "category": "Color",
+      "description": "Reduce the number of color levels",
+      "parameter": "Reduction",
+      "aliases": ["posterize"],
+      "pad": "Steps",
+      "inline": "Lvls"
+    },
+    {
+      "key": "hue_rotate",
+      "name": "Hue Rotate",
+      "category": "Color",
+      "description": "Rotate the hue wheel through 360 degrees",
+      "parameter": "Hue",
+      "aliases": ["hue"],
+      "pad": "Hue"
+    },
+    {
+      "key": "invert",
+      "name": "Invert",
+      "category": "Color",
+      "description": "Blend the image with its negative",
+      "parameter": "Negative",
+      "aliases": ["negative"],
+      "pad": "Inv"
+    },
+    {
+      "key": "beat_shutter",
+      "name": "Beat Shutter",
+      "category": "Pulse",
+      "description": "Stagger shutter strips with the beat",
+      "parameter": "Shutter",
+      "aliases": ["shutter"],
+      "pad": "Slats",
+      "inline": "Slat"
+    },
+    {
+      "key": "ink_tide",
+      "name": "Ink Tide",
+      "category": "Light",
+      "description": "Wash a rhythmic ink wave over luminance",
+      "parameter": "Ink",
+      "aliases": ["ink"],
+      "pad": "Ink"
+    },
+    {
+      "key": "prism_tiles",
+      "name": "Prism Tiles",
+      "category": "Geometry",
+      "description": "Fold a mirrored mosaic",
+      "parameter": "Prism",
+      "aliases": ["kaleido", "tiles"],
+      "pad": "Tile"
+    },
+    {
+      "key": "orbit_twist",
+      "name": "Orbit Twist",
+      "category": "Geometry",
+      "description": "Twist around the center to the beat",
+      "parameter": "Twist",
+      "aliases": ["swirl", "spin"],
+      "pad": "Twist",
+      "inline": "Spin"
+    },
+    {
+      "key": "frame_zoom",
+      "name": "Frame Zoom",
+      "category": "Geometry",
+      "description": "Zoom from the center, optionally driven by a band or beat",
+      "parameter": "Zoom depth",
+      "aliases": ["zoom", "punch"],
+      "pad": "Zoom"
+    },
+    {
+      "key": "light_sweep",
+      "name": "Light Sweep",
+      "category": "Light",
+      "description": "Sweep a cool white to amber beam across the frame on each beat",
+      "parameter": "Beam intensity",
+      "aliases": ["beam", "sweep"],
+      "pad": "Sweep",
+      "inline": "Ray"
+    },
+    {
+      "key": "duotone",
+      "name": "Duotone",
+      "category": "Color",
+      "description": "Tint shadows indigo and highlights gold while keeping tonal detail",
+      "parameter": "Tint strength",
+      "aliases": ["duotone", "gradient"],
+      "pad": "Duo"
+    },
+    {
+      "key": "lens",
+      "name": "Fisheye Lens",
+      "category": "Optics",
+      "description": "Magnify the center and taper the curve toward the edges",
+      "parameter": "Curvature",
+      "aliases": ["lens", "fisheye"],
+      "pad": "Fish"
+    },
+    {
+      "key": "scan_lines",
+      "name": "Scan Lines",
+      "category": "Pulse",
+      "description": "Drift soft dark lines downward with the beat",
+      "parameter": "Line depth",
+      "aliases": ["crt", "scanline"],
+      "pad": "Scan"
+    },
+    {
+      "key": "silver_print",
+      "name": "Silver Print",
+      "category": "Film",
+      "description": "Fade to cool shadows and warm whites with fine, still grain",
+      "parameter": "Silver density",
+      "aliases": ["film", "monochrome", "mono", "grain", "noir"],
+      "pad": "Silver",
+      "inline": "Film"
+    },
+    {
+      "key": "heat_map",
+      "name": "Heat Map",
+      "category": "Pulse",
+      "description": "Sweep violet shadows and amber highlights across the image on each beat",
+      "parameter": "Heat intensity",
+      "aliases": ["infrared", "thermal", "gradient", "false", "color"],
+      "pad": "Heat"
+    },
+    {
+      "key": "halftone",
+      "name": "Halftone",
+      "category": "Print",
+      "description": "Print the image in navy and cream with angled dots sized by brightness",
+      "parameter": "Ink density",
+      "aliases": ["dot", "print", "comic", "pop", "art", "screen"],
+      "pad": "Dots"
+    }
+  ],
+  "drums": [
+    { "key": "impact", "name": "Impact", "inline": "Hit" },
+    { "key": "tear", "name": "Tear" },
+    { "key": "pixel", "name": "Pixel", "inline": "Pix" },
+    { "key": "edge", "name": "Edge" },
+    { "key": "twist", "name": "Twist", "inline": "Spin" },
+    { "key": "prism", "name": "Prism", "inline": "Tile" },
+    { "key": "flow", "name": "Flow" },
+    { "key": "ink", "name": "Ink" }
+  ],
+  "presets": [
+    { "key": "ink_at_dusk", "name": "Ink at Dusk" },
+    { "key": "prism_hall", "name": "Prism Hall" },
+    { "key": "drum_blinds", "name": "Drum Blinds" },
+    { "key": "gravity_loop", "name": "Gravity Loop" },
+    { "key": "arcade", "name": "Arcade" },
+    { "key": "neon_cut", "name": "Neon Cut" },
+    { "key": "vocal_glow", "name": "Vocal Glow" },
+    { "key": "kick_push", "name": "Kick Push" },
+    { "key": "bass_lens", "name": "Bass Lens" },
+    { "key": "tape_drums", "name": "Tape Drums" },
+    { "key": "sweep_in", "name": "Sweep In" },
+    { "key": "afterglow", "name": "Afterglow" },
+    { "key": "drum_push", "name": "Drum Push" },
+    { "key": "inst_flow", "name": "Inst Flow" },
+    { "key": "drum_print", "name": "Drum Print" },
+    { "key": "bass_heat", "name": "Bass Heat" }
+  ]
+}

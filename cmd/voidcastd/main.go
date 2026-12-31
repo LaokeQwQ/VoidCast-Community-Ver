@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,13 +18,12 @@ import (
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/mod"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/nativebridge"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/runtimecfg"
-	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/state"
 	voidsync "github.com/LaokeQwQ/VoidCast-Community-Ver/internal/sync"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/prohook"
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol"
 )
 
-const daemonVersion = "0.1.0-phase0"
+var daemonVersion = "0.3.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -33,7 +33,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("voidcastd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	modeFlag := fs.String("mode", "authoring", "engine mode: authoring|on-air")
+	modeFlag := fs.String("mode", "authoring", "dry-run engine profile: authoring|on-air (no hardware preflight)")
 	probeNative := fs.String("probe-native", "", "path to voidcast_native shared library for C-ABI GPU probe")
 	showVersion := fs.Bool("version", false, "print voidcastd version and exit")
 	checkRedlines := fs.Bool("check-redlines", false, "run Phase 0 Go engine redline self-checks and exit")
@@ -65,41 +65,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	gcMgr := runtimecfg.NewManager()
-	sm := state.NewStateMachine()
-
+	// This one-shot CLI does not own a live engine, hardware preflight, or
+	// presenter. Report the proposed profile without mutating process GC state.
+	var profile runtimecfg.Profile
 	switch *modeFlag {
 	case "authoring":
-		if _, err := gcMgr.SwitchToAuthoring(); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc switch failed: %v\n", err)
-			return 1
-		}
-		_, _ = fmt.Fprintf(stdout, "voidcastd ready mode=authoring gogc=%d gomemlimit=%d\n",
-			gcMgr.Current().GOGC, gcMgr.Current().MemoryLimit)
-		return 0
+		profile = runtimecfg.AuthoringProfile()
 	case "on-air":
-		report := state.PreFlightReport{
-			AssetsOK:        true,
-			ShadersCompiled: true,
-			EdidOnline:      true,
-			VramWithinLimit: true,
-			ClockLocked:     true,
-		}
-		if err := sm.EnterOnAir(report); err != nil {
-			_, _ = fmt.Fprintf(stderr, "enter on-air failed: %v\n", err)
-			return 1
-		}
-		if _, err := gcMgr.SwitchToOnAir(0); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc switch failed: %v\n", err)
-			return 1
-		}
-		_, _ = fmt.Fprintf(stdout, "voidcastd ready mode=%s gogc=%d gomemlimit=%d\n",
-			sm.Mode(), gcMgr.Current().GOGC, gcMgr.Current().MemoryLimit)
-		return 0
+		profile = runtimecfg.OnAirProfile(0)
 	default:
 		_, _ = fmt.Fprintf(stderr, "invalid --mode %q (expected authoring or on-air)\n", *modeFlag)
 		return 2
 	}
+	if _, err := fmt.Fprintf(stdout, "voidcastd dry-run mode=%s gogc=%d gomemlimit=%d preflight=not-run\n",
+		*modeFlag, profile.GOGC, profile.MemoryLimit); err != nil {
+		return 1
+	}
+	return 0
 }
 
 func runProbeNative(libPath string, stdout io.Writer) (err error) {
@@ -108,9 +90,7 @@ func runProbeNative(libPath string, stdout io.Writer) (err error) {
 		return err
 	}
 	defer func() {
-		if closeErr := bridge.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
+		err = errors.Join(err, bridge.Close())
 	}()
 
 	abiVer, err := bridge.ABIVersion()
@@ -127,8 +107,8 @@ func runProbeNative(libPath string, stdout io.Writer) (err error) {
 	if err := bridge.Shutdown(); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "ABI=0x%08x\n%s\n", abiVer, gpuJSON)
-	return nil
+	_, err = fmt.Fprintf(stdout, "ABI=0x%08x\n%s\n", abiVer, gpuJSON)
+	return err
 }
 
 func runRedlineChecks(stdout io.Writer) (err error) {

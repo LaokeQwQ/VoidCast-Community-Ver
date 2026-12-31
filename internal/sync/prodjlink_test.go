@@ -321,3 +321,24 @@ func BenchmarkProDJLinkIngestStatus(b *testing.B) {
 		now++
 	}
 }
+
+func TestProDJLinkPartialTempoUpdatesStayConsistent(t *testing.T) {
+	var e ProDJLinkEngine
+	var status [proDJLinkStatusMinLen]byte
+	var beat [proDJLinkBeatMinLen]byte
+	_, _ = EncodeStatusPacket(status[:], 1, "deck", PlayStatePlaying, StatusFlagMaster, 1, 4, 12000, ProDJLinkPitchCenter, 1, 4, 0, 0)
+	_, _ = e.IngestPacket(ProDJLinkPortStatus, status[:], 1)
+	// Unknown BPM means retain the track BPM, but the new pitch still applies.
+	_, _ = EncodeBeatPacket(beat[:], 1, "deck", 0xffff, ProDJLinkPitchCenter*5/4, 1, 400, 1600)
+	ev, _ := e.IngestPacket(ProDJLinkPortBeat, beat[:], 2)
+	if ev.EffectiveBPM != 150 {
+		t.Errorf("stale effective BPM after pitch update: %v", ev.EffectiveBPM)
+	}
+	// A missing pitch is not a request to reset the hardware tempo to 1x.
+	binary.BigEndian.PutUint32(status[0x8c:], 0)
+	ev, _ = e.IngestPacket(ProDJLinkPortStatus, status[:], 3)
+	d, _ := e.ActiveMasterDeck()
+	if ev.EffectiveBPM != d.TrackBPM*d.PitchMultiplier || d.ElapsedMs != 1600 {
+		t.Fatalf("inconsistent master tempo: %+v", d)
+	}
+}

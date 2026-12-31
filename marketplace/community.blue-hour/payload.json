@@ -1,0 +1,11 @@
+{
+  "profile": "look-v1",
+  "content": {
+    "version": 1,
+    "name": "Blue Hour",
+    "author": "VoidCast Community",
+    "tags": ["ambient", "prism", "开场", "折射"],
+    "bpm": 86,
+    "layers": [6, 10, null, null]
+  }
+}

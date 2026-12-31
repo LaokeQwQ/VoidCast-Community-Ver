@@ -191,3 +191,65 @@ func BenchmarkStageLinQIngestBeatInfo(b *testing.B) {
 		now++
 	}
 }
+
+func TestStageLinQUnicodeWireAndBoundedMetadata(t *testing.T) {
+	var e StageLinQEngine
+	// Independent wire oracle: U+821E and U+1F3A7 occupy three UTF-16 units.
+	wire := [10]byte{0, 0, 0, 6, 0x82, 0x1e, 0xd8, 0x3c, 0xdf, 0xa7}
+	var dst [32]byte
+	if n, pos, err := decodeUTF16BEString(wire[:], 0, dst[:]); err != nil || pos != len(wire) || string(dst[:n]) != "舞🎧" {
+		t.Errorf("UTF-16 decode: %q pos=%d err=%v", dst[:n], pos, err)
+	}
+	var encoded [24]byte
+	if n := encodeUTF16BEString(encoded[:], 0, "舞🎧"); n != len(wire) || [10]byte(encoded[:10]) != wire {
+		t.Errorf("UTF-16 encode: %x", encoded[:n])
+	}
+	var buf [512]byte
+	const key = "/Engine/Deck1/Track/SongName"
+	const value = `{"string":"舞台🎧"}`
+	const exact = 16 + 2*len(key) + 2*(len(`{"string":""}`)+4)
+	if allocs := testing.AllocsPerRun(100, func() {
+		n, err := EncodeStageLinQStateMap(buf[:exact], 1, key, value)
+		if err != nil || n != exact {
+			t.Fatalf("exact buffer: %d %v", n, err)
+		}
+		if _, err := e.IngestStateMap(buf[:n], 1); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("unicode metadata allocated %v", allocs)
+	}
+	d := e.ExportSnapshot().Decks[0]
+	if string(d.SongName[:d.SongNameLen]) != "舞台🎧" {
+		t.Fatalf("wrong metadata: %q", d.SongName[:d.SongNameLen])
+	}
+	for _, tc := range []struct{ value, want string }{
+		{`{"string":"\u821e\u53f0\ud83c\udfa7"}`, "舞台🎧"},
+		{`{"string":"12345678901234567890123456789012345678901234567890123456789012舞"}`, "12345678901234567890123456789012345678901234567890123456789012"},
+	} {
+		n, _ := EncodeStageLinQStateMap(buf[:], 1, key, tc.value)
+		_, _ = e.IngestStateMap(buf[:n], 2)
+		d := e.ExportSnapshot().Decks[0]
+		if got := string(d.SongName[:d.SongNameLen]); got != tc.want {
+			t.Fatalf("decoded %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestStageLinQRejectsInvalidBeatWithoutPartialState(t *testing.T) {
+	var e StageLinQEngine
+	var buf [128]byte
+	n, _ := EncodeStageLinQBeatInfo(buf[:], 1, []StageLinQBeatRecord{
+		{PlayerID: 1, BeatIndex: 4.5, BPM: 120},
+		{PlayerID: 2, BeatIndex: math.NaN(), BPM: 125},
+	})
+	before := e.ExportSnapshot()
+	if _, err := e.IngestBeatInfo(buf[:n], 1); err == nil || before != e.ExportSnapshot() {
+		t.Fatal("non-finite sample accepted or partial update published")
+	}
+	var large [13 + 256*28]byte
+	var records [256]StageLinQBeatRecord
+	if _, err := EncodeStageLinQBeatInfo(large[:], 1, records[:]); err == nil {
+		t.Fatal("record count wrapped into the one-byte count field")
+	}
+}

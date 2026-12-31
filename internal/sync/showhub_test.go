@@ -160,3 +160,41 @@ func TestShowSyncHubZeroAllocs(t *testing.T) {
 		t.Fatalf("AllocsPerRun = %v, want 0", allocs)
 	}
 }
+
+func TestBadClockSamplesPreserveLastGoodSnapshot(t *testing.T) {
+	var h ShowSyncHub
+	h.Reset()
+	_, _ = h.IngestMTCFullFrame(1, 2, 3, 4, 1, 1)
+	previous := h.SMPTE
+	for _, tc := range []Timecode{
+		{FPS: 0}, {FPS: 25, Hours: 24}, {FPS: 25, Frames: 25},
+		{FPS: 30, Minutes: 60}, {FPS: 24, Seconds: 60},
+		{FPS: 30, Drop: true, Minutes: 1, Frames: 1},
+	} {
+		if _, ok := h.FeedSMPTEFromLTCDecoder(stubLTCDecoder{tc: tc, ok: true}, nil, 48000, 2); ok || h.SMPTE != previous {
+			t.Errorf("accepted invalid timecode %+v", tc)
+		}
+	}
+	var buf [AbletonLinkSidecarFrameSize]byte
+	_ = (AbletonLinkState{Connected: true, Enabled: true, BPM: 123}).EncodeSidecarFrame(buf[:])
+	link, _ := h.UpdateAbletonLinkSidecar(buf[:], 1)
+	for _, offset := range []int{16, 24, 32, 40} {
+		bad := buf
+		binary.BigEndian.PutUint64(bad[offset:], math.Float64bits(math.Inf(1)))
+		if _, err := h.UpdateAbletonLinkSidecar(bad[:], 2); err == nil || h.AbletonLink != link {
+			t.Errorf("accepted non-finite sidecar field at offset %d", offset)
+		}
+	}
+}
+
+func TestEmptyPioneerSnapshotHasNoMaster(t *testing.T) {
+	var hub ShowSyncHub
+	hub.Reset()
+	hub.SetPreferredSource(SyncSourceProDJLink)
+	snapshot := hub.ExportUnifiedSnapshot(1)
+	for i, d := range snapshot.Decks {
+		if d.Master {
+			t.Fatalf("empty deck %d marked master", i)
+		}
+	}
+}

@@ -128,8 +128,30 @@ impl RecoveryStateMachine {
         self.black_frames_emitted
     }
 
-    /// Processes a newly arrived valid shared-texture frame from `voidcastd`.
+    /// Samples one completed frame per VSync from the current `voidcastd`.
+    /// A duplicate or late frame is a missed deadline, not a heartbeat. Do not
+    /// also issue a heartbeat miss for the same tick.
     pub fn on_frame_received(&mut self, frame_seq: u64) -> PresentedOutput {
+        if self.last_good_frame_seq.is_some_and(|last| frame_seq <= last) {
+            return self.on_heartbeat_miss();
+        }
+        self.accept_frame(frame_seq)
+    }
+
+    /// Call only for the first fence-complete frame after a confirmed producer
+    /// handoff. The new producer may restart its sequence at zero; unconfirmed
+    /// packets must never reset the sequence or dislodge the frozen frame.
+    pub fn on_handoff_ready(&mut self, frame_seq: u64) -> PresentedOutput {
+        if let Some(last) = self.last_good_frame_seq {
+            self.state = PresenterState::FreezeHold {
+                frozen_frame_seq: last,
+                missed_frames: self.consecutive_misses,
+            };
+        }
+        self.accept_frame(frame_seq)
+    }
+
+    fn accept_frame(&mut self, frame_seq: u64) -> PresentedOutput {
         self.consecutive_misses = 0;
         self.last_good_frame_seq = Some(frame_seq);
 
@@ -215,10 +237,9 @@ impl RecoveryStateMachine {
                         missed_frames: self.consecutive_misses,
                     }
                 } else {
-                    // Below watchdog threshold: hold last good frame instead of emitting black.
-                    PresentedOutput::Live {
-                        frame_seq: last_seq,
-                    }
+                    // Hold the current mix. Returning Live here would flash the
+                    // recovery target at 100% before the next crossfade tick.
+                    self.tick(0.0)
                 }
             }
         }
@@ -379,6 +400,54 @@ mod tests {
         );
         assert_eq!(sm.state(), PresenterState::Live { frame_seq: 105 });
         assert_eq!(sm.black_frames_emitted(), 0);
+    }
+
+    #[test]
+    fn stale_frames_do_not_reset_watchdog_or_replace_last_good_frame() {
+        let mut sm = RecoveryStateMachine::new(RecoveryConfig::default());
+        let live = sm.on_frame_received(90);
+        assert_eq!(sm.on_frame_received(90), live);
+        assert_eq!(sm.on_frame_received(88), live);
+        for missed_frames in 3..=5 {
+            assert_eq!(
+                sm.on_frame_received(90),
+                PresentedOutput::FreezeHold { frame_seq: 90, missed_frames }
+            );
+        }
+        assert_eq!(sm.last_good_frame_seq(), Some(90));
+        assert!(matches!(
+            sm.on_frame_received(91),
+            PresentedOutput::Crossfade { from_seq: 90, to_seq: 91, blend: 0.0 }
+        ));
+    }
+
+    #[test]
+    fn only_confirmed_handoff_can_reset_the_producer_sequence() {
+        let mut sm = RecoveryStateMachine::new(RecoveryConfig::new(1, 500.0));
+        sm.on_frame_received(u64::MAX);
+        assert!(matches!(sm.on_frame_received(0), PresentedOutput::FreezeHold { .. }));
+        assert_eq!(
+            sm.on_handoff_ready(0),
+            PresentedOutput::Crossfade { from_seq: u64::MAX, to_seq: 0, blend: 0.0 }
+        );
+        sm.on_frame_received(1);
+        assert_eq!(sm.tick(500.0), PresentedOutput::Live { frame_seq: 1 });
+    }
+
+    #[test]
+    fn brief_misses_during_recovery_do_not_jump_to_full_live() {
+        let mut sm = RecoveryStateMachine::new(RecoveryConfig::new(2, 500.0));
+        sm.on_frame_received(6);
+        sm.on_heartbeat_miss();
+        sm.on_heartbeat_miss();
+        sm.on_frame_received(7);
+        let half = sm.tick(250.0);
+        assert_eq!(sm.on_heartbeat_miss(), half);
+        assert_eq!(
+            sm.on_frame_received(8),
+            PresentedOutput::Crossfade { from_seq: 6, to_seq: 8, blend: 0.5 }
+        );
+        assert_eq!(sm.tick(250.0), PresentedOutput::Live { frame_seq: 8 });
     }
 
     #[test]

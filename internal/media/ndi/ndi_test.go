@@ -52,3 +52,20 @@ func TestDiscoverRuntimeV6PrecedenceAndMissing(t *testing.T) {
 		t.Fatalf("expected ErrRuntimeNotFound, got %v", err)
 	}
 }
+
+func TestDiscoverRuntimeSkipsRelativeInstall(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile(filepath.Join(dir, "Processing.NDI.Lib.x64.dll"), []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := DiscoverRuntime(func(k string) (string, bool) {
+		if k == EnvRuntimeDirV6 {
+			return ".", true
+		}
+		return dir, true
+	}, "windows")
+	if err != nil || info.VersionMajor != 5 || !filepath.IsAbs(info.LibraryPath) {
+		t.Fatalf("expected usable fallback, got %+v: %v", info, err)
+	}
+}

@@ -1,0 +1,487 @@
+{
+  "schema": 1,
+  "groups": ["all", "motion", "filters", "light", "color", "space", "break"],
+  "order": [
+    "frame_zoom",
+    "rgb_shift",
+    "stage_bloom",
+    "glitch_tear",
+    "hex_kaleido",
+    "beat_refraction",
+    "silver_print",
+    "heat_map",
+    "halftone",
+    "light_sweep",
+    "duotone",
+    "mirror_x",
+    "lens",
+    "radial_split",
+    "pixelate",
+    "ink_tide",
+    "beat_shutter",
+    "hue_rotate",
+    "orbit_twist",
+    "prism_tiles",
+    "posterize",
+    "scan_lines",
+    "luma_flow",
+    "color_edges",
+    "invert",
+    "chroma_grade",
+    "vignette",
+    "beat_strobe"
+  ],
+  "effects": [
+    {
+      "id": 0,
+      "key": "chroma_grade",
+      "sample_value": 2.75,
+      "renderer": "Chroma",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 1.25, "unit": "scalar" }
+    },
+    {
+      "id": 1,
+      "key": "rgb_shift",
+      "sample_value": 4,
+      "renderer": "Shift",
+      "group": "break",
+      "accent": 1,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "pixel", "scale": 1 }
+    },
+    {
+      "id": 2,
+      "key": "vignette",
+      "sample_value": 0.47,
+      "renderer": "Vignette",
+      "group": "light",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0.15, "max": 1.5, "reset": 0.78, "unit": "scalar" }
+    },
+    {
+      "id": 3,
+      "key": "beat_strobe",
+      "renderer": "Strobe",
+      "group": "light",
+      "accent": 3,
+      "opacity": 0.2,
+      "control": { "min": 1, "max": 4, "reset": 1, "unit": "beat" }
+    },
+    {
+      "id": 4,
+      "key": "stage_bloom",
+      "sample_value": 2.25,
+      "renderer": "Bloom",
+      "group": "light",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 0.65, "unit": "scalar" }
+    },
+    {
+      "id": 5,
+      "key": "hex_kaleido",
+      "renderer": "Kaleido",
+      "group": "space",
+      "accent": 2,
+      "opacity": 0.85,
+      "control": { "min": 1, "max": 4, "reset": 2, "unit": "folds" }
+    },
+    {
+      "id": 6,
+      "key": "mirror_x",
+      "renderer": "Mirror",
+      "group": "space",
+      "accent": 2,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 1, "unit": "percent", "scale": 100 }
+    },
+    {
+      "id": 7,
+      "key": "glitch_tear",
+      "renderer": "Tear",
+      "group": "break",
+      "accent": 1,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 1.6, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 8,
+      "key": "beat_refraction",
+      "sample_value": 3.6,
+      "renderer": "Refraction",
+      "group": "motion",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 9,
+      "key": "luma_flow",
+      "sample_value": 3.6,
+      "renderer": "Flow",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2.3, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 10,
+      "key": "color_edges",
+      "sample_value": 3.6,
+      "renderer": "Edge",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 1.75, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 11,
+      "key": "radial_split",
+      "renderer": "Radial",
+      "group": "break",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "pixel", "scale": 3 }
+    },
+    {
+      "id": 12,
+      "key": "pixelate",
+      "renderer": "Pixelate",
+      "group": "break",
+      "accent": 1,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 0.75, "unit": "pixel", "scale": 16 }
+    },
+    {
+      "id": 13,
+      "key": "posterize",
+      "renderer": "Posterize",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2.85, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 14,
+      "key": "hue_rotate",
+      "renderer": "Hue",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 1, "unit": "degrees" }
+    },
+    {
+      "id": 15,
+      "key": "invert",
+      "renderer": "Negative",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 4, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 16,
+      "key": "beat_shutter",
+      "sample_value": 3.6,
+      "renderer": "Blinds",
+      "group": "light",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2.7, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 17,
+      "key": "ink_tide",
+      "renderer": "Ink",
+      "group": "light",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 3.4, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 18,
+      "key": "prism_tiles",
+      "renderer": "Tile",
+      "group": "space",
+      "accent": 2,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2.9, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 19,
+      "key": "orbit_twist",
+      "sample_value": 3.6,
+      "renderer": "Twist",
+      "group": "motion",
+      "accent": 2,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 20,
+      "key": "frame_zoom",
+      "renderer": "Zoom",
+      "group": "motion",
+      "accent": 1,
+      "opacity": 1,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 21,
+      "key": "light_sweep",
+      "sample_value": 3.6,
+      "renderer": "LightSweep",
+      "group": "light",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 22,
+      "key": "duotone",
+      "sample_value": 3.6,
+      "renderer": "Duotone",
+      "group": "color",
+      "accent": 0,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 23,
+      "key": "lens",
+      "sample_value": 3.6,
+      "renderer": "Lens",
+      "group": "motion",
+      "accent": 2,
+      "opacity": 1,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 24,
+      "key": "scan_lines",
+      "sample_value": 3.6,
+      "renderer": "ScanLines",
+      "group": "break",
+      "accent": 3,
+      "opacity": 0.85,
+      "control": { "min": 0, "max": 4, "reset": 2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 25,
+      "key": "silver_print",
+      "renderer": "SilverPrint",
+      "group": "filters",
+      "accent": 0,
+      "opacity": 1,
+      "control": { "min": 0, "max": 4, "reset": 3.2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 26,
+      "key": "heat_map",
+      "renderer": "HeatMap",
+      "group": "filters",
+      "accent": 3,
+      "opacity": 1,
+      "control": { "min": 0, "max": 4, "reset": 3.2, "unit": "percent", "scale": 25 }
+    },
+    {
+      "id": 27,
+      "key": "halftone",
+      "renderer": "Halftone",
+      "group": "filters",
+      "accent": 1,
+      "opacity": 1,
+      "control": { "min": 0, "max": 4, "reset": 3.2, "unit": "percent", "scale": 25 }
+    }
+  ],
+  "drums": {
+    "quick_effects": ["frame_zoom", "rgb_shift", "stage_bloom", "glitch_tear", "hex_kaleido", "beat_refraction"],
+    "velocity": { "normal": 112, "soft": 46 },
+    "tail_ms": { "short": 200, "medium": 480, "long": 960 },
+    "pads": [
+      {
+        "id": 0, "key": "impact", "letter": "Q",
+        "strength": 100, "tail": 100, "rgb": 88, "zoom": 16,
+        "voice": null
+      },
+      {
+        "id": 1, "key": "tear", "letter": "W",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "glitch_tear", "full": 0.75, "ceiling": 1 }
+      },
+      {
+        "id": 2, "key": "pixel", "letter": "E",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "pixelate", "full": 32, "ceiling": 64 }
+      },
+      {
+        "id": 3, "key": "edge", "letter": "R",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "color_edges", "full": 0.85, "ceiling": 1 }
+      },
+      {
+        "id": 4, "key": "twist", "letter": "U",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "orbit_twist", "full": 0.9, "ceiling": 1 }
+      },
+      {
+        "id": 5, "key": "prism", "letter": "I",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "prism_tiles", "full": 1, "ceiling": 1 }
+      },
+      {
+        "id": 6, "key": "flow", "letter": "O",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "luma_flow", "full": 0.95, "ceiling": 1 }
+      },
+      {
+        "id": 7, "key": "ink", "letter": "P",
+        "strength": 100, "tail": 100, "rgb": 0, "zoom": 0,
+        "voice": { "effect": "ink_tide", "full": 0.86, "ceiling": 1 }
+      }
+    ]
+  },
+  "presets": [
+    {
+      "id": 0,
+      "key": "ink_at_dusk",
+      "slots": [
+        { "effect": "ink_tide", "amount": 3.8, "opacity": 0.95, "modulation": "fixed", "trigger": "off" },
+        { "effect": "chroma_grade", "amount": 0.25, "opacity": 0.8, "modulation": "fixed", "trigger": "off" },
+        { "effect": "vignette", "amount": 0.92, "opacity": 0.7, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 1,
+      "key": "prism_hall",
+      "slots": [
+        { "effect": "prism_tiles", "amount": 3.9, "opacity": 0.9, "modulation": "fixed", "trigger": "off" },
+        { "effect": "radial_split", "amount": 1.3, "opacity": 0.65, "modulation": "env", "trigger": "off" },
+        { "effect": "color_edges", "amount": 1.9, "opacity": 0.64, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 2,
+      "key": "drum_blinds",
+      "slots": [
+        { "effect": "beat_shutter", "amount": 3.6, "opacity": 0.92, "modulation": "fixed", "trigger": "off" },
+        { "effect": "beat_refraction", "amount": 2.8, "opacity": 0.7, "modulation": "fixed", "trigger": "off" },
+        { "effect": "stage_bloom", "amount": 0.62, "opacity": 0.45, "modulation": "bpm", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 3,
+      "key": "gravity_loop",
+      "slots": [
+        { "effect": "orbit_twist", "amount": 3.1, "opacity": 0.9, "modulation": "fixed", "trigger": "off" },
+        { "effect": "luma_flow", "amount": 2.5, "opacity": 0.8, "modulation": "lfo", "trigger": "off" },
+        { "effect": "radial_split", "amount": 1.5, "opacity": 0.6, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 4,
+      "key": "arcade",
+      "slots": [
+        { "effect": "pixelate", "amount": 0.55, "opacity": 0.8, "modulation": "fixed", "trigger": "off" },
+        { "effect": "posterize", "amount": 3.5, "opacity": 0.9, "modulation": "fixed", "trigger": "off" },
+        { "effect": "glitch_tear", "amount": 1.65, "opacity": 0.55, "modulation": "env", "trigger": "off" },
+        { "effect": "rgb_shift", "amount": 2.2, "opacity": 0.66, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 5,
+      "key": "neon_cut",
+      "slots": [
+        { "effect": "hue_rotate", "amount": 1.55, "opacity": 0.9, "modulation": "lfo", "trigger": "off" },
+        { "effect": "color_edges", "amount": 3.2, "opacity": 0.8, "modulation": "fixed", "trigger": "off" },
+        { "effect": "chroma_grade", "amount": 1.6, "opacity": 0.8, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 6,
+      "key": "vocal_glow",
+      "slots": [
+        { "effect": "duotone", "amount": 1.35, "opacity": 0.6, "modulation": "fixed", "trigger": "off" },
+        { "effect": "stage_bloom", "amount": 0.72, "opacity": 0.68, "modulation": "fixed", "trigger": "vocal" }
+      ]
+    },
+    {
+      "id": 7,
+      "key": "kick_push",
+      "slots": [
+        { "effect": "frame_zoom", "amount": 1.15, "opacity": 1, "modulation": "fixed", "trigger": "kick" },
+        { "effect": "chroma_grade", "amount": 1.16, "opacity": 0.8, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 8,
+      "key": "bass_lens",
+      "slots": [
+        { "effect": "lens", "amount": 1.7, "opacity": 1, "modulation": "fixed", "trigger": "bass_line" },
+        { "effect": "vignette", "amount": 1.24, "opacity": 0.42, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 9,
+      "key": "tape_drums",
+      "slots": [
+        { "effect": "rgb_shift", "amount": 1.5, "opacity": 0.6, "modulation": "fixed", "trigger": "snare" },
+        { "effect": "luma_flow", "amount": 1.65, "opacity": 0.48, "modulation": "fixed", "trigger": "hats" },
+        { "effect": "scan_lines", "amount": 1.6, "opacity": 0.68, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 10,
+      "key": "sweep_in",
+      "slots": [
+        { "effect": "duotone", "amount": 1.8, "opacity": 0.5, "modulation": "fixed", "trigger": "off" },
+        { "effect": "light_sweep", "amount": 2.6, "opacity": 0.8, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 11,
+      "key": "afterglow",
+      "slots": [
+        { "effect": "duotone", "amount": 2.8, "opacity": 0.85, "modulation": "lfo", "trigger": "off" },
+        { "effect": "stage_bloom", "amount": 0.4, "opacity": 0.55, "modulation": "fixed", "trigger": "off" },
+        { "effect": "vignette", "amount": 1.12, "opacity": 0.55, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 12,
+      "key": "drum_push",
+      "slots": [
+        { "effect": "frame_zoom", "amount": 1.35, "opacity": 1, "modulation": "fixed", "trigger": "drum" },
+        { "effect": "chroma_grade", "amount": 1.14, "opacity": 0.8, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 13,
+      "key": "inst_flow",
+      "slots": [
+        { "effect": "luma_flow", "amount": 1.85, "opacity": 0.6, "modulation": "fixed", "trigger": "inst" },
+        { "effect": "vignette", "amount": 1.12, "opacity": 0.48, "modulation": "fixed", "trigger": "off" }
+      ]
+    },
+    {
+      "id": 14,
+      "key": "drum_print",
+      "slots": [
+        { "effect": "silver_print", "amount": 3.2, "opacity": 0.68, "modulation": "fixed", "trigger": "off" },
+        { "effect": "halftone", "amount": 3.6, "opacity": 0.88, "modulation": "fixed", "trigger": "drum" }
+      ]
+    },
+    {
+      "id": 15,
+      "key": "bass_heat",
+      "slots": [
+        { "effect": "chroma_grade", "amount": 0.72, "opacity": 0.65, "modulation": "fixed", "trigger": "off" },
+        { "effect": "heat_map", "amount": 3.6, "opacity": 0.95, "modulation": "fixed", "trigger": "bass_line" }
+      ]
+    }
+  ]
+}

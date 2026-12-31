@@ -1,0 +1,11 @@
+{
+  "profile": "look-v1",
+  "content": {
+    "version": 1,
+    "name": "Mercury Fold",
+    "author": "VoidCast Community",
+    "tags": ["downtempo", "liquid", "转场", "流体"],
+    "bpm": 106,
+    "layers": [7, 11, null, null]
+  }
+}

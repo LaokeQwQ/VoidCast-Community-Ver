@@ -29,6 +29,7 @@ const (
 var (
 	ErrShortShmHeader = errors.New("ipc: buffer smaller than 64-byte ShmRingHeader")
 	ErrBadShmMagic    = errors.New("ipc: invalid ShmRingHeader magic")
+	ErrBadShmLayout   = errors.New("ipc: unsupported ShmRingHeader version or layout")
 )
 
 // ShmRingHeader matches Rust voidcast_abi::ShmRingHeader byte-for-byte (64 bytes, noscan).
@@ -100,8 +101,35 @@ func DecodeShmRingHeader(src []byte) (ShmRingHeader, error) {
 	out.ActiveSlot = binary.LittleEndian.Uint32(src[28:32])
 	out.WriteSeq = binary.LittleEndian.Uint64(src[32:40])
 	out.Flags = binary.LittleEndian.Uint32(src[40:44])
+	if !out.validLayout() {
+		return ShmRingHeader{}, ErrBadShmLayout
+	}
 	copy(out.Reserved[:], src[44:64])
 	return out, nil
+}
+
+// Match the native ABI: Y and interleaved UV share a stride. Round chroma
+// dimensions up for odd-sized frames and check the entire ring before mapping.
+func (h ShmRingHeader) validLayout() bool {
+	if h.Version != ShmRingVersion || h.ActiveSlot >= h.SlotCount || h.Width == 0 || h.Height == 0 {
+		return false
+	}
+	width, rows := uint64(h.Width), uint64(h.Height)
+	var minStride uint64
+	switch h.PixelFormat {
+	case PixelFormatBGRA8Unorm, PixelFormatRGBA8Unorm:
+		minStride = width * 4
+	case PixelFormatNV12, PixelFormatP010:
+		minStride = (width + 1) &^ 1
+		if h.PixelFormat == PixelFormatP010 {
+			minStride *= 2
+		}
+		rows += (rows + 1) / 2
+	default:
+		return false
+	}
+	const maxPayload = uint64(^uint(0)>>1) - ShmRingHeaderSize
+	return uint64(h.Stride) >= minStride && rows <= maxPayload/(uint64(h.SlotCount)*uint64(h.Stride))
 }
 
 // ControlSocketPath returns the platform-appropriate AF_UNIX control-plane socket path.

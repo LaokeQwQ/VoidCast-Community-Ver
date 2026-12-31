@@ -132,7 +132,7 @@ Any code change, dependency addition, or architectural shortcut that violates an
 
 - **Requirement**:
   - Community `.voidpkg` plugins (`wgsl-effect`, `wasm-node`, `controller-map`, `show-template`) require SHA-256 verification, static Naga WGSL validation, and Wasmtime fuel + memory hard caps with **default zero filesystem and zero network permissions**.
-  - Legacy C++ FFGL 2.2 plugins (VoidCast Pro, `github.com/LaokeQwQ/VoidCast-Pro`) run exclusively in isolated child processes over shared GPU texture handles so plugin crashes degrade gracefully to pass-through.
+  - The public FFGL hook does not load native plugins. A future host must isolate external plugins in child processes and fall back to pass-through if a plugin crashes.
 - **Automated Verification**:
   - `go test ./pkg/sdk ./internal/plugin` validates permission denials, SHA-256 verification, and sandbox limits.
 
@@ -145,4 +145,4 @@ Any code change, dependency addition, or architectural shortcut that violates an
   - Proprietary third-party binaries (`*.dll`, `*.so`, `*.dylib`, including NDI SDK libraries) MUST NOT be committed to git. NDI is loaded dynamically at runtime via `NDI_RUNTIME_DIR_V6` / `NDI_RUNTIME_DIR_V5` with mandatory Vizrt NDI AB trademark attribution in `NOTICE`.
   - GPLv2+ Ableton Link MUST remain isolated in an optional external sidecar process (`voidcast-link-bridge`), never statically or dynamically linked into core binaries.
 - **Automated Verification**:
-  - CI checks that zero `*.dll`, `*.so`, `*.dylib`, `*.lib`, or `*.a` files are tracked in git, verifies `NOTICE` contains the NDI® attribution, and audits `Cargo.lock` / `go.mod` for forbidden licenses or Pro package leaks.
+  - CI checks for tracked binary libraries and the NDI® attribution in `NOTICE`. Review the dependency manifests and lockfiles for licence changes and private package references before release.

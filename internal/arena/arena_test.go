@@ -237,3 +237,57 @@ func TestSlabArenaConcurrentDoubleReleaseAndClose(t *testing.T) {
 		t.Fatalf("Acquire after Close = %v, want ErrArenaClosed", err)
 	}
 }
+
+func TestAcquireScansEverySlotAcrossCursorWrap(t *testing.T) {
+	a, err := NewSlabArena(3, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for i := SlotID(0); i < 3; i++ {
+		if id, err := a.Acquire(); err != nil || id != i {
+			t.Fatalf("acquire #%d: id=%d err=%v", i, id, err)
+		}
+	}
+	if err := a.Release(2); err != nil {
+		t.Fatal(err)
+	}
+	a.nextCursor.Store(math.MaxUint32)
+	if id, err := a.Acquire(); err != nil || id != 2 {
+		t.Fatalf("free slot skipped at cursor wrap: id=%d err=%v", id, err)
+	}
+}
+
+func TestFenceReclaimDoesNotClearNextOwner(t *testing.T) {
+	a, err := NewSlabArena(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for fence := uint64(1); fence <= 1000; fence += 2 {
+		id, err := a.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ReleaseAfterFence(id, fence); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for range 2 {
+			go func() {
+				defer wg.Done()
+				if a.CompleteFence(fence) != 0 {
+					next, err := a.Acquire()
+					if err != nil || a.ReleaseAfterFence(next, fence+1) != nil {
+						t.Error("could not recycle completed slot")
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if a.CompleteFence(fence) != 0 || a.CompleteFence(fence+1) != 1 {
+			t.Fatalf("incorrect reclamation after concurrent completion of %d", fence)
+		}
+	}
+}

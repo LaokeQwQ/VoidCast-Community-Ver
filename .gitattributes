@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.rs text eol=lf
+*.wgsl text eol=lf
+*.go text eol=lf
+*.json text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.png binary
+*.gif binary
+*.ico binary
+*.icns binary
+marketplace/**/*.json text eol=lf
+marketplace/index.json text eol=lf

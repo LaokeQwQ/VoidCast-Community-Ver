@@ -2,12 +2,14 @@ package project
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,19 +61,33 @@ func OpenOrCreate(rootDir, defaultName string) (*Project, error) {
 	if rootDir == "" {
 		return nil, ErrInvalidProject
 	}
+	// Pin all later saves and checkpoints to the directory opened here.
+	rootDir, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("project: resolve root: %w", err)
+	}
+	p := &Project{rootDir: rootDir}
+	metaPath := filepath.Join(rootDir, "project.json")
+	data, err := os.ReadFile(metaPath)
+	create := errors.Is(err, os.ErrNotExist)
+	if !create {
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &p.meta); err != nil {
+			return nil, fmt.Errorf("project: parse project.json: %w", err)
+		}
+		// A different format may not use our WAL framing. Do not repair it.
+		if p.meta.FormatVersion != ProjectFormatVersion {
+			return nil, fmt.Errorf("%w: unsupported format version %d", ErrInvalidProject, p.meta.FormatVersion)
+		}
+	}
 	for _, sub := range []string{"", "decks", "graph", "outputs"} {
 		if err := os.MkdirAll(filepath.Join(rootDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("project: mkdir %q: %w", sub, err)
 		}
 	}
-
-	p := &Project{rootDir: rootDir}
-	metaPath := filepath.Join(rootDir, "project.json")
-	if data, err := os.ReadFile(metaPath); err == nil {
-		if err := json.Unmarshal(data, &p.meta); err != nil {
-			return nil, fmt.Errorf("project: parse project.json: %w", err)
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
+	if create {
 		if defaultName == "" {
 			defaultName = filepath.Base(rootDir)
 		}
@@ -80,9 +96,6 @@ func OpenOrCreate(rootDir, defaultName string) (*Project, error) {
 			Name:          defaultName,
 			TargetFPS:     60,
 			ActiveDeck:    "default",
-		}
-		if err := p.writeJSONAtomic(metaPath, p.meta); err != nil {
-			return nil, err
 		}
 		if err := p.ensureDefaultModule("decks/default.json", map[string]any{"name": "default", "slots": []any{}}); err != nil {
 			return nil, err
@@ -93,8 +106,11 @@ func OpenOrCreate(rootDir, defaultName string) (*Project, error) {
 		if err := p.ensureDefaultModule("outputs/routing.json", map[string]any{"outputs": []any{}}); err != nil {
 			return nil, err
 		}
-	} else {
-		return nil, err
+		// Publish the project only once all default modules are durable. A
+		// subsequent open can then finish an interrupted initial creation.
+		if err := p.writeJSONAtomic(metaPath, p.meta); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := p.recoverWAL(); err != nil {
@@ -105,8 +121,13 @@ func OpenOrCreate(rootDir, defaultName string) (*Project, error) {
 
 func (p *Project) ensureDefaultModule(relPath string, v any) error {
 	full := filepath.Join(p.rootDir, relPath)
-	if _, err := os.Stat(full); err == nil {
+	if info, err := os.Stat(full); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrInvalidProject, relPath)
+		}
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return p.writeJSONAtomic(full, v)
 }
@@ -145,7 +166,10 @@ func (p *Project) ReplayedEntries() []WALEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]WALEntry, len(p.replayed))
-	copy(out, p.replayed)
+	for i, entry := range p.replayed {
+		out[i] = entry
+		out[i].Payload = bytes.Clone(entry.Payload)
+	}
 	return out
 }
 
@@ -160,6 +184,9 @@ func (p *Project) AppendWAL(op string, payload []byte) (WALEntry, error) {
 		return WALEntry{}, ErrInvalidProject
 	}
 
+	if p.nextSeq == math.MaxUint64 {
+		return WALEntry{}, errors.New("project: WAL sequence exhausted")
+	}
 	seq := p.nextSeq + 1
 	entry := WALEntry{
 		Seq:     seq,
@@ -229,12 +256,8 @@ func (p *Project) resolveModulePath(relPath string) (string, error) {
 		strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, `\`) {
 		return "", ErrInvalidProject
 	}
-	absRoot, err := filepath.Abs(p.rootDir)
-	if err != nil {
-		return "", fmt.Errorf("project: resolve root: %w", err)
-	}
-	absTarget := filepath.Clean(filepath.Join(absRoot, relPath))
-	rel, err := filepath.Rel(absRoot, absTarget)
+	absTarget := filepath.Join(p.rootDir, relPath)
+	rel, err := filepath.Rel(p.rootDir, absTarget)
 	if err != nil || rel == "." || rel == ".." ||
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
 		filepath.IsAbs(rel) {
@@ -310,50 +333,11 @@ func (p *Project) recoverWAL() error {
 		return fmt.Errorf("project: open wal.log: %w", err)
 	}
 
-	r := bufio.NewReader(f)
-	var validEnd int64
-	var entries []WALEntry
-	maxSeq := p.meta.LastWALSeq
-
-	for {
-		var hdr [walHeaderSize]byte
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			// EOF or ErrUnexpectedEOF (crash mid-header) -> truncate back to validEnd.
-			break
-		}
-		magic := binary.LittleEndian.Uint32(hdr[0:4])
-		seq := binary.LittleEndian.Uint64(hdr[4:12])
-		length := binary.LittleEndian.Uint32(hdr[12:16])
-		expectedCRC := binary.LittleEndian.Uint32(hdr[16:20])
-		if magic != walMagic || length == 0 || length > maxWALPayloadBytes {
-			break
-		}
-
-		payload := make([]byte, length)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			// Crash mid-payload -> truncate back to validEnd.
-			break
-		}
-		if crc32.ChecksumIEEE(payload) != expectedCRC {
-			break
-		}
-
-		var entry WALEntry
-		if err := json.Unmarshal(payload, &entry); err != nil {
-			break
-		}
-		if entry.Seq != seq {
-			break
-		}
-		if seq > p.meta.LastWALSeq {
-			entries = append(entries, entry)
-		}
-		if seq > maxSeq {
-			maxSeq = seq
-		}
-		validEnd += int64(walHeaderSize) + int64(length)
+	entries, maxSeq, validEnd, err := scanWAL(bufio.NewReader(f), p.meta.LastWALSeq)
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("project: read wal.log: %w", err)
 	}
-
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -378,6 +362,59 @@ func (p *Project) recoverWAL() error {
 	p.replayed = entries
 	p.nextSeq = maxSeq
 	return nil
+}
+
+// scanWAL distinguishes an incomplete trailing frame from an I/O failure.
+// Only the former permits discarding bytes from the file.
+func scanWAL(r io.Reader, checkpoint uint64) ([]WALEntry, uint64, int64, error) {
+	var validEnd int64
+	var entries []WALEntry
+	maxSeq := checkpoint
+
+	for {
+		var hdr [walHeaderSize]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return nil, 0, 0, err
+		}
+		magic := binary.LittleEndian.Uint32(hdr[0:4])
+		seq := binary.LittleEndian.Uint64(hdr[4:12])
+		length := binary.LittleEndian.Uint32(hdr[12:16])
+		expectedCRC := binary.LittleEndian.Uint32(hdr[16:20])
+		if magic != walMagic || length == 0 || length > maxWALPayloadBytes {
+			break
+		}
+
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return nil, 0, 0, err
+		}
+		if crc32.ChecksumIEEE(payload) != expectedCRC {
+			break
+		}
+
+		var entry WALEntry
+		if err := json.Unmarshal(payload, &entry); err != nil {
+			break
+		}
+		if entry.Seq != seq {
+			break
+		}
+		if seq > checkpoint {
+			entries = append(entries, entry)
+		}
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+		validEnd += int64(walHeaderSize) + int64(length)
+	}
+
+	return entries, maxSeq, validEnd, nil
 }
 
 func (p *Project) writeJSONAtomic(target string, v any) error {

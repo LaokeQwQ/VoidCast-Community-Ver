@@ -520,3 +520,99 @@ func BenchmarkDeckEngineStep(b *testing.B) {
 		}
 	}
 }
+
+func TestRoutedClipOwnershipAndIndependentPianoRelease(t *testing.T) {
+	var e DeckEngine
+	e.Reset()
+	e.ActiveLayer = 3
+	a := DefaultClipSlot(42, 4)
+	a.TriggerStyle = TriggerPiano
+	b := a // Identical clip IDs in two source cells must still be independent.
+	b.TargetMode = TargetActiveLayer
+	_ = e.SetSlot(0, 0, 1, a)
+	_ = e.SetSlot(0, 1, 1, b)
+	_ = e.SetSlot(0, 3, 1, DefaultClipSlot(43, 8))
+	_ = e.TriggerClip(0, 1)
+	_ = e.TriggerClip(1, 1)
+	e.Step(1, 120, 0)
+	if src, other := e.Decks[0].Slots[1][1], e.Decks[0].Slots[3][1]; !src.Active || src.Playhead != 0.25 || other.Active || other.Playhead != 0 {
+		t.Errorf("routed playhead leaked into target cell: source=%+v target=%+v", src, other)
+	}
+	_ = e.ReleaseClip(0, 1)
+	if e.Layers[0].HasActiveClip || !e.Layers[3].HasActiveClip {
+		t.Fatal("releasing one piano cell affected another row in the same column")
+	}
+	_ = e.ReleaseClip(1, 1)
+	if e.Layers[3].HasActiveClip || e.Decks[0].Slots[1][1].Active {
+		t.Fatal("routed piano cell remained active after release")
+	}
+}
+
+func TestReplacingAndClearingRoutedToggle(t *testing.T) {
+	var e DeckEngine
+	e.Reset()
+	e.ActiveLayer = 2
+	e.Layers[2].TransitionDurationMs = 1000
+	c := DefaultClipSlot(1, 8)
+	c.TargetMode, c.TriggerStyle = TargetActiveLayer, TriggerToggle
+	_ = e.SetSlot(0, 0, 3, c)
+	_ = e.SetSlot(0, 1, 3, c)
+	_ = e.TriggerClip(0, 3)
+	_ = e.TriggerClip(1, 3)
+	if !e.Layers[2].HasOutgoingClip || !e.Layers[2].HasActiveClip || e.Decks[0].Slots[0][3].Active || !e.Decks[0].Slots[1][3].Active {
+		t.Fatal("distinct toggle cell mistaken for the current source")
+	}
+	_ = e.ClearLayer(2)
+	if stats := e.Step(0.1, 120, 0); stats.ActiveTransitions != 0 || stats.ActiveClips != 0 || e.Decks[0].Slots[1][3].Active {
+		t.Fatalf("clear left a transition or an active slot: %+v", stats)
+	}
+	_ = e.TriggerClip(0, 3)
+	_ = e.SwitchDeck(1)
+	if e.Decks[0].Slots[0][3].Active {
+		t.Fatal("switching decks retained an ejected source")
+	}
+}
+
+func TestBeatLooprAcrossTrimBoundary(t *testing.T) {
+	var e DeckEngine
+	e.Reset()
+	c := DefaultClipSlot(1, 2)
+	c.InPoint, c.OutPoint = 0.25, 0.75
+	_ = e.SetSlot(0, 0, 0, c)
+	_ = e.TriggerClip(0, 0)
+	e.Step(0.875, 120, 0) // anchor 0.6875, loop length 0.25
+	_ = e.SetBeatLoopr(0, BeatLooprOne, false)
+	for i, want := range []float64{0.25, 0.3125, 0.375, 0.6875} {
+		e.Step(0.125, 120, 0)
+		if got := e.Layers[0].LiveClip.Playhead; got != want {
+			t.Fatalf("loop step %d: got %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestDeckFiniteInputsAndPingPongOvershoot(t *testing.T) {
+	var e DeckEngine
+	e.Reset()
+	c := DefaultClipSlot(1, 1)
+	c.PlayMode = PlayPingPong
+	c.InPoint = math.NaN()
+	if err := e.SetSlot(0, 0, 0, c); err != ErrInvalidTrim {
+		t.Fatal("accepted non-finite trim")
+	}
+	if err := e.SetLayerConfig(0, math.NaN(), 1, BlendAlpha, MaskDisabled, BusThru, 0); err != ErrInvalidOpacity {
+		t.Fatal("accepted non-finite opacity")
+	}
+	c.InPoint, c.OutPoint = 0.25, 0.75
+	for _, dir := range []int8{1, -1} {
+		c.Direction = dir
+		_ = e.SetSlot(0, 0, 0, c)
+		_ = e.TriggerClip(0, 0)
+		e.Step(math.Inf(1), 120, math.NaN())
+		e.Step(500000000.625, 120, 0)
+		got := e.Layers[0].LiveClip
+		want := 0.5 + float64(dir)*0.125
+		if got.Playhead != want || got.Direction != -dir || got.LoopCompleted != 1000000001 || math.IsNaN(e.TotalBeats) {
+			t.Fatalf("invalid reflection: %+v; clock %v", got, e.TotalBeats)
+		}
+	}
+}

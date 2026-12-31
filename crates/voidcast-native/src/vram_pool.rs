@@ -3,7 +3,8 @@
 //! Enforces a strict user-configurable VRAM budget (e.g. 3.5 GiB on a 4 GB RTX 3050),
 //! evicting only unpinned resources whose GPU fence has already completed.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 
 /// Unique identifier for a tracked GPU allocation in the VRAM pool.
@@ -183,49 +184,46 @@ impl VramPool {
     }
 
     fn evict_for(&mut self, needed: u64) -> Result<Vec<ResourceId>, VramPoolError> {
-        // Pre-flight feasibility check: never evict existing cached entries if even
-        // reclaiming ALL eligible entries cannot satisfy `needed`.
-        if (self.used_bytes as u128) + (needed as u128) > (self.budget_bytes as u128) {
-            let reclaimable: u128 = self
-                .entries
-                .values()
-                .filter(|e| !e.pinned && e.in_flight_fence <= self.completed_fence)
-                .map(|e| e.size_bytes as u128)
-                .sum();
-            let min_used = (self.used_bytes as u128).saturating_sub(reclaimable);
-            if min_used + (needed as u128) > (self.budget_bytes as u128) {
-                return Err(VramPoolError::BudgetExceeded {
-                    requested: needed,
-                    available: self.budget_bytes.saturating_sub(self.used_bytes),
-                    budget: self.budget_bytes,
-                });
-            }
+        let available = self.budget_bytes - self.used_bytes;
+        if needed <= available {
+            return Ok(Vec::new());
+        }
+        let over_budget = VramPoolError::BudgetExceeded {
+            requested: needed,
+            available,
+            budget: self.budget_bytes,
+        };
+        if needed > self.budget_bytes {
+            return Err(over_budget);
         }
 
+        // Heapify once: reclaiming k victims takes O(n + k log n) instead
+        // of scanning the entire cache again after every removal.
+        let mut reclaimable = 0u64;
+        let mut candidates: BinaryHeap<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.pinned && e.in_flight_fence <= self.completed_fence)
+            .map(|(id, e)| {
+                reclaimable += e.size_bytes;
+                Reverse((e.last_used_tick, id.0))
+            })
+            .collect();
+        // Keep the cache intact on failure. Subtraction works even for a
+        // u64::MAX budget, where saturating_add would mask the deficit.
+        if needed - available > reclaimable {
+            return Err(over_budget);
+        }
         let mut evicted = Vec::new();
-        while self.used_bytes.saturating_add(needed) > self.budget_bytes {
-            let candidate = self
+        while self.budget_bytes - self.used_bytes < needed {
+            let Reverse((_, id)) = candidates.pop().expect("preflight found enough victims");
+            let victim = ResourceId(id);
+            let entry = self
                 .entries
-                .iter()
-                .filter(|(_, e)| !e.pinned && e.in_flight_fence <= self.completed_fence)
-                .min_by_key(|(_, e)| e.last_used_tick)
-                .map(|(k, _)| *k);
-
-            match candidate {
-                Some(victim) => {
-                    if let Some(entry) = self.entries.remove(&victim) {
-                        self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
-                        evicted.push(victim);
-                    }
-                }
-                None => {
-                    return Err(VramPoolError::BudgetExceeded {
-                        requested: needed,
-                        available: self.budget_bytes.saturating_sub(self.used_bytes),
-                        budget: self.budget_bytes,
-                    });
-                }
-            }
+                .remove(&victim)
+                .expect("unique eviction candidate");
+            self.used_bytes -= entry.size_bytes;
+            evicted.push(victim);
         }
         Ok(evicted)
     }
@@ -249,6 +247,27 @@ mod tests {
         assert_eq!(evicted, vec![ResourceId(2)]);
         assert_eq!(pool.used_bytes(), 90);
         assert!(pool.used_bytes() <= pool.budget_bytes());
+    }
+
+    #[test]
+    fn bulk_eviction_preserves_lru_and_fences_at_maximum_budget() {
+        let mut pool = VramPool::new(u64::MAX);
+        for id in 1..=64 {
+            pool.allocate(ResourceId(id), 1, id == 2, 0).unwrap();
+        }
+        pool.touch(ResourceId(1), 0).unwrap();
+        pool.touch(ResourceId(3), 5).unwrap();
+        assert!(
+            pool.allocate(ResourceId(65), u64::MAX - 1, false, 0)
+                .is_err()
+        );
+        assert_eq!(pool.used_bytes(), 64);
+        let evicted = pool
+            .allocate(ResourceId(65), u64::MAX - 3, false, 0)
+            .unwrap();
+        assert_eq!(evicted, (4..=64).map(ResourceId).collect::<Vec<_>>());
+        assert_eq!(pool.used_bytes(), u64::MAX);
+        assert_eq!(pool.entry_count(), 4);
     }
 
     #[test]

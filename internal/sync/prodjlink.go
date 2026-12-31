@@ -250,7 +250,6 @@ func (e *ProDJLinkEngine) IngestPacket(port uint16, pkt []byte, nowNS int64) (Pr
 		pitchRaw := binary.BigEndian.Uint32(pkt[0x54:0x58])
 		rawBPMX100 := binary.BigEndian.Uint16(pkt[0x5a:0x5c])
 		beatWithinBar := clampBeatWithinBar(pkt[0x5c])
-		trackBPM, pitchMult, effBPM := computeTempo(rawBPMX100, pitchRaw)
 
 		e.mu.Lock()
 		d := &e.Decks[playerID-1]
@@ -259,20 +258,7 @@ func (e *ProDJLinkEngine) IngestPacket(port uint16, pkt []byte, nowNS int64) (Pr
 		d.DeviceNameLen = copyFixedName(&d.DeviceName, pkt[0x0b:0x1f])
 		d.NextBeatMs = nextBeatMs
 		d.NextBarMs = nextBarMs
-		if pitchRaw != 0 {
-			d.PitchRaw = pitchRaw
-			d.PitchMultiplier = pitchMult
-		} else if d.PitchRaw == 0 {
-			d.PitchRaw = ProDJLinkPitchCenter
-			d.PitchMultiplier = 1.0
-		}
-		if rawBPMX100 != 0 && rawBPMX100 != 0xFFFF {
-			d.TrackBPMX100 = rawBPMX100
-			d.TrackBPM = trackBPM
-			d.EffectiveBPM = d.TrackBPM * d.PitchMultiplier
-		} else if effBPM > 0 {
-			d.EffectiveBPM = effBPM
-		}
+		d.updateTempo(rawBPMX100, pitchRaw)
 		d.BeatWithinBar = beatWithinBar
 		d.LastBeatNS = nowNS
 		d.LastSeenNS = nowNS
@@ -315,15 +301,10 @@ func (e *ProDJLinkEngine) IngestPacket(port uint16, pkt []byte, nowNS int64) (Pr
 			rawCueBeats := binary.BigEndian.Uint16(pkt[0xa4:0xa6])
 			beatWithinBar := clampBeatWithinBar(pkt[0xa6])
 
-			trackBPM, pitchMult, effBPM := computeTempo(rawBPMX100, pitchRaw)
-
 			var elapsedMs, remainingMs uint32
 			if len(pkt) >= 0xb8 {
 				elapsedMs = binary.BigEndian.Uint32(pkt[0xb0:0xb4])
 				remainingMs = binary.BigEndian.Uint32(pkt[0xb4:0xb8])
-			}
-			if elapsedMs == 0 && beatNum > 0 && beatNum != 0xFFFFFFFF && effBPM > 0 {
-				elapsedMs = uint32(float64(beatNum) * 60000.0 / effBPM)
 			}
 			cueCountdown := resolveCueCountdown(rawCueBeats, beatNum)
 
@@ -332,20 +313,18 @@ func (e *ProDJLinkEngine) IngestPacket(port uint16, pkt []byte, nowNS int64) (Pr
 			d.PlayerID = playerID
 			d.Online = true
 			d.DeviceNameLen = copyFixedName(&d.DeviceName, pkt[0x0b:0x1f])
+			if d.LoadedTrackID != 0 && trackID != d.LoadedTrackID {
+				d.TrackBPMX100 = 0
+			}
 			d.LoadedTrackID = trackID
 			d.PlayState = playState
 			d.StatusFlags = flags
 			if e.Mixer.Online && e.Mixer.ChannelOnAir[playerID-1] {
 				d.StatusFlags |= StatusFlagOnAir
 			}
-			if pitchRaw != 0 {
-				d.PitchRaw = pitchRaw
-				d.PitchMultiplier = pitchMult
-			}
-			if rawBPMX100 != 0 && rawBPMX100 != 0xFFFF {
-				d.TrackBPMX100 = rawBPMX100
-				d.TrackBPM = trackBPM
-				d.EffectiveBPM = effBPM
+			d.updateTempo(rawBPMX100, pitchRaw)
+			if elapsedMs == 0 && beatNum > 0 && beatNum != 0xFFFFFFFF && d.EffectiveBPM > 0 {
+				elapsedMs = uint32(float64(beatNum) * 60000.0 / d.EffectiveBPM)
 			}
 			d.BeatNumber = beatNum
 			d.BeatWithinBar = beatWithinBar
@@ -609,19 +588,20 @@ func copyFixedName(dst *[20]byte, src []byte) uint8 {
 	return n
 }
 
-func computeTempo(rawBPMX100 uint16, pitchRaw uint32) (trackBPM, pitchMult, effBPM float64) {
+// Beat and status messages can omit either half of a tempo update. Publish
+// track tempo, pitch and effective tempo from the same retained pair.
+func (d *CDJDeckState) updateTempo(rawBPMX100 uint16, pitchRaw uint32) {
 	if rawBPMX100 != 0 && rawBPMX100 != 0xFFFF {
-		trackBPM = float64(rawBPMX100) * 0.01
+		d.TrackBPMX100 = rawBPMX100
 	}
 	if pitchRaw != 0 {
-		pitchMult = float64(pitchRaw) / float64(ProDJLinkPitchCenter)
-	} else {
-		pitchMult = 1.0
+		d.PitchRaw = pitchRaw
+	} else if d.PitchRaw == 0 {
+		d.PitchRaw = ProDJLinkPitchCenter
 	}
-	if trackBPM > 0 {
-		effBPM = trackBPM * pitchMult
-	}
-	return trackBPM, pitchMult, effBPM
+	d.TrackBPM = float64(d.TrackBPMX100) * 0.01
+	d.PitchMultiplier = float64(d.PitchRaw) / float64(ProDJLinkPitchCenter)
+	d.EffectiveBPM = d.TrackBPM * d.PitchMultiplier
 }
 
 func clampBeatWithinBar(b uint8) uint8 {

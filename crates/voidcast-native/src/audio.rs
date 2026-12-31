@@ -3,28 +3,49 @@
 //! Avoids C->Go audio callbacks (which would stall on Go GC STW) by owning the
 //! lock-free sample ring and monotonic hardware sample clock in native Rust.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
+
+// A shared reference can be used by overlapping callbacks. Admit one callback
+// per side, never waiting for another producer or consumer on the realtime path.
+#[derive(Default)]
+#[repr(align(64))]
+struct Cursor {
+    index: AtomicUsize,
+    busy: AtomicBool,
+}
+
+struct Claim<'a>(&'a AtomicBool);
+
+impl Cursor {
+    fn try_claim(&self) -> Option<Claim<'_>> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Claim(&self.busy))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Lock-free single-producer single-consumer f32 sample ring with atomic sample clock.
 pub struct AudioClockRing {
     capacity: usize,
     channels: u16,
     sample_rate_hz: u32,
-    write_idx: CachePadded<AtomicUsize>,
-    read_idx: CachePadded<AtomicUsize>,
+    write: Cursor,
+    read: Cursor,
     total_frames_clocked: CachePadded<AtomicU64>,
-    buffer: Box<[UnsafeCell<f32>]>,
+    // The release/acquire cursor handoff publishes a whole batch. Each slot
+    // needs only a relaxed bitwise transfer, with no unsafe Send/Sync contract.
+    buffer: Box<[AtomicU32]>,
 }
-
-// SAFETY: AudioClockRing enforces single-producer / single-consumer access via atomic
-// Acquire/Release indices; producer writes only slots in [write, read+cap) and consumer
-// reads only slots in [read, write).
-unsafe impl Send for AudioClockRing {}
-unsafe impl Sync for AudioClockRing {}
 
 impl AudioClockRing {
     /// Allocates a lock-free SPSC ring buffer holding `frame_capacity` interleaved audio frames.
@@ -50,18 +71,15 @@ impl AudioClockRing {
         if cap_samples > max_samples {
             return None;
         }
-        let mut vec = Vec::with_capacity(cap_samples);
-        for _ in 0..cap_samples {
-            vec.push(UnsafeCell::new(0.0f32));
-        }
+        let buffer = (0..cap_samples).map(|_| AtomicU32::new(0)).collect();
         Some(Self {
             capacity: cap_samples,
             channels,
             sample_rate_hz,
-            write_idx: CachePadded(AtomicUsize::new(0)),
-            read_idx: CachePadded(AtomicUsize::new(0)),
+            write: Cursor::default(),
+            read: Cursor::default(),
             total_frames_clocked: CachePadded(AtomicU64::new(0)),
-            buffer: vec.into_boxed_slice(),
+            buffer,
         })
     }
 
@@ -75,11 +93,15 @@ impl AudioClockRing {
 
     /// Producer-side non-blocking push of interleaved f32 samples.
     /// Returns the number of samples actually written (never blocks or allocates).
+    /// Returns zero if another producer is already writing.
     pub fn push_samples(&self, samples: &[f32]) -> usize {
+        let Some(_claim) = self.write.try_claim() else {
+            return 0;
+        };
         let ch = self.channels as usize;
         let aligned_len = (samples.len() / ch) * ch;
-        let write = self.write_idx.0.load(Ordering::Relaxed);
-        let read = self.read_idx.0.load(Ordering::Acquire);
+        let write = self.write.index.load(Ordering::Relaxed);
+        let read = self.read.index.load(Ordering::Acquire);
 
         let free = if read > write {
             read - write - 1
@@ -91,17 +113,13 @@ impl AudioClockRing {
             return 0;
         }
 
-        for (i, &sample) in samples[..to_write].iter().enumerate() {
-            // `write < capacity` and `i < capacity <= isize::MAX / 4`, so `write + i` cannot overflow.
-            let slot = (write + i) % self.capacity;
-            // SAFETY: slot is strictly within producer-owned free range before write_idx advance.
-            unsafe {
-                *self.buffer[slot].get() = sample;
-            }
+        let slots = self.buffer[write..].iter().chain(&self.buffer[..write]);
+        for (slot, sample) in slots.zip(&samples[..to_write]) {
+            slot.store(sample.to_bits(), Ordering::Relaxed);
         }
 
         let new_write = (write + to_write) % self.capacity;
-        self.write_idx.0.store(new_write, Ordering::Release);
+        self.write.index.store(new_write, Ordering::Release);
         let frames_pushed = (to_write / ch) as u64;
         self.total_frames_clocked
             .0
@@ -110,12 +128,15 @@ impl AudioClockRing {
     }
 
     /// Consumer-side non-blocking pop of interleaved f32 samples.
-    /// Returns the number of samples read.
+    /// Returns the number of samples read, or zero if a consumer is already reading.
     pub fn pop_samples(&self, out: &mut [f32]) -> usize {
+        let Some(_claim) = self.read.try_claim() else {
+            return 0;
+        };
         let ch = self.channels as usize;
         let aligned_len = (out.len() / ch) * ch;
-        let read = self.read_idx.0.load(Ordering::Relaxed);
-        let write = self.write_idx.0.load(Ordering::Acquire);
+        let read = self.read.index.load(Ordering::Relaxed);
+        let write = self.write.index.load(Ordering::Acquire);
 
         let available = if write >= read {
             write - read
@@ -127,15 +148,13 @@ impl AudioClockRing {
             return 0;
         }
 
-        for (i, dst) in out[..to_read].iter_mut().enumerate() {
-            // `read < capacity` and `i < capacity <= isize::MAX / 4`, so `read + i` cannot overflow.
-            let slot = (read + i) % self.capacity;
-            // SAFETY: slot is strictly within consumer-owned filled range before read_idx advance.
-            *dst = unsafe { *self.buffer[slot].get() };
+        let slots = self.buffer[read..].iter().chain(&self.buffer[..read]);
+        for (slot, dst) in slots.zip(&mut out[..to_read]) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
         }
 
         let new_read = (read + to_read) % self.capacity;
-        self.read_idx.0.store(new_read, Ordering::Release);
+        self.read.index.store(new_read, Ordering::Release);
         to_read
     }
 
@@ -173,6 +192,27 @@ mod tests {
 
         // 6 total frames at 48kHz = 125_000 ns.
         assert_eq!(ring.snapshot_clock_ns(), 125_000);
+    }
+
+    #[test]
+    fn overlapping_same_side_is_rejected_without_blocking_the_other_side() {
+        let ring = AudioClockRing::new(2, 2, 1_000);
+        let mut out = [0.; 2];
+        let producer = ring.write.try_claim().unwrap();
+        assert_eq!(ring.push_samples(&[1., 2.]), 0);
+        assert_eq!(ring.snapshot_clock_ns(), 0);
+        drop(producer);
+
+        let consumer = ring.read.try_claim().unwrap();
+        assert_eq!(ring.push_samples(&[3., 4.]), 2);
+        assert_eq!(ring.pop_samples(&mut out), 0);
+        assert_eq!(out, [0.; 2]);
+        drop(consumer);
+
+        let _producer = ring.write.try_claim().unwrap();
+        assert_eq!(ring.pop_samples(&mut out), 2);
+        assert_eq!(out, [3., 4.]);
+        assert_eq!(ring.snapshot_clock_ns(), 1_000_000);
     }
 
     #[test]

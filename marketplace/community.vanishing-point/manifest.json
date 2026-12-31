@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "id": "community.vanishing-point",
+  "name": "Vanishing Point",
+  "version": "1.0.0",
+  "kind": "show-template",
+  "author": "VoidCast Community",
+  "license": "AGPL-3.0-or-later",
+  "sha256": "7eb4ecdc6db03b79e803eaf85425d56ca3a2d7c007e3a71d645f7daa32f46f3e",
+  "entry_point": "payload.json",
+  "engine_api_min": "1",
+  "permissions": {
+    "allow_network": false,
+    "allow_filesystem": false
+  }
+}

@@ -23,6 +23,7 @@ var (
 	ErrBadLinkSidecarFrame = errors.New("showhub: invalid Ableton Link sidecar IPC frame")
 	ErrBadArtNetTimeCode   = errors.New("showhub: invalid Art-Net TimeCode packet")
 	ErrInvalidSMPTEFPS     = errors.New("showhub: unsupported SMPTE frame rate")
+	ErrInvalidTimecode     = errors.New("showhub: invalid SMPTE timecode")
 )
 
 // SyncSource selects the active master clock/booth telemetry source in ShowSyncHub.
@@ -113,6 +114,9 @@ func DecodeAbletonLinkSidecarFrame(pkt []byte, nowNS int64) (AbletonLinkState, e
 	s.BPM = math.Float64frombits(binary.BigEndian.Uint64(pkt[24:32]))
 	s.Beat = math.Float64frombits(binary.BigEndian.Uint64(pkt[32:40]))
 	s.BeatPhase = frac(math.Float64frombits(binary.BigEndian.Uint64(pkt[40:48])))
+	if !finiteClock(s.Quantum) || !finiteClock(s.BPM) || !finiteClock(s.Beat) || !finiteClock(s.BeatPhase) {
+		return AbletonLinkState{}, ErrBadLinkSidecarFrame
+	}
 	if s.Quantum <= 0 {
 		s.Quantum = 4.0
 	}
@@ -139,6 +143,10 @@ func (s *SMPTEState) SetTimecode(tc Timecode, mode SMPTESourceMode, nowNS int64)
 	fpsRate, ok := smpteNominalRate(tc.FPS, tc.Drop)
 	if !ok {
 		return ErrInvalidSMPTEFPS
+	}
+	if tc.Hours >= 24 || tc.Minutes >= 60 || tc.Seconds >= 60 || tc.Frames >= tc.FPS ||
+		(tc.Drop && (tc.FPS != 30 || (tc.Minutes%10 != 0 && tc.Seconds == 0 && tc.Frames < 2))) {
+		return ErrInvalidTimecode
 	}
 	s.Timecode = tc
 	s.Mode = mode
@@ -256,8 +264,11 @@ func (h *ShowSyncHub) FeedSMPTEFromLTCDecoder(dec LTCDecoder, samples []float32,
 		return Timecode{}, false
 	}
 	h.mu.Lock()
-	_ = h.SMPTE.SetTimecode(tc, SMPTEModeLTC, nowNS)
+	err := h.SMPTE.SetTimecode(tc, SMPTEModeLTC, nowNS)
 	h.mu.Unlock()
+	if err != nil {
+		return Timecode{}, false
+	}
 	return tc, true
 }
 
@@ -394,7 +405,7 @@ func (h *ShowSyncHub) ExportUnifiedSnapshot(nowNS int64) ShowSyncSnapshot {
 				PlayerID:          d.PlayerID,
 				Online:            d.Online,
 				Playing:           (d.StatusFlags&StatusFlagPlaying) != 0 || d.PlayState == PlayStatePlaying || d.PlayState == PlayStateLooping,
-				Master:            (d.StatusFlags&StatusFlagMaster) != 0 || d.PlayerID == pioneer.MasterPlayerID,
+				Master:            d.Online && d.PlayerID != 0 && d.PlayerID == pioneer.MasterPlayerID,
 				OnAir:             (d.StatusFlags & StatusFlagOnAir) != 0,
 				Sync:              (d.StatusFlags & StatusFlagSync) != 0,
 				BeatWithinBar:     d.BeatWithinBar,
@@ -464,6 +475,10 @@ func (h *ShowSyncHub) ExportUnifiedSnapshot(nowNS int64) ShowSyncSnapshot {
 	}
 
 	return out
+}
+
+func finiteClock(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func smpteNominalRate(fps uint8, drop bool) (float64, bool) {

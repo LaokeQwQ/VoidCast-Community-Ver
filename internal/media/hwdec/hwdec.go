@@ -78,8 +78,20 @@ func (p *LRUSessionPool) Acquire(clipKey string, width, height uint32) (SessionD
 	}
 
 	if elem, ok := p.items[clipKey]; ok {
-		p.ll.MoveToFront(elem)
-		return elem.Value.(SessionDesc), nil
+		cached := elem.Value.(SessionDesc)
+		if cached.Width == width && cached.Height == height {
+			p.ll.MoveToFront(elem)
+			return cached, nil
+		}
+		// A replacement source can keep its clip key but require different
+		// decoder surfaces. Retire it first so we never exceed the device cap.
+		p.ll.Remove(elem)
+		delete(p.items, clipKey)
+		if p.factory != nil {
+			if err := p.factory.CloseSession(cached); err != nil {
+				return SessionDesc{}, err
+			}
+		}
 	}
 
 	for p.ll.Len() >= p.maxCap {

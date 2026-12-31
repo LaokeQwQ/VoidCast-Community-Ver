@@ -152,10 +152,14 @@ func (a *SlabArena) Acquire() (SlotID, error) {
 		a.opMu.RUnlock()
 		return InvalidSlot, ErrArenaClosed
 	}
-	start := a.nextCursor.Add(1) - 1
 	n := a.slotCount
+	if n == 0 {
+		a.opMu.RUnlock()
+		return InvalidSlot, ErrArenaFull
+	}
+	// Wrap in slot space, not uint32 space: n need not divide 2^32.
+	idx := (a.nextCursor.Add(1) - 1) % n
 	for i := uint32(0); i < n; i++ {
-		idx := (start + i) % n
 		m := &a.slots[idx]
 		if m.state.CompareAndSwap(slotFree, slotClaiming) {
 			m.fenceID.Store(0)
@@ -163,6 +167,10 @@ func (a *SlabArena) Acquire() (SlotID, error) {
 			m.state.Store(slotActive)
 			a.opMu.RUnlock()
 			return idx, nil
+		}
+		idx++
+		if idx == n {
+			idx = 0
 		}
 	}
 	a.opMu.RUnlock()
@@ -285,11 +293,25 @@ func (a *SlabArena) finalizeZeroRef(m *SlotMeta) {
 	}
 	m.state.Store(slotPendingFence)
 	// Re-check completedFence after storing slotPendingFence to avoid missing concurrent CompleteFence.
-	if m.fenceID.Load() <= a.completedFence.Load() {
-		if m.state.CompareAndSwap(slotPendingFence, slotFree) {
-			m.fenceID.Store(0)
+	a.reclaimCompleted(m)
+}
+
+// A delayed completer can observe a different pending generation of the same
+// slot. Claim it first, recheck the fence, then publish free as the last write.
+func (a *SlabArena) reclaimCompleted(m *SlotMeta) bool {
+	for m.state.Load() == slotPendingFence && m.fenceID.Load() <= a.completedFence.Load() {
+		if !m.state.CompareAndSwap(slotPendingFence, slotClaiming) {
+			return false
 		}
+		if m.fenceID.Load() <= a.completedFence.Load() {
+			m.fenceID.Store(0)
+			m.state.Store(slotFree)
+			return true
+		}
+		// The slot was recycled; re-arm it and check for a racing completion.
+		m.state.Store(slotPendingFence)
 	}
+	return false
 }
 
 // CompleteFence advances the monotonic GPU fence watermark and reclaims all pending slots
@@ -306,12 +328,8 @@ func (a *SlabArena) CompleteFence(fenceID uint64) int {
 	attachMaxFence(&a.completedFence, fenceID)
 	reclaimed := 0
 	for i := uint32(0); i < a.slotCount; i++ {
-		m := &a.slots[i]
-		if m.state.Load() == slotPendingFence && m.fenceID.Load() <= fenceID {
-			if m.state.CompareAndSwap(slotPendingFence, slotFree) {
-				m.fenceID.Store(0)
-				reclaimed++
-			}
+		if a.reclaimCompleted(&a.slots[i]) {
+			reclaimed++
 		}
 	}
 	a.opMu.RUnlock()

@@ -177,3 +177,21 @@ func TestGraphBoundsAndKindValidation(t *testing.T) {
 		t.Fatalf("nil Evaluate = %v, want ErrInvalidNode", err)
 	}
 }
+
+func TestGenerationWrapPreservesDirtyPropagation(t *testing.T) {
+	var g RenderGraph
+	g.Reset()
+	src, _ := g.AddNode(NodeTOP)
+	sink, _ := g.AddNode(NodeCompute)
+	_ = g.Connect(src, sink)
+	_ = g.SetOutput(sink)
+	g.FrameGen = ^uint64(0) - 1
+	_, _ = g.Evaluate()
+	_ = g.MarkDirty(src)
+	if stats, err := g.Evaluate(); err != nil || stats.NodesCooked != 2 || stats.FrameGen != 1 {
+		t.Fatalf("dirty source must recook sink across generation wrap: %+v, %v", stats, err)
+	}
+	if stats, err := g.Evaluate(); err != nil || stats.NodesCooked != 0 {
+		t.Fatalf("clean graph cooked again: %+v, %v", stats, err)
+	}
+}

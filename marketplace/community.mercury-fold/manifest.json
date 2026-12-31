@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "id": "community.mercury-fold",
+  "name": "Mercury Fold",
+  "version": "1.0.0",
+  "kind": "show-template",
+  "author": "VoidCast Community",
+  "license": "AGPL-3.0-or-later",
+  "sha256": "e98f43ebc6c4fd0081e436bf20559fc03bd2fd0c1d33dc76edbde01f36f4dc90",
+  "entry_point": "payload.json",
+  "engine_api_min": "1",
+  "permissions": {
+    "allow_network": false,
+    "allow_filesystem": false
+  }
+}

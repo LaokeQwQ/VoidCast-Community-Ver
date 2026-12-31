@@ -1,0 +1,11 @@
+{
+  "profile": "look-v1",
+  "content": {
+    "version": 1,
+    "name": "Vanishing Point",
+    "author": "VoidCast Community",
+    "tags": ["house", "geometry", "透视", "空间"],
+    "bpm": 122,
+    "layers": [5, 6, 11, null]
+  }
+}

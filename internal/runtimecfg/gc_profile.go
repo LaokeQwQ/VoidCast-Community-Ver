@@ -2,6 +2,7 @@ package runtimecfg
 
 import (
 	"errors"
+	"math"
 	"runtime/debug"
 	"sync"
 )
@@ -54,18 +55,21 @@ func OnAirProfile(memLimitBytes int64) Profile {
 	}
 }
 
-var ErrInvalidProfile = errors.New("runtimecfg: invalid memory limit")
+var ErrInvalidProfile = errors.New("runtimecfg: invalid GC profile")
+
+// GC settings are process-wide, even when callers use different managers.
+// Serialize the pair of runtime/debug calls to keep the snapshot coherent.
+var profileMu sync.Mutex
 
 // AppliedSnapshot captures the active profile and the previous runtime/debug values.
 type AppliedSnapshot struct {
-	Profile       Profile
-	PrevGOGC      int
-	PrevMemLimit  int64
+	Profile      Profile
+	PrevGOGC     int
+	PrevMemLimit int64
 }
 
 // Manager coordinates atomic switching between Authoring and On-Air Green Tea GC profiles.
 type Manager struct {
-	mu      sync.Mutex
 	current Profile
 }
 
@@ -79,11 +83,11 @@ func (m *Manager) Apply(p Profile) (AppliedSnapshot, error) {
 	if m == nil {
 		return AppliedSnapshot{}, ErrInvalidProfile
 	}
-	if (p.Mode != ModeAuthoring && p.Mode != ModeOnAir) || p.GOGC < -1 || p.MemoryLimit <= 0 {
+	if (p.Mode != ModeAuthoring && p.Mode != ModeOnAir) || p.GOGC < -1 || p.GOGC > math.MaxInt32 || p.MemoryLimit <= 0 {
 		return AppliedSnapshot{}, ErrInvalidProfile
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	profileMu.Lock()
+	defer profileMu.Unlock()
 
 	prevGC := debug.SetGCPercent(p.GOGC)
 	prevLim := debug.SetMemoryLimit(p.MemoryLimit)
@@ -110,7 +114,7 @@ func (m *Manager) Current() Profile {
 	if m == nil {
 		return Profile{}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	profileMu.Lock()
+	defer profileMu.Unlock()
 	return m.current
 }

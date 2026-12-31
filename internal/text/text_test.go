@@ -23,3 +23,13 @@ func TestValidateRequest(t *testing.T) {
 		t.Fatal("expected negative MSDFRange to be rejected")
 	}
 }
+
+func TestValidateRequestZeroAllocations(t *testing.T) {
+	var sink error
+	if n := testing.AllocsPerRun(100, func() {
+		sink = ValidateRequest(ShapeRequest{Text: "字幕", FontSize: 0})
+		sink = ValidateRequest(ShapeRequest{Text: "字幕", FontSize: 24, MSDFRange: -1})
+	}); n != 0 || sink == nil {
+		t.Fatalf("invalid-request error path: allocations=%v err=%v", n, sink)
+	}
+}

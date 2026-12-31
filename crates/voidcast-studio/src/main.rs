@@ -2,25 +2,35 @@
 //!
 //! Zero WebView, Zero Chromium, Zero browser dependency (Redline R2).
 
+#![cfg_attr(all(windows, feature = "gpui-ui"), windows_subsystem = "windows")]
+
+include!("model_modules.rs");
+pub mod community;
+pub mod dj_assist;
 pub mod file_browser;
+pub mod preview;
+pub mod show_file;
+pub mod source_catalog;
+pub mod telemetry;
+pub mod transfer;
+pub mod win_icon;
+
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
 #[cfg(feature = "gpui-ui")]
 pub mod gpu_preview;
-pub mod i18n;
+#[cfg(feature = "gpui-ui")]
+pub mod hub_client;
 #[cfg(feature = "gpui-ui")]
 pub mod icons;
-pub mod preview;
-pub mod real_midi;
-pub mod real_net_sync;
+#[cfg(feature = "gpui-ui")]
+pub mod playback;
 #[cfg(feature = "gpui-ui")]
 pub mod stage_output;
-pub mod telemetry;
-pub mod theme;
+#[cfg(feature = "gpui-ui")]
+mod voidpkg;
 #[cfg(feature = "gpui-ui")]
 pub mod widgets;
-pub mod win_icon;
-pub mod workspace;
 
 use std::env;
 use std::process::ExitCode;
@@ -131,7 +141,7 @@ fn parse_title_arg(args: &[String]) -> String {
             }
         }
     }
-    "VoidCast Studio".to_string()
+    i18n::APP_NAME.to_string()
 }
 
 fn parse_lang_arg(args: &[String]) -> i18n::Locale {
@@ -168,7 +178,55 @@ fn parse_capture_arg(args: &[String], flag: &str, default_path: &str) -> Option<
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let Ok(args) = env::args_os().map(|s| s.into_string()).collect::<Result<Vec<_>, _>>() else {
+        eprintln!("voidcast-studio: expected UTF-8 command-line arguments");
+        return ExitCode::FAILURE;
+    };
+    let cli = args.get(1..).unwrap_or_default();
+    // Packaging probes the binary that will actually ship. Do not construct
+    // the Studio, load drivers or read local preferences to answer this.
+    if cli.iter().any(|arg| arg == "--edition") {
+        if cli.len() != 1 {
+            return ExitCode::FAILURE;
+        }
+        let edition = "community";
+        println!("{edition}");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(all(target_os = "macos", feature = "gpui-ui"))]
+    if cli.iter().any(|arg| arg == "--check-ndi-discovery") {
+        return if cli.len() == 1 && gpui_app::check_discovery() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if cli.iter().any(|arg| arg == "--audio-backends") {
+        if cli.len() != 1 {
+            return ExitCode::FAILURE;
+        }
+        let mut compiled = Vec::new();
+        if cfg!(all(windows, feature = "gpui-ui")) {
+            compiled.extend(["dshow", "wasapi", "system-output", "app-output"]);
+        }
+        if cfg!(all(target_os = "macos", feature = "gpui-ui")) {
+            compiled.extend(["coreaudio", "system-output", "app-output"]);
+        }
+        if compiled.is_empty() {
+            compiled.push("none");
+        }
+        println!("{}", compiled.join(","));
+        return ExitCode::SUCCESS;
+    }
+    if show_file::inspect::requested(cli) {
+        return match show_file::inspect::run(cli, std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("voidcast-studio: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--self-test") {
         return match run_self_test() {
             Ok(()) => ExitCode::SUCCESS,
@@ -195,15 +253,35 @@ fn main() -> ExitCode {
         "assets/screenshots/voidcast-studio-onair.png",
     );
 
+    let captures = [cap_splash.as_ref(), cap_authoring.as_ref(), cap_onair.as_ref()];
+    if let Some(path) = captures.iter().flatten().next() {
+        if !cfg!(all(feature="gpui-ui", target_os="windows")) || cli.iter().filter(|s|s.starts_with("--capture-")).count()!=1 {
+            eprintln!("Expected one Windows GPUI capture mode");
+            return ExitCode::FAILURE;
+        }
+        let path = std::path::Path::new(path);
+        if !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("png"))
+            || !resolume::plain_path(path) || path.exists() {
+            eprintln!("Expected a new, local .png capture path without links");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let demo_on_air = args.iter().any(|a| a == "--demo-on-air") || cap_onair.is_some();
     let demo_splash = args.iter().any(|a| a == "--demo-splash") || cap_splash.is_some();
-    let no_splash = args.iter().any(|a| a == "--no-splash") || cap_authoring.is_some();
+    // GPU initialization finishes before the first window. The timed splash
+    // is a presentation option, not a prerequisite for editing.
+    let no_splash = !args.iter().any(|a| a == "--splash")
+        || args.iter().any(|a| a == "--no-splash")
+        || cap_authoring.is_some();
     let locale = parse_lang_arg(&args);
     let window_title = parse_title_arg(&args);
 
+    #[cfg(not(feature = "gpui-ui"))]
     let theme = StudioTheme::dark_studio();
     let mut ws = StudioWorkspace::new();
     ws.apply_default_scene();
+    #[cfg(not(feature = "gpui-ui"))]
     if demo_on_air {
         let _ = ws.enter_on_air();
     }
@@ -219,16 +297,15 @@ fn main() -> ExitCode {
         };
         let capture_path = cap_splash.or(cap_authoring).or(cap_onair);
         let bank = TelemetryBank::seeded_demo(demo_on_air);
-        gpui_app::launch_native_studio(
-            theme,
+        if gpui_app::launch_native_studio(
             ws,
             bank,
             window_title,
             startup,
+            demo_on_air,
             locale,
             capture_path,
-        );
-        ExitCode::SUCCESS
+        ) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
     }
 
     #[cfg(not(feature = "gpui-ui"))]

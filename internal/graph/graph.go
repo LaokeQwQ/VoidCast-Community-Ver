@@ -155,6 +155,12 @@ func (g *RenderGraph) Evaluate() (CookStats, error) {
 	if g.FrameGen == ^uint64(0) {
 		g.visitGen = [MaxNodes]uint64{}
 		g.inStackGen = [MaxNodes]uint64{}
+		// Cook timestamps from the old epoch cannot be compared to the new
+		// generation. Invalidate cached results, but still pull only reachable nodes.
+		for i := uint32(0); i < g.NodeCount; i++ {
+			g.Nodes[i].LastCookGen = 0
+			g.Nodes[i].Dirty = 1
+		}
 		g.FrameGen = 0
 	}
 	g.FrameGen++

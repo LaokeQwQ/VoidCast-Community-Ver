@@ -1,0 +1,154 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/transfer"
+)
+
+func TestStudioPipe(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		title := "download"
+		if shutdown {
+			title = "cancel"
+		}
+		t.Run(title, func(t *testing.T) {
+			dir := t.TempDir()
+			media := filepath.Join(dir, "media.png")
+			manifest := filepath.Join(dir, "同名素材.voidasset.json")
+			private, pub := filepath.Join(dir, "publisher.key"), filepath.Join(dir, "transfer.pub")
+			raw, err := os.ReadFile("../../assets/samples/stage_monolith_still.png")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(media, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := transfer.GenerateKeys(private, pub); err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan struct{}, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				started <- struct{}{}
+				if shutdown {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("origin not canceled")
+					}
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer srv.Close()
+			if err := transfer.SignFile(t.Context(), private, media, srv.URL, manifest); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(dir, "cache")
+			args := []string{"--cache", cache, "--workers", "4", "--download-ip", "0.0.0.0", "--lan-ip", "0.0.0.0", "--public-key", pub}
+			in, send := io.Pipe()
+			defer send.Close()
+			out, write := io.Pipe()
+			defer out.Close()
+			exited := make(chan error, 1)
+			go func() {
+				err := run(args, in, write)
+				write.CloseWithError(err)
+				exited <- err
+			}()
+			decoder := json.NewDecoder(out)
+			read := func() event {
+				t.Helper()
+				var e event
+				if err := decoder.Decode(&e); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			if e := read(); e.Event != "ready" || !strings.Contains(e.Message, "off") {
+				t.Fatalf("startup: %+v", e)
+			}
+			if _, err := io.WriteString(send, "{}\n"); err != nil {
+				t.Fatal(err)
+			}
+			if e := read(); e.Event != "error" {
+				t.Fatal("expected bad request feedback")
+			}
+			request := func() {
+				t.Helper()
+				if err := json.NewEncoder(send).Encode(map[string]string{"manifest": manifest}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			request()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no request")
+			}
+			if !shutdown {
+				for e := read(); ; e = read() {
+					if e.Event == "progress" {
+						continue
+					}
+					if e.Event != "done" || e.Source != "origin" || e.Size != int64(len(raw)) || !filepath.IsAbs(e.Path) || filepath.Ext(e.Path) != ".png" {
+						t.Fatalf("unexpected event %+v", e)
+					}
+					break
+				}
+				request()
+				if e := read(); e.Source != "cache" || e.Event != "done" {
+					t.Fatalf("expected cache hit, got %+v", e)
+				}
+			}
+			send.Close()
+			select {
+			case err := <-exited:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("child did not exit on stdin EOF")
+			}
+			if shutdown {
+				files, err := os.ReadDir(cache)
+				if err != nil || len(files) != 0 {
+					t.Fatal("cancellation left temporary files")
+				}
+			}
+		})
+	}
+}
+
+func TestEOFWithUnreadStatusPipe(t *testing.T) {
+	dir := t.TempDir()
+	pub := filepath.Join(dir, "transfer.pub")
+	if err := transfer.GenerateKeys(filepath.Join(dir, "private.key"), pub); err != nil {
+		t.Fatal(err)
+	}
+	in, send := io.Pipe()
+	out, write := io.Pipe()
+	defer out.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- run([]string{"--public-key", pub, "--cache", dir}, in, write)
+	}()
+	// No reads from stdout. Closing stdin must still terminate the service.
+	send.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unread status kept process alive")
+	}
+}

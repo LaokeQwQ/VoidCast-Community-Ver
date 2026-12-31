@@ -8,14 +8,34 @@
 //! `OffscreenStageRenderer` falls back cleanly to a matching CPU rasterizer.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::Arc;
 
 use crate::{backend_name as wgpu_backend_name, block_on, device_type_priority};
 
-const STAGE_COMPOSITOR_WGSL: &str = include_str!("../shaders/stage_compositor.wgsl");
-const UNIFORM_BUFFER_SIZE: usize = 368;
+const STAGE_COMPOSITOR_WGSL: &str = concat!(
+    include_str!("../shaders/stage_compositor.wgsl"),
+    "\n",
+    include_str!("../shaders/ordered_fx.wgsl"),
+);
+mod gpu;
+mod pages;
+mod readback;
+#[cfg(test)]
+mod readback_tests;
+#[cfg(test)]
+mod ordered_tests;
+mod plan;
+mod cue;
+mod upload;
+use upload::TextureUpload;
+pub use plan::{FxKind, FxOp, FxRack, RACK_CAPACITY};
 
-/// Built-in procedural WGSL starter shaders (`0..=11`).
+// 4 stage vec4s + 4*5 per-layer vec4s + 4 warp vec4s, then a bounded
+// program shared across the prepasses and output of a single frame.
+const UNIFORM_HEADER_VECS: usize = 4 + 4 * 5 + 4;
+const UNIFORM_BUFFER_SIZE: usize = 16 * (UNIFORM_HEADER_VECS + plan::MAX_OPS);
+
+/// Built-in procedural WGSL starter shaders. Numeric IDs are persisted.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StarterShader {
@@ -31,11 +51,12 @@ pub enum StarterShader {
     LaserLattice = 9,
     CausticGlass = 10,
     KineticRibbon = 11,
+    BeatDot = 12,
 }
 
 impl StarterShader {
-    /// All 12 built-in procedural WGSL shaders in canonical index order (`0..=11`).
-    pub const ALL: [StarterShader; 12] = [
+    /// All built-in procedural WGSL shaders in canonical index order.
+    pub const ALL: [StarterShader; 13] = [
         Self::AudioFft,
         Self::PrismBeams,
         Self::GlitchWave,
@@ -48,9 +69,10 @@ impl StarterShader {
         Self::LaserLattice,
         Self::CausticGlass,
         Self::KineticRibbon,
+        Self::BeatDot,
     ];
 
-    /// Converts a numeric shader id (`0..=11`) into a `StarterShader`, defaulting safely.
+    /// Converts a numeric shader id into a `StarterShader`, defaulting safely.
     pub const fn from_u32(v: u32) -> Self {
         match v {
             0 => Self::AudioFft,
@@ -65,6 +87,7 @@ impl StarterShader {
             9 => Self::LaserLattice,
             10 => Self::CausticGlass,
             11 => Self::KineticRibbon,
+            12 => Self::BeatDot,
             _ => Self::AudioFft,
         }
     }
@@ -103,10 +126,61 @@ pub struct LayerRenderInput {
     pub offset_x: f32,
     pub offset_y: f32,
     pub rotation_rad: f32,
+    /// Media only: 0 = Fill (center crop), 1 = Fit (transparent margins),
+    /// 2 or unknown = Stretch (legacy default). Generators ignore this.
+    pub fit_mode: u8,
+    /// Static, highlight-safe source correction; 100 preserves the original pixels.
+    pub media_gain_pct: u16,
+    /// Legacy additive playhead for hosts which free-run on stage time.
     pub playhead: f32,
+    /// Explicit source-local shader clock. Does not affect global FX or beat phase.
+    pub source_time_sec: Option<f32>,
+    /// Source-local visual controls [beat, low, mid, high]. A paused generator
+    /// may hold these independently from time-varying stage and rack effects.
+    pub source_signal: Option<[f32; 4]>,
     pub bypassed: bool,
     /// Per-clip variation seed (packed into `xform_b.w`; `0.0` = canonical framing).
     pub variant_seed: f32,
+    /// Ordered effects attached to the current clip, ahead of the layer strip.
+    pub clip_fx: FxRack,
+    /// FX applied to this source before it is blended into the stage.
+    pub fx: FxChainInput,
+}
+
+impl LayerRenderInput {
+    fn media_gain_delta(&self) -> f32 {
+        match self.media_gain_pct {
+            pct @ 70..=180 => (f32::from(pct) - 100.) * 0.01,
+            _ => 0.,
+        }
+    }
+
+    // Inverse image placement: map centered, unrotated stage UVs to the
+    // original upload's UVs, never those of the stage-sized FX scratch.
+    fn media_uv_scale(&self, source: Option<[u32; 2]>, target: [u32; 2]) -> [f32; 2] {
+        let Some([w, h]) = source else { return [1.; 2] };
+        if self.fit_mode > 1 || w == 0 || h == 0 {
+            return [1.; 2];
+        }
+        let x = f64::from(target[0]) * f64::from(h);
+        let y = f64::from(target[1]) * f64::from(w);
+        let ratio = [(x / y) as f32, (y / x) as f32];
+        if self.fit_mode == 0 {
+            ratio.map(|v| v.min(1.))
+        } else {
+            ratio.map(|v| v.max(1.))
+        }
+    }
+
+    fn shader_signal(&self, stage: &StageCompositeParams) -> [f32; 4] {
+        self.source_signal
+            .filter(|v| v.iter().all(|x| x.is_finite()))
+            .unwrap_or([stage.beat_phase, stage.fft_low, stage.fft_mid, stage.fft_high])
+    }
+
+    fn shader_time(&self, global: f32) -> f32 {
+        self.source_time_sec.filter(|v| v.is_finite()).unwrap_or(global + self.playhead * 4.)
+    }
 }
 
 impl Default for LayerRenderInput {
@@ -121,9 +195,15 @@ impl Default for LayerRenderInput {
             offset_x: 0.0,
             offset_y: 0.0,
             rotation_rad: 0.0,
+            fit_mode: 2,
+            media_gain_pct: 100,
             playhead: 0.0,
+            source_time_sec: None,
+            source_signal: None,
             bypassed: false,
             variant_seed: 0.0,
+            clip_fx: FxRack::default(),
+            fx: FxChainInput::default(),
         }
     }
 }
@@ -131,6 +211,11 @@ impl Default for LayerRenderInput {
 /// Master post-processing FX chain parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FxChainInput {
+    /// Inspector slots, in project order. Independent of momentary live controls.
+    pub rack: FxRack,
+    /// Momentary pad effects for this frame, after the authored master rack.
+    /// Only StageCompositeParams::fx consumes this field; layer copies ignore it.
+    pub performance: FxRack,
     pub chroma_enabled: bool,
     pub chroma_sat: f32,
     pub rgb_shift_enabled: bool,
@@ -145,11 +230,46 @@ pub struct FxChainInput {
     pub mirror_x: bool,
     /// Single-pass HDR specular bloom boost (`0.0` = off, `0.0..=2.5` = bloom strength).
     pub bloom_intensity: f32,
+    /// Spatial FX morph between unmodified and transformed UV coordinates.
+    pub kaleidoscope_mix: f32,
+    pub mirror_mix: f32,
+    pub vignette_mix: f32,
+    pub strobe_mix: f32,
+    /// True: rate is an integer subdivision of the transport beat, otherwise Hz.
+    pub strobe_beat_sync: bool,
+    /// Normalized scanline displacement, beat impulse, and luminance palette mix.
+    pub glitch_tear: f32,
+    pub beat_refraction: f32,
+    pub color_flow: f32,
+    /// Highlight local color transitions in the stage composite.
+    pub edge_glow: f32,
+    /// Extra magnification for live FX pads (0 = off, 1 = 2x). This is a
+    /// transient strip control, independent of the authored Zoom slot.
+    pub punch_zoom: f32,
+    /// Radial displacement per color channel in pixels at half the stage height.
+    pub radial_shift_px: f32,
+    /// Nominal block size at a 432-pixel canvas height; zero is unmodified.
+    pub pixelate_px: f32,
+    /// Reduction from 256 to 2 levels, and dry/wet ratio in display space.
+    pub posterize: f32,
+    pub posterize_mix: f32,
+    /// One turn is the identity regardless of the wet ratio.
+    pub hue_turns: f32,
+    pub hue_mix: f32,
+    pub invert_mix: f32,
+    /// Beat-swept slats and brush wash. Both preserve the black floor.
+    pub beat_blinds: f32,
+    pub ink_tide: f32,
+    /// Mirrored contact sheet and beat-driven radial twist.
+    pub prism_tile: f32,
+    pub orbit_twist: f32,
 }
 
 impl Default for FxChainInput {
     fn default() -> Self {
         Self {
+            rack: FxRack::default(),
+            performance: FxRack::default(),
             chroma_enabled: false,
             chroma_sat: 1.0,
             rgb_shift_enabled: false,
@@ -161,6 +281,27 @@ impl Default for FxChainInput {
             kaleidoscope_segments: 0.0,
             mirror_x: false,
             bloom_intensity: 0.0,
+            kaleidoscope_mix: 1.0,
+            mirror_mix: 1.0,
+            vignette_mix: 1.0,
+            strobe_mix: 1.0,
+            strobe_beat_sync: false,
+            glitch_tear: 0.0,
+            beat_refraction: 0.0,
+            color_flow: 0.0,
+            edge_glow: 0.0,
+            punch_zoom: 0.0,
+            radial_shift_px: 0.0,
+            pixelate_px: 0.0,
+            posterize: 0.0,
+            posterize_mix: 1.0,
+            hue_turns: 0.0,
+            hue_mix: 1.0,
+            invert_mix: 0.0,
+            beat_blinds: 0.0,
+            ink_tide: 0.0,
+            prism_tile: 0.0,
+            orbit_twist: 0.0,
         }
     }
 }
@@ -202,6 +343,9 @@ pub struct StageCompositeParams {
     pub global_bypass: bool,
     pub transition_mix: f32,
     pub preview_shader: Option<StarterShader>,
+    /// Bottom to top. Entries are physical indices into `layers`, not positions
+    /// in a view. Textures, cue leases, shader state and FX stay at those indices.
+    pub layer_order: [u8; 4],
     pub layers: [LayerRenderInput; 4],
     pub fx: FxChainInput,
 }
@@ -220,8 +364,23 @@ impl Default for StageCompositeParams {
             global_bypass: false,
             transition_mix: 0.0,
             preview_shader: None,
+            layer_order: [0, 1, 2, 3],
             layers: [LayerRenderInput::default(); 4],
             fx: FxChainInput::default(),
+        }
+    }
+}
+
+impl StageCompositeParams {
+    // Validate once per pass even for non-Studio clients of this public API.
+    // Reject the whole permutation rather than silently dropping a source.
+    fn draw_order(&self) -> [usize; 4] {
+        let mut sorted = self.layer_order;
+        sorted.sort_unstable();
+        if sorted == [0, 1, 2, 3] {
+            self.layer_order.map(usize::from)
+        } else {
+            [0, 1, 2, 3]
         }
     }
 }
@@ -235,11 +394,16 @@ pub struct RenderedFrame {
 }
 
 struct TargetSlot {
+    last_used: u64,
+    fx: gpu::FxTargets,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    // Samples this exact view, not its current pixels or the proxy size.
+    // Releasing the source target also retires its dependent binding.
+    monitor_inputs: Option<wgpu::BindGroup>,
     staging_buffer: wgpu::Buffer,
-    padded_bytes_per_row: u32,
-    unpadded_bytes_per_row: u32,
+    secondary_staging: Option<wgpu::Buffer>,
+    take: Option<gpu::TakeTargets>,
 }
 
 struct LayerTextureSlot {
@@ -252,13 +416,17 @@ struct LayerTextureSlot {
 struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: gpu::Pipelines,
     uniform_buffer: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     layer_textures: [LayerTextureSlot; 4],
+    cue_texture: Option<LayerTextureSlot>,
     layer_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     targets: HashMap<(u32, u32), TargetSlot>,
+    monitor: Option<TargetSlot>,
+    pages: pages::Pages,
+    serial: u64,
 }
 
 /// Persistent offscreen `wgpu 31.0.1` WGSL renderer with cached targets and CPU CI fallback.
@@ -266,8 +434,10 @@ pub struct OffscreenStageRenderer {
     gpu: Option<GpuState>,
     adapter_name: String,
     backend_name: String,
+    driver_info: String,
     gpu_accelerated: bool,
-    cpu_layer_textures: [Option<(u32, u32, Vec<u8>)>; 4],
+    cpu_layer_textures: LayerMedia,
+    cpu_cue: Option<LayerPixels>,
     layer_use_texture: [bool; 4],
     slice_warp: SliceWarpInput,
 }
@@ -282,12 +452,14 @@ impl OffscreenStageRenderer {
     /// Probes the highest-priority `wgpu` hardware adapter and initializes the persistent WGSL pipeline.
     pub fn new() -> Self {
         match Self::try_init_gpu() {
-            Some((gpu, adapter_name, backend_name, gpu_accelerated)) => Self {
+            Some((gpu, adapter_name, backend_name, driver_info, gpu_accelerated)) => Self {
                 gpu: Some(gpu),
                 adapter_name,
                 backend_name,
+                driver_info,
                 gpu_accelerated,
                 cpu_layer_textures: [None, None, None, None],
+                cpu_cue: None,
                 layer_use_texture: [false; 4],
                 slice_warp: SliceWarpInput::default(),
             },
@@ -295,25 +467,31 @@ impl OffscreenStageRenderer {
                 gpu: None,
                 adapter_name: "CPU Software Fallback".to_owned(),
                 backend_name: "Software".to_owned(),
+                driver_info: String::new(),
                 gpu_accelerated: false,
                 cpu_layer_textures: [None, None, None, None],
+                cpu_cue: None,
                 layer_use_texture: [false; 4],
                 slice_warp: SliceWarpInput::default(),
             },
         }
     }
 
-    fn try_init_gpu() -> Option<(GpuState, String, String, bool)> {
+    fn try_init_gpu() -> Option<(GpuState, String, String, String, bool)> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::PRIMARY;
         let instance = wgpu::Instance::new(desc);
         let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
 
+        // On Windows, the legacy FXC optimizer can take minutes on this compositor.
+        // Prefer a hardware Vulkan device there, keeping DX12 and Metal available.
+        let prefer_dx12 = std::env::var("VOIDCAST_GPU_BACKEND")
+            .is_ok_and(|s| s.eq_ignore_ascii_case("dx12"));
         let best_from_enum = adapters.into_iter().min_by_key(|adapter| {
             let info = adapter.get_info();
             let backend_rank = match info.backend {
-                wgpu::Backend::Dx12 => 0,
-                wgpu::Backend::Vulkan => 1,
+                wgpu::Backend::Dx12 => u8::from(!prefer_dx12),
+                wgpu::Backend::Vulkan => u8::from(prefer_dx12),
                 wgpu::Backend::Metal => 0,
                 wgpu::Backend::Gl => 2,
                 wgpu::Backend::BrowserWebGpu => 3,
@@ -398,39 +576,12 @@ impl OffscreenStageRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("stage-compositor-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Bgra8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = gpu::Pipelines::new(&device, &pipeline_layout, &shader);
+        if let Some(err) = block_on(scope.pop()) {
+            eprintln!("[WGSL PIPELINE] {err}");
+            return None;
+        }
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage-compositor-uniforms"),
@@ -462,7 +613,7 @@ impl OffscreenStageRenderer {
             &device,
             &bind_group_layout,
             &uniform_buffer,
-            &layer_textures,
+            layer_textures.each_ref().map(|l| &l.view),
             &layer_sampler,
         );
 
@@ -470,19 +621,24 @@ impl OffscreenStageRenderer {
         let gpu_state = GpuState {
             device,
             queue,
-            pipeline,
+            pipelines,
             uniform_buffer,
             bind_group_layout,
             layer_textures,
+            cue_texture: None,
             layer_sampler,
             bind_group,
             targets: HashMap::new(),
+            monitor: None,
+            pages: Default::default(),
+            serial: 0,
         };
 
         Some((
             gpu_state,
             info.name,
             wgpu_backend_name(info.backend).to_owned(),
+            info.driver_info,
             gpu_accelerated,
         ))
     }
@@ -497,9 +653,32 @@ impl OffscreenStageRenderer {
         &self.backend_name
     }
 
+    /// Driver details reported by the active `wgpu` adapter, when the backend exposes them.
+    pub fn driver_info(&self) -> &str {
+        &self.driver_info
+    }
+
     /// Returns `true` when backed by a non-CPU `wgpu` hardware adapter.
     pub fn is_gpu_accelerated(&self) -> bool {
         self.gpu_accelerated
+    }
+
+    /// Shape check, not a performance or available-VRAM guarantee.
+    pub fn supports_gpu_size(&self, width: u32, height: u32) -> bool {
+        self.gpu_accelerated && width > 0 && height > 0 && width.max(height) <= self.texture_limit()
+            && self.gpu.as_ref().is_some_and(|gpu| {
+                let alignment=u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+                let stride=(u64::from(width)*4).div_ceil(alignment)*alignment;
+                stride.saturating_mul(u64::from(height)) <= gpu.device.limits().max_buffer_size
+            })
+    }
+
+    /// Release an obsolete viewport and its HDR scratch surfaces on an
+    /// explicit output resize instead of waiting for cache pressure.
+    pub fn release_target(&mut self, [width, height]: [u32; 2]) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.targets.remove(&(width, height));
+        }
     }
 
     /// Renders a single procedural starter shader thumbnail into a GPUI-ready BGRA8 frame.
@@ -527,6 +706,7 @@ impl OffscreenStageRenderer {
         let mut params = StageCompositeParams {
             time_sec,
             beat_phase,
+            layer_order: [0, 1, 2, 3],
             fft_low: 0.55,
             fft_mid: 0.45,
             fft_high: 0.35,
@@ -542,6 +722,10 @@ impl OffscreenStageRenderer {
         params.layers[0].active = true;
         params.layers[0].shader = shader;
         params.layers[0].variant_seed = variant_seed;
+        if shader == StarterShader::BeatDot {
+            // Static library portrait: smiling, never caught mid-blink.
+            params.layers[0].source_signal = Some([0., 0.63, 0., 0.58]);
+        }
         self.render_composite_internal(&params, &SliceWarpInput::default(), [false; 4], width, height)
     }
 
@@ -554,32 +738,71 @@ impl OffscreenStageRenderer {
         height: u32,
         bgra: &[u8],
     ) {
-        if layer_idx >= 4 || width == 0 || height == 0 {
-            return;
+        self.try_upload_layer_texture(layer_idx, width, height, bgra);
+    }
+
+    /// A rejected upload clears the previous texture. Callers tracking a
+    /// media identity must not mark it ready until this returns true.
+    pub fn try_upload_layer_texture(
+        &mut self,
+        layer_idx: usize,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> bool {
+        self.upload_layer(layer_idx, width, height, TextureUpload::Borrowed(bgra))
+    }
+
+    /// Upload an immutable, tightly packed file frame. The CPU fallback can
+    /// share its pixels. Recyclable live buffers must use the slice API.
+    pub fn try_upload_decoded_layer_texture(
+        &mut self,
+        layer_idx: usize,
+        width: u32,
+        height: u32,
+        bgra: &Arc<Vec<u8>>,
+    ) -> bool {
+        self.upload_layer(layer_idx, width, height, TextureUpload::Decoded(bgra))
+    }
+
+    fn upload_layer(
+        &mut self,
+        layer_idx: usize,
+        width: u32,
+        height: u32,
+        src: TextureUpload<'_>,
+    ) -> bool {
+        let limit = self.texture_limit();
+        let Some(slot) = self.cpu_layer_textures.get_mut(layer_idx) else {
+            return false;
+        };
+        // A freshly triggered transport may refer to the exact warm still
+        // already on this layer. Skip only the redundant queue write.
+        if self.layer_use_texture[layer_idx]
+            && src.resident(slot, width, height)
+            && self.gpu.as_ref().is_none_or(|gpu| {
+                let bound = &gpu.layer_textures[layer_idx];
+                (bound.width, bound.height) == (width, height)
+            })
+        {
+            return true;
         }
-        let expected_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        if bgra.len() < expected_len {
-            return;
-        }
-        let pixels = &bgra[..expected_len];
-        self.cpu_layer_textures[layer_idx] = Some((width, height, pixels.to_vec()));
+        let Some(pixels) = src.store(slot, width, height, limit) else {
+            self.clear_layer_texture(layer_idx);
+            return false;
+        };
         self.layer_use_texture[layer_idx] = true;
 
         if let Some(gpu) = self.gpu.as_mut() {
             let slot = &mut gpu.layer_textures[layer_idx];
             if slot.width != width || slot.height != height {
                 *slot = create_layer_texture(&gpu.device, &gpu.queue, layer_idx, width, height, pixels);
-                gpu.bind_group = build_stage_bind_group(
-                    &gpu.device,
-                    &gpu.bind_group_layout,
-                    &gpu.uniform_buffer,
-                    &gpu.layer_textures,
-                    &gpu.layer_sampler,
-                );
+                gpu.rebind_inputs();
             } else {
                 write_layer_texture_bytes(&gpu.queue, &slot.texture, width, height, pixels);
             }
         }
+        true
     }
 
     /// Releases `layer_idx` (`0..4`) uploaded media and resets its GPU texture to 1×1 black.
@@ -595,13 +818,7 @@ impl OffscreenStageRenderer {
             let slot = &mut gpu.layer_textures[layer_idx];
             if slot.width != 1 || slot.height != 1 {
                 *slot = create_layer_texture(&gpu.device, &gpu.queue, layer_idx, 1, 1, &default_px);
-                gpu.bind_group = build_stage_bind_group(
-                    &gpu.device,
-                    &gpu.bind_group_layout,
-                    &gpu.uniform_buffer,
-                    &gpu.layer_textures,
-                    &gpu.layer_sampler,
-                );
+                gpu.rebind_inputs();
             } else {
                 write_layer_texture_bytes(&gpu.queue, &slot.texture, 1, 1, &default_px);
             }
@@ -664,9 +881,22 @@ impl OffscreenStageRenderer {
     ) -> RenderedFrame {
         let w = width.max(1);
         let h = height.max(1);
+        // Reject unusable target geometry before resource creation or CPU
+        // fallback allocation. A sentinel is opaque black, never stale media.
+        if w.max(h) > self.texture_limit() || u64::from(w) * u64::from(h) > 8192 * 4320 {
+            return RenderedFrame { width: 1, height: 1, bgra: vec![0,0,0,255] };
+        }
 
         if let Some(gpu) = self.gpu.as_mut()
-            && let Some(frame) = Self::render_gpu(gpu, params, warp, use_texture, w, h)
+            && let Some(frame) = Self::render_gpu(
+                gpu,
+                params,
+                warp,
+                texture_sizes(&self.cpu_layer_textures, use_texture),
+                w,
+                h,
+                std::time::Duration::from_secs(3),
+            )
         {
             return frame;
         }
@@ -678,141 +908,86 @@ impl OffscreenStageRenderer {
         gpu: &mut GpuState,
         params: &StageCompositeParams,
         warp: &SliceWarpInput,
-        use_texture: [bool; 4],
+        sizes: [Option<[u32; 2]>; 4],
         width: u32,
         height: u32,
+        timeout: std::time::Duration,
     ) -> Option<RenderedFrame> {
-        let uniform_bytes = pack_uniforms(params, warp, use_texture, width, height);
+        Self::submit_gpu(
+            gpu,
+            params,
+            warp,
+            sizes,
+            width,
+            height,
+            readback::Kind::Primary,
+        )?
+        .finish(gpu, timeout)
+    }
+
+    fn submit_gpu(
+        gpu: &mut GpuState,
+        params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        sizes: [Option<[u32; 2]>; 4],
+        width: u32,
+        height: u32,
+        kind: readback::Kind,
+    ) -> Option<readback::Pending> {
+        let stride = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        if u64::from(stride) * u64::from(height) > gpu.device.limits().max_buffer_size {
+            return None;
+        }
+        let plan = plan::Plan::new(params);
+        gpu.reserve_target(
+            (width, height),
+            &plan,
+            warp.enabled,
+            kind == readback::Kind::Secondary,
+        );
+        let encoder = Self::encode_display(gpu, params, warp, sizes, [width, height], &plan, false)?;
+        let slot = gpu.targets.get_mut(&(width, height))?;
+        readback::Pending::submit(&gpu.device, &gpu.queue, encoder, slot, kind, &gpu.pages)
+    }
+
+    // The caller reserves the entire draw before encoding. Submit before another scene's
+    // uniform write; the outgoing and incoming scenes share one HDR scratch chain.
+    fn encode_display(
+        gpu: &mut GpuState,
+        params: &StageCompositeParams,
+        warp: &SliceWarpInput,
+        sizes: [Option<[u32; 2]>; 4],
+        [width, height]: [u32; 2],
+        plan: &plan::Plan,
+        incoming: bool,
+    ) -> Option<wgpu::CommandEncoder> {
+        let uniform_bytes = pack_uniforms(params, warp, sizes, width, height, plan);
         gpu.queue
             .write_buffer(&gpu.uniform_buffer, 0, &uniform_bytes);
 
-        let slot = gpu.targets.entry((width, height)).or_insert_with(|| {
-            let unpadded_bytes_per_row = width * 4;
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("voidcast-stage-target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let staging_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("voidcast-stage-readback"),
-                size: (padded_bytes_per_row as u64) * (height as u64),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            TargetSlot {
-                texture,
-                view,
-                staging_buffer,
-                padded_bytes_per_row,
-                unpadded_bytes_per_row,
-            }
-        });
-
+        let slot = gpu
+            .targets
+            .entry((width, height))
+            .or_insert_with(|| TargetSlot::new(&gpu.device, width, height, gpu.serial));
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("voidcast-stage-encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("voidcast-stage-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &slot.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&gpu.pipeline);
-            pass.set_bind_group(0, &gpu.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        gpu::Frame {
+            device: &gpu.device,
+            pipelines: &gpu.pipelines,
+            layout: &gpu.bind_group_layout,
+            uniform: &gpu.uniform_buffer,
+            sampler: &gpu.layer_sampler,
+            layers: &gpu.layer_textures,
+            original: &gpu.bind_group,
+            commands: &mut encoder,
         }
-
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &slot.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &slot.staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(slot.padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        gpu.queue.submit(core::iter::once(encoder.finish()));
-
-        let slice = slot.staging_buffer.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        let map_res = rx.recv().ok()?;
-        if map_res.is_err() {
-            return None;
-        }
-
-        let Ok(mapped) = slice.get_mapped_range() else {
-            slot.staging_buffer.unmap();
-            return None;
-        };
-        let expected_len = (slot.unpadded_bytes_per_row as usize) * (height as usize);
-        let mut bgra = Vec::with_capacity(expected_len);
-
-        if slot.padded_bytes_per_row == slot.unpadded_bytes_per_row {
-            // Fast path when width % 64 == 0: zero row padding, single contiguous slice copy.
-            bgra.extend_from_slice(&mapped[..expected_len]);
-        } else {
-            let src_stride = slot.padded_bytes_per_row as usize;
-            let dst_stride = slot.unpadded_bytes_per_row as usize;
-            for row in 0..height as usize {
-                let start = row * src_stride;
-                bgra.extend_from_slice(&mapped[start..start + dst_stride]);
-            }
-        }
-
-        drop(mapped);
-        slot.staging_buffer.unmap();
-
-        Some(RenderedFrame {
-            width,
-            height,
-            bgra,
-        })
+        .render(slot, plan, warp.enabled, incoming)?;
+        Some(encoder)
     }
 }
 
@@ -836,6 +1011,8 @@ fn write_layer_texture_bytes(
     height: u32,
     bgra: &[u8],
 ) {
+    #[cfg(test)]
+    upload::GPU_WRITES.with(|count| count.set(count.get() + 1));
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -895,7 +1072,7 @@ fn build_stage_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform_buffer: &wgpu::Buffer,
-    layer_textures: &[LayerTextureSlot; 4],
+    views: [&wgpu::TextureView; 4],
     layer_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -908,19 +1085,19 @@ fn build_stage_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&layer_textures[0].view),
+                resource: wgpu::BindingResource::TextureView(views[0]),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(&layer_textures[1].view),
+                resource: wgpu::BindingResource::TextureView(views[1]),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::TextureView(&layer_textures[2].view),
+                resource: wgpu::BindingResource::TextureView(views[2]),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: wgpu::BindingResource::TextureView(&layer_textures[3].view),
+                resource: wgpu::BindingResource::TextureView(views[3]),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
@@ -998,12 +1175,59 @@ fn push_vec4_u32(buf: &mut [u8], cursor: &mut usize, v: [u32; 4]) {
     }
 }
 
+type LayerPixels = (u32, u32, Arc<Vec<u8>>);
+type LayerMedia = [Option<LayerPixels>; 4];
+
+/// Private column sketch for the operator. This takes only small BGRA
+/// posters already in memory. It cannot attach to the renderer, the
+/// output warp, GPU targets or any decoder.
+pub fn render_storyboard(
+    params: &StageCompositeParams,
+    media: &LayerMedia,
+    [w, h]: [u32; 2],
+) -> Option<RenderedFrame> {
+    if w == 0 || h == 0 || w > 1024 || h > 1024 || w * h > 512 * 288 {
+        return None;
+    }
+    for (width, height, bytes) in media.iter().flatten() {
+        if *width == 0
+            || *height == 0
+            || *width > 2048
+            || *height > 2048
+            || width * height > 1024 * 1024
+            || bytes.len() != (width * height * 4) as usize
+        {
+            return None;
+        }
+    }
+    let image = cpu_fallback::render_composite_full(
+        params,
+        &SliceWarpInput::default(),
+        media,
+        std::array::from_fn(|i| media[i].is_some()),
+        w,
+        h,
+    );
+    (image.width == w && image.height == h && image.bgra.len() == (w * h * 4) as usize)
+        .then_some(image)
+}
+
+// Cue swaps both the uploaded texture and its CPU copy before rendering.
+// None selects a generator. An explicitly selected black placeholder has
+// no real source rectangle and must retain legacy full-stage coverage.
+fn texture_sizes(media: &LayerMedia, selected: [bool; 4]) -> [Option<[u32; 2]>; 4] {
+    std::array::from_fn(|i| {
+        selected[i].then(|| media[i].as_ref().map_or([0, 0], |(w, h, _)| [*w, *h]))
+    })
+}
+
 fn pack_uniforms(
     params: &StageCompositeParams,
     warp: &SliceWarpInput,
-    use_texture: [bool; 4],
+    sizes: [Option<[u32; 2]>; 4],
     width: u32,
     height: u32,
+    plan: &plan::Plan,
 ) -> [u8; UNIFORM_BUFFER_SIZE] {
     let mut out = [0u8; UNIFORM_BUFFER_SIZE];
     let mut c = 0usize;
@@ -1037,36 +1261,6 @@ fn pack_uniforms(
         &mut out,
         &mut c,
         [
-            if params.fx.chroma_enabled { 1.0 } else { 0.0 },
-            params.fx.chroma_sat,
-            if params.fx.rgb_shift_enabled { 1.0 } else { 0.0 },
-            params.fx.rgb_shift_px,
-        ],
-    );
-    push_vec4_f32(
-        &mut out,
-        &mut c,
-        [
-            if params.fx.vignette_enabled { 1.0 } else { 0.0 },
-            params.fx.vignette_radius,
-            if params.fx.strobe_enabled { 1.0 } else { 0.0 },
-            params.fx.strobe_rate,
-        ],
-    );
-    push_vec4_f32(
-        &mut out,
-        &mut c,
-        [
-            params.fx.kaleidoscope_segments,
-            if params.fx.mirror_x { 1.0 } else { 0.0 },
-            params.fx.bloom_intensity,
-            0.0,
-        ],
-    );
-    push_vec4_f32(
-        &mut out,
-        &mut c,
-        [
             width as f32,
             height as f32,
             1.0 / (width as f32),
@@ -1074,10 +1268,11 @@ fn pack_uniforms(
         ],
     );
 
+    let order = params.draw_order();
     for (idx, layer) in params.layers.iter().enumerate() {
         let active_mode = if !layer.active {
             0u32
-        } else if use_texture[idx] {
+        } else if sizes[idx].is_some() {
             2u32
         } else {
             1u32
@@ -1086,7 +1281,7 @@ fn pack_uniforms(
             &mut out,
             &mut c,
             [
-                active_mode,
+                active_mode + 2 * u32::from(!plan.sources[idx].is_empty()),
                 layer.shader as u32,
                 layer.blend as u32,
                 layer.bus as u32,
@@ -1102,11 +1297,20 @@ fn pack_uniforms(
             &mut c,
             [
                 layer.rotation_rad,
-                layer.playhead,
+                layer.shader_time(params.time_sec),
                 if layer.bypassed { 1.0 } else { 0.0 },
                 layer.variant_seed,
             ],
         );
+        let [sx, sy] = layer.media_uv_scale(sizes[idx], [width, height]);
+        // Only the final composite consumes the order table in the spare W
+        // lanes. Source passes and bind-group cache keys stay in physical order.
+        push_vec4_f32(
+            &mut out,
+            &mut c,
+            [sx, sy, layer.media_gain_delta(), order[idx] as f32],
+        );
+        push_vec4_f32(&mut out, &mut c, layer.shader_signal(params));
     }
 
     let h_inv = if warp.enabled {
@@ -1141,7 +1345,14 @@ fn pack_uniforms(
         ],
     );
 
-    debug_assert_eq!(c, UNIFORM_BUFFER_SIZE);
+    debug_assert_eq!(c, UNIFORM_HEADER_VECS * 16);
+    for op in &plan.ops[..plan.len] {
+        push_vec4_f32(
+            &mut out, &mut c,
+            [op.kind as u32 as f32, op.value, op.mix, op.blend as u32 as f32],
+        );
+    }
+    debug_assert!(c <= UNIFORM_BUFFER_SIZE);
     out
 }
 
@@ -1217,13 +1428,12 @@ pub(crate) mod cpu_fallback {
 
     #[inline]
     fn hash21(px: f32, py: f32) -> f32 {
-        let mut x = fract(px * 0.1031);
-        let mut y = fract(py * 0.1031);
-        let z = fract(px * 0.1031);
+        // stage_compositor.wgsl: fract((p3.x + p3.y) * dot(p3, p3.yzx + 33.33)).
+        let x = fract(px * 0.1031);
+        let y = fract(py * 0.1031);
+        let z = x;
         let d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
-        x += d;
-        y += d;
-        fract((x + y) * x)
+        fract((x + y) * d)
     }
 
     fn noise2(px: f32, py: f32) -> f32 {
@@ -1299,7 +1509,17 @@ pub(crate) mod cpu_fallback {
         [(uv[0] - 0.5) * aspect, uv[1] - 0.5]
     }
 
+    // Keep this phase basis in sync with stage_compositor.wgsl. The orbit
+    // traverses one loop in four seconds with unit tangential speed.
+    const LOOP_RATE: f32 = TAU * 0.25;
+    #[inline]
+    fn cycle_orbit(t: f32) -> [f32; 2] {
+        let (sn, cs) = (t * LOOP_RATE).sin_cos();
+        [sn / LOOP_RATE, (1.0 - cs) / LOOP_RATE]
+    }
+
     fn shader_audio_fft(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        let orb = cycle_orbit(ctx.t);
         let sv = seed_params(ctx.seed);
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p_raw = to_centered(uv, ctx.aspect);
@@ -1331,7 +1551,7 @@ pub(crate) mod cpu_fallback {
         col = add3(col, scale3(COL_TERRA, (-r * 130.0).exp() * (0.75 + beat_env * 0.55)));
 
         let tick_count = 96.0 + (sv[0] * 36.0).floor();
-        let spin_a = angle + ctx.t * (0.14 + 0.08 * sv[1]) + sv[2] * TAU;
+        let spin_a = angle + orb[0] * (0.14 + 0.08 * sv[1]) + sv[2] * TAU;
         let norm_a = fract((spin_a + PI) / TAU);
         let sector = (norm_a * tick_count).floor();
         let local_a = (fract(norm_a * tick_count) - 0.5).abs();
@@ -1339,9 +1559,9 @@ pub(crate) mod cpu_fallback {
         let tick_mask = 1.0 - smoothstep(ang_w * 0.55, ang_w * 1.45, local_a);
 
         let harm = 0.42
-            + 0.28 * (sector * (0.65 + 0.25 * sv[0]) + ctx.t * 3.4).sin()
-            + 0.20 * (sector * 1.9 - ctx.t * 2.3 + sv[1] * 4.0).cos()
-            + 0.14 * (sector * 4.1 + ctx.t * 5.2).sin();
+            + 0.28 * (sector * (0.65 + 0.25 * sv[0]) + ctx.t * (2.0 * LOOP_RATE)).sin()
+            + 0.20 * (sector * 1.9 - ctx.t * LOOP_RATE + sv[1] * 4.0).cos()
+            + 0.14 * (sector * 4.1 + ctx.t * (3.0 * LOOP_RATE)).sin();
         let tick_len = (0.042 + 0.155 * harm.clamp(0.05, 1.1)) * (0.62 + mids * 0.48 + highs * 0.28);
 
         let r_start = core_r + 0.032;
@@ -1361,8 +1581,8 @@ pub(crate) mod cpu_fallback {
         let accent = studio_accent(0.72 - sv[3] * 0.35);
         col = add3(col, scale3(accent, peak_tick * (0.95 + highs * 0.5)));
 
-        let arc_a = smoothstep(0.15, 0.35, (angle * 3.0 - ctx.t * 0.45 + sv[0] * TAU).sin());
-        let arc_b = smoothstep(-0.1, 0.2, (angle * 2.0 + ctx.t * 0.32 + sv[1] * TAU).cos());
+        let arc_a = smoothstep(0.15, 0.35, (angle * 3.0 - ctx.t * LOOP_RATE + sv[0] * TAU).sin());
+        let arc_b = smoothstep(-0.1, 0.2, (angle * 2.0 + ctx.t * LOOP_RATE + sv[1] * TAU).cos());
         let ring1 = (1.0 - smoothstep(0.0, px * 1.15, (r - 0.335).abs())) * (0.22 + 0.78 * arc_a);
         let ring2 = (1.0 - smoothstep(0.0, px * 1.05, (r - 0.388).abs())) * (0.25 + 0.75 * arc_b);
         let ring3 = 1.0 - smoothstep(0.0, px * 1.0, (r - 0.435).abs());
@@ -1401,6 +1621,7 @@ pub(crate) mod cpu_fallback {
     }
 
     fn shader_prism_beams(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        let orb = cycle_orbit(ctx.t);
         let sv = seed_params(ctx.seed);
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p = to_centered(uv, ctx.aspect);
@@ -1408,7 +1629,7 @@ pub(crate) mod cpu_fallback {
         let px = px_scale(ctx.res_y);
 
         let haze_scale = 3.2 + sv[2] * 1.4;
-        let haze = fbm2(p[0] * haze_scale + ctx.t * 0.22 + sv[0] * 5.0, p[1] * haze_scale - ctx.t * 0.14 + sv[1] * 3.0);
+        let haze = fbm2(p[0] * haze_scale + orb[0] * 0.22 + sv[0] * 5.0, p[1] * haze_scale - orb[1] * 0.16 + sv[1] * 3.0);
         let mut col = add3(
             COL_VOID,
             scale3(COL_SLATE, haze * 0.20 * smoothstep(-0.48, 0.48, p[1])),
@@ -1420,13 +1641,13 @@ pub(crate) mod cpu_fallback {
         }
 
         let global_tilt = (sv[0] - 0.5) * 0.34 * has_seed;
-        let fan_spread = (0.14 + 0.18 * sv[1]) * (0.85 + 0.15 * (ctx.t * 0.45).sin());
-        let sway = 0.08 * (ctx.t * 0.62 + sv[2] * TAU).sin();
+        let fan_spread = (0.14 + 0.18 * sv[1]) * (0.85 + 0.15 * (ctx.t * LOOP_RATE).sin());
+        let sway = 0.044 * (ctx.t * LOOP_RATE + 0.9 + sv[2] * TAU).sin();
         let base_ang = core::f32::consts::FRAC_PI_2 + global_tilt + sway;
 
         let b0 = light_curtain_shaft(p, [-0.56, -0.44], base_ang - fan_spread, 0.042, 0.95 + ctx.low * 0.25, haze);
         let b1 = light_curtain_shaft(p, [-0.28, -0.44], base_ang - fan_spread * 0.5, 0.036, 1.08 + ctx.mid * 0.20, haze);
-        let b2 = light_curtain_shaft(p, [0.0, -0.44], base_ang + 0.03 * (ctx.t * 0.8).cos(), 0.040, 1.18 + beat_env * 0.45, haze);
+        let b2 = light_curtain_shaft(p, [0.0, -0.44], base_ang + 0.03 * (ctx.t * LOOP_RATE).cos(), 0.040, 1.18 + beat_env * 0.45, haze);
         let b3 = light_curtain_shaft(p, [0.28, -0.44], base_ang + fan_spread * 0.5, 0.036, 1.08 + ctx.mid * 0.20, haze);
         let b4 = light_curtain_shaft(p, [0.56, -0.44], base_ang + fan_spread, 0.042, 0.95 + ctx.high * 0.25, haze);
         let b5 = light_curtain_shaft(p, [-0.76, -0.44], base_ang - fan_spread * 1.35, 0.085, 0.55 + ctx.low * 0.20, haze);
@@ -1455,23 +1676,27 @@ pub(crate) mod cpu_fallback {
         col = add3(col, scale3(mix3(COL_ICE_BLUE, COL_WHITE, 0.65), flare * (0.60 + 0.35 * beat_env)));
 
         let floor_line = (-(p[1] - 0.39).abs() * 46.0).exp() * (0.18 + 0.35 * haze);
-        col = add3(col, scale3(mix3(COL_STEEL, warm_col, 0.35 + 0.35 * (p[0] * 2.5 + ctx.t * 0.6).sin()), floor_line));
+        col = add3(col, scale3(mix3(COL_STEEL, warm_col, 0.35 + 0.35 * (p[0] * 2.5 + ctx.t * LOOP_RATE).sin()), floor_line));
         max3_zero(col)
     }
 
     fn data_wave_trace(uv: [f32; 2], ctx: &ShaderCtx, sv: [f32; 4], has_seed: f32) -> [f32; 2] {
         let beat_env = (1.0 - fract(ctx.beat)).max(0.0).powf(3.0);
         let band = (uv[1] * (36.0 + 18.0 * sv[0])).floor();
-        let rnd = hash21(band, (ctx.t * 9.0 + sv[1] * 13.0).floor());
-        let disp = if rnd > 0.90 { (rnd - 0.5) * 0.055 * (0.35 + beat_env) } else { 0.0 };
+        // Repeat the 36 glitch cells without snapping the displacement on a boundary.
+        let tick = ctx.t * 9.0 + sv[1] * 13.0;
+        let cell = (tick + 0.5).floor();
+        let rnd = hash21(band, cell - 36.0 * (cell / 36.0).floor());
+        let gate = 1.0 - smoothstep(0.22, 0.5, (tick - cell).abs());
+        let disp = if rnd > 0.90 { gate * (rnd - 0.5) * 0.055 * (0.35 + beat_env) } else { 0.0 };
         let x = uv[0] + disp;
         let y = uv[1] - 0.5 - (sv[2] - 0.5) * 0.12 * has_seed;
 
         let f1 = 9.5 + sv[0] * 5.0 * has_seed;
         let f2 = 21.0 + sv[1] * 7.0 * has_seed;
-        let w_main = 0.13 * (x * f1 + ctx.t * 2.7 + (x * 3.8 - ctx.t * 1.5).sin() * 1.15).sin() * (0.65 + ctx.low * 0.55);
-        let w_sub1 = 0.075 * (x * f2 - ctx.t * 4.1 + (x * 8.5 + ctx.t * 1.9).cos() * 0.85).sin() * (0.50 + ctx.mid * 0.55);
-        let w_sub2 = 0.035 * (x * 35.0 + ctx.t * 5.2 + sv[2] * 6.0).cos();
+        let w_main = 0.13 * (x * f1 + ctx.t * (2.0 * LOOP_RATE) + (x * 3.8 - ctx.t * LOOP_RATE).sin() * 1.15).sin() * (0.65 + ctx.low * 0.55);
+        let w_sub1 = 0.075 * (x * f2 - ctx.t * (3.0 * LOOP_RATE) + (x * 8.5 + ctx.t * LOOP_RATE).cos() * 0.85).sin() * (0.50 + ctx.mid * 0.55);
+        let w_sub2 = 0.035 * (x * 35.0 + ctx.t * (3.0 * LOOP_RATE) + sv[2] * 6.0).cos();
 
         let d1 = (y - w_main).abs();
         let d2 = (y - (w_main * 0.55 + w_sub1)).abs();
@@ -1528,8 +1753,8 @@ pub(crate) mod cpu_fallback {
             col = add3(col, scale3(COL_STEEL, ring * if i == 2 || i == 4 { 0.46 } else { 0.24 }));
         }
 
-        let arc1_mask = if ((angle + ctx.t * 0.55 + sv[0] * TAU) * 3.0).sin() >= 0.18 { 1.0 } else { 0.0 };
-        let arc2_mask = if ((angle - ctx.t * 0.40 + sv[1] * TAU) * 4.0).cos() >= 0.26 { 1.0 } else { 0.0 };
+        let arc1_mask = if ((angle + ctx.t * (LOOP_RATE / 3.0) + sv[0] * TAU) * 3.0).sin() >= 0.18 { 1.0 } else { 0.0 };
+        let arc2_mask = if ((angle - ctx.t * (LOOP_RATE / 4.0) + sv[1] * TAU) * 4.0).cos() >= 0.26 { 1.0 } else { 0.0 };
         let arc1 = (1.0 - smoothstep(0.0, px * 1.9, (r - 0.225).abs())) * arc1_mask;
         let arc2 = (1.0 - smoothstep(0.0, px * 1.6, (r - 0.315).abs())) * arc2_mask;
         col = add3(col, scale3(COL_ICE_BLUE, arc1 * (0.68 + ctx.mid * 0.35)));
@@ -1548,11 +1773,13 @@ pub(crate) mod cpu_fallback {
         let ch_y = (1.0 - smoothstep(0.0, px * 0.95, p[1].abs())) * ch_mask;
         col = add3(col, scale3(COL_STEEL, (ch_x + ch_y) * 0.24));
 
-        let sweep = fract(ctx.t * 0.38 + sv[2]) * TAU - PI;
+        let sweep = fract(ctx.t * 0.5 + sv[2]) * TAU - PI;
         let delta = fract((sweep - angle) / TAU);
         let inside = 1.0 - smoothstep(0.445, 0.455, r);
-        let trail = (1.0 - delta).max(0.0).powf(8.0) * inside;
-        let leading = (-delta * 150.0).exp() * inside;
+        // Soften the leading edge across the angular wrap, including the center row.
+        let edge = smoothstep(0.998, 1.0, delta);
+        let trail = (1.0 - delta).max(0.0).powf(8.0).max(edge) * inside;
+        let leading = (-delta * 150.0).exp().max(edge) * inside;
         col = add3(col, scale3(COL_STEEL, trail * (0.58 + ctx.mid * 0.38)));
         col = add3(col, scale3(COL_PLATINUM, leading * 1.15));
 
@@ -1645,7 +1872,7 @@ pub(crate) mod cpu_fallback {
         let overlay = (circle_outer * 0.75 + circle_inner * 0.45 + (cross_h + cross_v) * 0.55 + box_90 * 0.45 + box_80 * 0.28).clamp(0.0, 1.0);
         col = mix3(col, COL_PLATINUM, overlay * 0.72);
 
-        let pulse = 0.45 + 0.55 * (ctx.t * 4.0 + sv[2] * TAU).sin();
+        let pulse = 0.45 + 0.55 * (ctx.t * (3.0 * LOOP_RATE) + sv[2] * TAU).sin();
         let dot_mask = 1.0 - smoothstep(0.008, 0.014, r);
         max3_zero(mix3(col, mix3(COL_TERRA, COL_PLATINUM, pulse), dot_mask))
     }
@@ -1675,7 +1902,8 @@ pub(crate) mod cpu_fallback {
 
         let depth = (uv[1] - horizon).max(0.005);
         let gx = (p[0] / depth) * (0.52 + 0.16 * sv[2] * has_seed) + (sv[0] - 0.5) * 0.6 * has_seed;
-        let gz = (0.36 / depth) + ctx.t * 1.35;
+        // Advance exactly six grid cells and one chase wavelength per loop.
+        let gz = (0.36 / depth) + ctx.t * 1.5;
 
         let fx_maj = (fract(gx) - 0.5).abs();
         let fz_maj = (fract(gz) - 0.5).abs();
@@ -1691,7 +1919,7 @@ pub(crate) mod cpu_fallback {
         col = add3(col, scale3(COL_SLATE, min_grid * fog * 0.65));
         let wire_col = mix3(COL_STEEL, COL_ICE_BLUE, (0.30 + ctx.mid * 0.45).clamp(0.0, 1.0));
         col = add3(col, scale3(wire_col, maj_grid * fog * (0.78 + 0.30 * beat_env)));
-        let wave_z = (-(fract(gz * 0.16 - ctx.beat * 0.5) - 0.5).abs() * 18.0).exp();
+        let wave_z = (-(fract(gz / 6.0 - ctx.beat * 0.5) - 0.5).abs() * 18.0).exp();
         col = add3(col, scale3(accent, maj_grid * wave_z * fog * (0.70 + ctx.low * 0.45)));
         col = add3(col, scale3(COL_PLATINUM, (-fx_maj.hypot(fz_maj) * 24.0).exp() * fog * (0.28 + ctx.high * 0.45 + beat_env * 0.35)));
         col = add3(col, scale3(COL_ICE_BLUE, (-depth * 120.0).exp() * 0.55));
@@ -1707,11 +1935,11 @@ pub(crate) mod cpu_fallback {
         out_len + qx.max(qy.max(qz)).min(0.0)
     }
 
-    fn map_monolith(q_in: [f32; 3], t: f32, beat_env: f32, low: f32, sv: [f32; 4], has_seed: f32) -> [f32; 2] {
-        let qy_shift = q_in[1] - (t * 0.72 + sv[0] * 2.0).sin() * 0.045;
+    fn map_monolith(q_in: [f32; 3], pose: [f32; 4], beat_env: f32, low: f32, sv: [f32; 4], has_seed: f32) -> [f32; 2] {
+        let qy_shift = q_in[1] - pose[0];
         let base_yaw = (sv[0] - 0.5) * 1.35 * has_seed;
-        let [qx, qz] = rot2([q_in[0], q_in[2]], t * 0.22 + base_yaw);
-        let tilt = (sv[1] - 0.5) * 0.22 * has_seed + 0.06 * (t * 0.45).sin();
+        let [qx, qz] = rot2([q_in[0], q_in[2]], pose[1] + base_yaw);
+        let tilt = (sv[1] - 0.5) * 0.22 * has_seed + pose[2];
         let [rx, ry] = rot2([qx, qy_shift], tilt);
         let q = [rx, ry, qz];
 
@@ -1721,7 +1949,7 @@ pub(crate) mod cpu_fallback {
         let d_main = d_body.max(-d_slot);
 
         let fin_x = 0.54 + 0.08 * sv[2] * has_seed;
-        let fin_y = 0.14 * (t * 0.65 + sv[1] * 3.0).sin();
+        let fin_y = pose[3];
         let d_fin_r = sd_box3([q[0] - fin_x, q[1] - fin_y, q[2] + 0.06], [0.065, 0.48, 0.11]) - 0.010;
         let d_fin_l = sd_box3([q[0] + fin_x, q[1] + fin_y * 0.7, q[2] - 0.08], [0.055, 0.34, 0.09]) - 0.010;
         let d_total = d_main.min(d_fin_r.min(d_fin_l));
@@ -1734,6 +1962,13 @@ pub(crate) mod cpu_fallback {
 
     fn shader_obsidian_monolith(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
         let sv = seed_params(ctx.seed);
+        let orb = cycle_orbit(ctx.t);
+        let pose = [
+            0.032 * (ctx.t * LOOP_RATE + sv[0] * 2.0).sin(),
+            0.30 * orb[0] + 0.14 * orb[1],
+            0.055 * orb[1],
+            0.09 * (ctx.t * LOOP_RATE + sv[1] * 3.0 + 0.55).sin(),
+        ];
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p = to_centered(uv, ctx.aspect);
         let beat_env = (1.0 - fract(ctx.beat)).max(0.0).powf(2.4);
@@ -1767,7 +2002,7 @@ pub(crate) mod cpu_fallback {
                 break;
             }
             let pos = [ro[0] + rd[0] * t_ray, ro[1] + rd[1] * t_ray, ro[2] + rd[2] * t_ray];
-            let res = map_monolith(pos, ctx.t, beat_env, ctx.low, sv, has_seed);
+            let res = map_monolith(pos, pose, beat_env, ctx.low, sv, has_seed);
             min_d = min_d.min(res[0]);
             if res[0] < 0.004 {
                 hit = true;
@@ -1780,12 +2015,12 @@ pub(crate) mod cpu_fallback {
         if hit {
             let hp = [ro[0] + rd[0] * t_ray, ro[1] + rd[1] * t_ray, ro[2] + rd[2] * t_ray];
             let e = 0.004;
-            let dx = map_monolith([hp[0] + e, hp[1], hp[2]], ctx.t, beat_env, ctx.low, sv, has_seed)[0]
-                - map_monolith([hp[0] - e, hp[1], hp[2]], ctx.t, beat_env, ctx.low, sv, has_seed)[0];
-            let dy = map_monolith([hp[0], hp[1] + e, hp[2]], ctx.t, beat_env, ctx.low, sv, has_seed)[0]
-                - map_monolith([hp[0], hp[1] - e, hp[2]], ctx.t, beat_env, ctx.low, sv, has_seed)[0];
-            let dz = map_monolith([hp[0], hp[1], hp[2] + e], ctx.t, beat_env, ctx.low, sv, has_seed)[0]
-                - map_monolith([hp[0], hp[1], hp[2] - e], ctx.t, beat_env, ctx.low, sv, has_seed)[0];
+            let dx = map_monolith([hp[0] + e, hp[1], hp[2]], pose, beat_env, ctx.low, sv, has_seed)[0]
+                - map_monolith([hp[0] - e, hp[1], hp[2]], pose, beat_env, ctx.low, sv, has_seed)[0];
+            let dy = map_monolith([hp[0], hp[1] + e, hp[2]], pose, beat_env, ctx.low, sv, has_seed)[0]
+                - map_monolith([hp[0], hp[1] - e, hp[2]], pose, beat_env, ctx.low, sv, has_seed)[0];
+            let dz = map_monolith([hp[0], hp[1], hp[2] + e], pose, beat_env, ctx.low, sv, has_seed)[0]
+                - map_monolith([hp[0], hp[1], hp[2] - e], pose, beat_env, ctx.low, sv, has_seed)[0];
             let nl = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-5);
             let n = [dx / nl, dy / nl, dz / nl];
             let ndotv = (-n[0] * rd[0] - n[1] * rd[1] - n[2] * rd[2]).max(0.0);
@@ -1803,25 +2038,25 @@ pub(crate) mod cpu_fallback {
                 let refl_blade = (-(fx - (sv[0] - 0.5) * 0.35 * has_seed).abs() * 2.2).exp() * (-fz.abs() * 0.55).exp();
                 let floor_fresnel = (1.0 - rd[1].abs()).max(0.0).powf(3.0);
                 col = add3(col, scale3(COL_SLATE, floor_fresnel * fog * 0.45));
-                col = add3(col, scale3(mix3(COL_STEEL, COL_TERRA, 0.38 + 0.25 * (fx * 1.8 + ctx.t * 0.4).sin()), refl_blade * fog * (0.42 + beat_env * 0.28)));
+                col = add3(col, scale3(mix3(COL_STEEL, COL_TERRA, 0.38 + 0.25 * (fx * 1.8 + orb[0] * 0.4).sin()), refl_blade * fog * (0.42 + beat_env * 0.28)));
             }
             col = add3(col, scale3(mix3(COL_ICE_BLUE, COL_TERRA, 0.35), (-min_d * 32.0).exp() * (0.20 + beat_env * 0.16)));
         }
         max3_zero(col)
     }
 
-    fn liquid_height(p_in: [f32; 2], t: f32, low: f32, sv: [f32; 4], has_seed: f32) -> f32 {
+    fn liquid_height(p_in: [f32; 2], orb: [f32; 2], low: f32, sv: [f32; 4], has_seed: f32) -> f32 {
         let p = rot2(p_in, (sv[0] - 0.5) * 2.1 * has_seed);
         let freq = 2.15 + 0.75 * sv[1] * has_seed;
-        let wx = (p[1] * 2.6 + t * 0.42 + sv[2] * 3.1).sin() * 0.48
-            + (fbm2(p[0] * 1.35 + t * 0.13, p[1] * 1.35 - t * 0.09) - 0.5) * 0.62;
-        let wy = (p[0] * 2.4 - t * 0.36 + sv[3] * 2.7).cos() * 0.48
-            + (fbm2(p[0] * 1.35 + 3.7 - t * 0.10, p[1] * 1.35 - 2.1 + t * 0.14) - 0.5) * 0.62;
+        let wx = (p[1] * 2.6 + orb[0] * 0.42 + sv[2] * 3.1).sin() * 0.48
+            + (fbm2(p[0] * 1.35 + orb[0] * 0.13, p[1] * 1.35 - orb[1] * 0.09) - 0.5) * 0.62;
+        let wy = (p[0] * 2.4 - orb[1] * 0.36 + sv[3] * 2.7).cos() * 0.48
+            + (fbm2(p[0] * 1.35 + 3.7 - orb[1] * 0.10, p[1] * 1.35 - 2.1 + orb[0] * 0.14) - 0.5) * 0.62;
         let qx = p[0] * freq + wx * (0.95 + low * 0.25);
         let qy = p[1] * freq + wy * (0.95 + low * 0.25);
-        let swell1 = (qx * 2.1 + (qy * 1.7 + t * 0.32).cos() * 1.35).sin();
-        let swell2 = (qy * 2.3 - (qx * 1.5 - t * 0.26).sin() * 1.20).cos();
-        let swell3 = (fbm2(qx * 1.10 + t * 0.12, qy * 1.10 + t * 0.08) - 0.5) * 1.45;
+        let swell1 = (qx * 2.1 + (qy * 1.7 + orb[1] * 0.32).cos() * 1.35).sin();
+        let swell2 = (qy * 2.3 - (qx * 1.5 - orb[0] * 0.26).sin() * 1.20).cos();
+        let swell3 = (fbm2(qx * 1.10 + orb[0] * 0.12, qy * 1.10 + orb[1] * 0.08) - 0.5) * 1.45;
         0.48 * swell1 + 0.38 * swell2 + 0.46 * swell3
     }
 
@@ -1837,15 +2072,16 @@ pub(crate) mod cpu_fallback {
     }
 
     fn shader_liquid_chrome(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        let orb = cycle_orbit(ctx.t);
         let sv = seed_params(ctx.seed);
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p = to_centered(uv, ctx.aspect);
         let beat_env = (1.0 - fract(ctx.beat)).max(0.0).powf(2.4);
         let eps = 0.011;
 
-        let h0 = liquid_height(p, ctx.t, ctx.low, sv, has_seed);
-        let hx = liquid_height([p[0] + eps, p[1]], ctx.t, ctx.low, sv, has_seed);
-        let hy = liquid_height([p[0], p[1] + eps], ctx.t, ctx.low, sv, has_seed);
+        let h0 = liquid_height(p, orb, ctx.low, sv, has_seed);
+        let hx = liquid_height([p[0] + eps, p[1]], orb, ctx.low, sv, has_seed);
+        let hy = liquid_height([p[0], p[1] + eps], orb, ctx.low, sv, has_seed);
         let gx = (h0 - hx) / eps;
         let gy = (h0 - hy) / eps;
         let n = norm3([gx * 0.56, -gy * 0.56, 1.0]);
@@ -1893,14 +2129,16 @@ pub(crate) mod cpu_fallback {
     }
 
     fn shader_hyper_tunnel(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        // Ten units of travel = six ribs, two chase wavelengths. Twist stays camera-relative.
+        let twist_offset = 0.10 * (1.0 - (ctx.t * LOOP_RATE).cos());
         let sv = seed_params(ctx.seed);
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p = to_centered(uv, ctx.aspect);
         let beat_env = (1.0 - fract(ctx.beat)).max(0.0).powf(2.5);
 
-        let cam_sway = [0.055 * (ctx.t * 0.55 + sv[0] * 2.0).sin(), 0.045 * (ctx.t * 0.45 + sv[1] * 2.0).cos()];
-        let ro = [cam_sway[0], cam_sway[1], ctx.t * 2.35];
-        let roll = (sv[2] - 0.5) * 0.65 * has_seed + 0.12 * (ctx.t * 0.32).sin();
+        let cam_sway = [0.055 * (ctx.t * LOOP_RATE + sv[0] * 2.0).sin(), 0.045 * (ctx.t * LOOP_RATE + sv[1] * 2.0).cos()];
+        let ro = [cam_sway[0], cam_sway[1], ctx.t * 2.5];
+        let roll = (sv[2] - 0.5) * 0.65 * has_seed + 0.12 * (ctx.t * LOOP_RATE).sin();
         let [rx, ry] = rot2([p[0], -p[1]], roll);
         let rl = (rx * rx + ry * ry + 1.32 * 1.32).sqrt();
         let rd = [rx / rl, ry / rl, 1.32 / rl];
@@ -1916,19 +2154,19 @@ pub(crate) mod cpu_fallback {
             let px = ro[0] + rd[0] * t_ray;
             let py = ro[1] + rd[1] * t_ray;
             let pz = ro[2] + rd[2] * t_ray;
-            let twist = rot2([px - cam_sway[0] * 0.5, py - cam_sway[1] * 0.5], pz * twist_rate + 0.18 * (ctx.t * 0.3).sin());
+            let twist = rot2([px - cam_sway[0] * 0.5, py - cam_sway[1] * 0.5], rd[2] * t_ray * twist_rate + twist_offset);
             let ax = twist[0].abs();
             let ay = twist[1].abs() * corr_aspect;
             let oct_r = ax.max(ay).max(0.707_106_77 * (ax + ay));
-            let z_cell = fract(pz * 0.62) - 0.5;
+            let z_cell = fract(pz * 0.60) - 0.5;
             let rib_indent = 0.085 * (-z_cell.abs() * 18.0).exp();
-            let d_wall = (0.90 - rib_indent - 0.025 * ctx.low * (pz * 1.4).sin()) - oct_r;
+            let d_wall = (0.90 - rib_indent - 0.025 * ctx.low * (pz * (TAU / 5.0)).sin()) - oct_r;
             min_rib = min_rib.min(d_wall.abs() + z_cell.abs() * 0.38);
 
             if d_wall < 0.01 || t_ray > 10.5 {
                 let z_fog = (-t_ray * 0.26).exp();
                 let led = (-z_cell.abs() * 52.0).exp();
-                let chase = (-(fract(pz * 0.16 - ctx.beat * 0.5) - 0.5).abs() * 22.0).exp();
+                let chase = (-(fract(pz * 0.2 - ctx.beat * 0.5) - 0.5).abs() * 22.0).exp();
                 let corner_line = (-(ax - ay).abs() * 32.0).exp();
                 let panel_shade = 0.45 + 0.35 * (-z_cell.abs() * 6.0).exp();
                 let strip_tint = mix3(COL_PLATINUM, COL_ICE_BLUE, 0.35);
@@ -1950,6 +2188,7 @@ pub(crate) mod cpu_fallback {
     }
 
     fn shader_laser_lattice(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        let orb = cycle_orbit(ctx.t);
         let sv = seed_params(ctx.seed);
         let has_seed = if ctx.seed.abs() >= 1e-4 { 1.0 } else { 0.0 };
         let p = to_centered(uv, ctx.aspect);
@@ -1966,7 +2205,7 @@ pub(crate) mod cpu_fallback {
             let z_plane = 1.15 + fi * 0.48;
             let hx = (rd[0] / rd[2]) * z_plane;
             let hy = (rd[1] / rd[2]) * z_plane;
-            let spin = ctx.t * (0.22 + 0.04 * fi) * if i & 1 == 0 { 1.0 } else { -1.0 } + sv[2] * 1.4 * fi * has_seed;
+            let spin = (orb[0] * (0.22 + 0.04 * fi) + orb[1] * (0.055 * fi - 0.11)) * if i & 1 == 0 { 1.0 } else { -1.0 } + sv[2] * 1.4 * fi * has_seed;
             let rp = rot2([hx, hy], spin);
             let scale = 2.1 + 0.35 * sv[1] * has_seed + 0.18 * ctx.low;
             let gx = (fract(rp[0] * scale) - 0.5).abs();
@@ -1984,20 +2223,21 @@ pub(crate) mod cpu_fallback {
     }
 
     fn caustic_filaments(p_in: [f32; 2], t: f32, low: f32, sv: [f32; 4], has_seed: f32) -> [f32; 2] {
+        let orb = cycle_orbit(t);
         let p_rot = rot2(p_in, (sv[0] - 0.5) * 2.2 * has_seed);
         let scale = 2.6 + 0.65 * sv[1] * has_seed;
         let mut px = p_rot[0] * scale + 0.7 + sv[2] * 2.4;
         let mut py = p_rot[1] * scale - 0.5 + sv[3] * 1.8;
         for i in 0..2 {
             let fi = i as f32;
-            let ti = t * (0.42 - 0.11 * fi);
+            let ti = orb[0] * (0.42 - 0.11 * fi) + orb[1] * 0.14 * fi;
             let nx = px + ((ti - py * 1.15).cos() + (ti * 0.7 + px * 0.95).sin()) * (0.42 + 0.06 * low);
             let ny = py + ((ti - px * 1.15).sin() + (ti * 0.7 - py * 0.95).cos()) * (0.42 + 0.06 * low);
             px = nx;
             py = ny;
         }
-        let w1 = ((px * 1.35 + t * 0.35).sin() + (py * 1.35 - t * 0.28).cos()).abs();
-        let w2 = (((px - py) * 0.95 - t * 0.24).sin() - ((px + py) * 0.95 + t * 0.21).cos()).abs();
+        let w1 = ((px * 1.35 + orb[0] * 0.35).sin() + (py * 1.35 - orb[1] * 0.28).cos()).abs();
+        let w2 = (((px - py) * 0.95 - orb[1] * 0.24).sin() - ((px + py) * 0.95 + orb[0] * 0.21).cos()).abs();
         let fil1 = (-w1 * 18.0).exp();
         let fil2 = (-w2 * 22.0).exp();
         [fil1.max(fil2 * 0.82), fil1 * fil2]
@@ -2031,14 +2271,15 @@ pub(crate) mod cpu_fallback {
 
     fn map_ribbon(q_in: [f32; 3], t: f32, low: f32, mid: f32, sv: [f32; 4], has_seed: f32) -> f32 {
         let base_yaw = (sv[0] - 0.5) * 2.2 * has_seed;
-        let [qx, qz] = rot2([q_in[0], q_in[2]], t * 0.36 + base_yaw);
+        let [qx, qz] = rot2([q_in[0], q_in[2]], 0.22 * (t * LOOP_RATE).sin() + base_yaw);
         let qy = q_in[1];
         let ang = qz.atan2(if qx.abs() < 1e-6 && qz.abs() < 1e-6 { 1e-6 } else { qx });
         let lobe_f = 2.0 + (sv[2] * 2.0).floor() * has_seed;
-        let major_r = 0.62 + 0.065 * (ang * lobe_f + t * 0.95).sin() * (0.7 + low * 0.45);
-        let wave_y = 0.18 * (ang * 3.0 - t * 1.15 + sv[1] * 2.5).sin() * (0.75 + mid * 0.40);
-        let twist_rate = 2.5 + (sv[1] - 0.5) * 1.5 * has_seed;
-        let twisted = rot2([qx.hypot(qz) - major_r, qy - wave_y], ang * twist_rate + t * 0.85);
+        let major_r = 0.62 + 0.065 * (ang * lobe_f + t * LOOP_RATE).sin() * (0.7 + low * 0.45);
+        let wave_y = 0.18 * (ang * 3.0 - t * LOOP_RATE + sv[1] * 2.5).sin() * (0.75 + mid * 0.40);
+        // The rectangular cross-section repeats after a half-turn, including at atan2's seam.
+        let twist_rate = 2.0 + 0.5 * (sv[1] * 3.0).floor() * has_seed + 0.5 * (1.0 - has_seed);
+        let twisted = rot2([qx.hypot(qz) - major_r, qy - wave_y], ang * twist_rate + t * (0.5 * LOOP_RATE));
         let dx = twisted[0].abs() - 0.132;
         let dy = twisted[1].abs() - 0.020;
         (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 0.008) * 0.68
@@ -2095,7 +2336,73 @@ pub(crate) mod cpu_fallback {
         max3_zero(scale3(col, 1.0 - smoothstep(0.5, 1.08, p[0].hypot(p[1])) * 0.45))
     }
 
+    /// Straight-alpha generator, mirrored in stage_compositor.wgsl::beat_dot.
+    fn beat_dot(uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 4] {
+        let phase = ctx.beat.abs().clamp(0., 1.);
+        let pulse = ctx.low.clamp(0., 1.);
+        let mood = ctx.high.clamp(0., 1.);
+        let radius = ctx.aspect.min(1.) * (0.105 + 0.084 * pulse);
+        let f = ((phase - 0.11) / 0.75).clamp(0., 1.);
+        let arc = 4. * f * (1. - f);
+        let drive = smoothstep(0.044, 0.59, pulse);
+        let jump = if ctx.beat > 0. { drive } else { 0. };
+        let flight = arc * arc;
+        let load = 1. - smoothstep(0., 0.092, (phase - 0.095).abs());
+        let land = 1. - smoothstep(0., 0.092, (phase - 0.90).abs());
+        let spring = jump
+            * (0.47 * flight * (1. - flight) - 0.16 * load - 0.12 * land);
+        let squash = 1. + spring;
+        let lift_y = ctx.aspect.min(1.) * 0.15 * flight * jump + radius * spring.min(0.);
+        let [x, y] = to_centered(uv, ctx.aspect);
+        let (x, y) = (x * squash / radius, (y + lift_y) / (squash * radius));
+        let distance = (x * x + y * y).sqrt();
+        if distance >= 1.64 {
+            return [0.; 4];
+        }
+        let (nx, ny) = (x / distance.max(0.0001), y / distance.max(0.0001));
+        let pair = [nx * nx - ny * ny, 2. * nx * ny];
+        let quad = [pair[0] * pair[0] - pair[1] * pair[1], 2. * pair[0] * pair[1]];
+        let six = quad[0] * pair[0] - quad[1] * pair[1];
+        let wave = quad[1] + (six - quad[1]) * (0.22 + 0.65 * flight);
+        let ripple = drive * (0.043 + 0.049 * flight) * wave;
+        let r = distance / (1. + ripple * smoothstep(0.63, 0.97, distance));
+        if r >= 1.48 {
+            return [0.; 4];
+        }
+        let edge = (0.85 / (ctx.res_y * radius)).max(0.004);
+        let disc = 1. - smoothstep(1. - edge, 1. + edge, r);
+        let halo = 1. - smoothstep(0.97, 1.48, r);
+        let alpha = disc + (1. - disc) * (0.10 + 0.14 * pulse) * halo * halo;
+        let lift = 1. - smoothstep(0., 1.18, (x + 0.24).hypot(y + 0.31));
+        let accent = mix3([0.08, 0.58, 0.92], [0.04, 0.88, 0.78], mood);
+        let tint = mix3(accent, [0.55, 0.31, 0.96], fract(ctx.seed * 0.31));
+        let body = mix3(tint, [0.76, 1., 0.96], lift * lift);
+        let rim = 1. - smoothstep(0., 0.10, (r - 0.93).abs());
+        let color = mix3(body, [0.68, 0.98, 1.], 0.58 * rim);
+        let mut lit = scale3(color, 0.68 + 0.32 * pulse);
+        if r < 0.78 {
+            let wow = smoothstep(0.69, 0.88, mood);
+            let joy = smoothstep(0.13, 0.52, mood) * (1. - wow);
+            let closed = joy.max(ctx.mid.clamp(0., 1.));
+            let x = x + 0.044 * (mood - 0.45);
+            let y = y + 0.042 * flight * jump;
+            let ex = x.abs() - 0.325;
+            let ey = y + 0.135 - joy * (6.2 * ex * ex - 0.047);
+            let dx = (ex.abs() - 0.112 * closed).max(0.);
+            let dy = (ey.abs() - (0.09 + 0.065 * wow) * (1. - closed)).max(0.);
+            let eye = dx.hypot(dy) - 0.082;
+            let span = 0.13 + 0.115 * joy;
+            let arc = 0.29 + 0.082 * joy - 1.82 * x * x;
+            let smile = (x.abs() - span).max(0.).hypot(y - arc) - 0.047;
+            let gasp = x.hypot((y - 0.33) * 0.82) - (0.108 + 0.027 * pulse);
+            let ink = 1. - smoothstep(-edge, edge, eye.min(smile + (gasp - smile) * wow));
+            lit = mix3(lit, [0.018, 0.045, 0.105], ink);
+        }
+        [lit[0], lit[1], lit[2], alpha]
+    }
+
     fn eval_shader(shader: StarterShader, uv: [f32; 2], ctx: &ShaderCtx) -> [f32; 3] {
+        let ctx = &ShaderCtx { t: fract(ctx.t * 0.25) * 4.0, ..*ctx };
         match shader {
             StarterShader::AudioFft => shader_audio_fft(uv, ctx),
             StarterShader::PrismBeams => shader_prism_beams(uv, ctx),
@@ -2109,6 +2416,46 @@ pub(crate) mod cpu_fallback {
             StarterShader::LaserLattice => shader_laser_lattice(uv, ctx),
             StarterShader::CausticGlass => shader_caustic_glass(uv, ctx),
             StarterShader::KineticRibbon => shader_kinetic_ribbon(uv, ctx),
+            StarterShader::BeatDot => {
+                let [r, g, b, a] = beat_dot(uv, &ShaderCtx { beat: 0., mid: 0., ..*ctx });
+                scale3([r, g, b], a)
+            }
+        }
+    }
+
+    #[test]
+    fn starter_shaders_close_without_a_visible_cut() {
+        // Keep external audio fixed. A modulo clock alone passes the exact-end
+        // check even if the image jumps, so also sample just before the wrap.
+        for shader in StarterShader::ALL {
+            for seed in [0.0, 0.522] {
+                let ctx = ShaderCtx {
+                    t: 0.0,
+                    aspect: 16.0 / 9.0,
+                    res_y: 540.0,
+                    beat: 0.36,
+                    low: 0.6,
+                    mid: 0.7,
+                    high: 0.4,
+                    seed,
+                };
+                let mut jump = 0.0;
+                for y in 0..27 {
+                    for x in 0..48 {
+                        let uv = [(x as f32 + 0.5) / 48.0, (y as f32 + 0.5) / 27.0];
+                        let at = |t| aces_tonemap(eval_shader(shader, uv, &ShaderCtx { t, ..ctx }));
+                        let first = at(0.0);
+                        assert_eq!(first, at(4.0));
+                        let last = at(4.0 - 1.0 / 16384.0);
+                        assert_eq!(last, at(-1.0 / 16384.0));
+                        for (a, b) in first.into_iter().zip(last) {
+                            jump += (a - b).abs();
+                        }
+                    }
+                }
+                let mean = jump / (48.0 * 27.0 * 3.0);
+                assert!(mean < 0.003, "{shader:?} seed {seed} seam: {mean}");
+            }
         }
     }
 
@@ -2127,7 +2474,7 @@ pub(crate) mod cpu_fallback {
                 ];
                 mix3(dst, [dst[0].max(screened[0]), dst[1].max(screened[1]), dst[2].max(screened[2])], a)
             }
-            BlendModeGpu::Multiply => mix3(dst, mul3(dst, clamp3(scale3(src, 1.0))), a),
+            BlendModeGpu::Multiply => mix3(dst, mul3(dst, src.map(|v| v.clamp(0., 1.5))), a),
             BlendModeGpu::Add50 => max3_zero(add3(dst, scale3(src, 0.5 * a))),
             BlendModeGpu::LumaKey => {
                 let luma = 0.2126 * src[0] + 0.7152 * src[1] + 0.0722 * src[2];
@@ -2137,301 +2484,10 @@ pub(crate) mod cpu_fallback {
         }
     }
 
-    fn transform_uv(uv: [f32; 2], layer: &LayerRenderInput, aspect: f32) -> [f32; 2] {
-        let scale = layer.scale.max(0.05);
-        let mut px = uv[0] - 0.5 - layer.offset_x;
-        let py = uv[1] - 0.5 - layer.offset_y;
-        px *= aspect;
-        let (s, c) = (-layer.rotation_rad).sin_cos();
-        let rx = (px * c - py * s) / scale;
-        let ry = (px * s + py * c) / scale;
-        [rx / aspect + 0.5, ry + 0.5]
-    }
-
-    fn apply_spatial_fx_uv(params: &StageCompositeParams, uv_raw: [f32; 2], aspect: f32) -> [f32; 2] {
-        if params.global_bypass {
-            return uv_raw;
-        }
-        let mut uv = uv_raw;
-        if params.fx.mirror_x {
-            uv[0] = 0.5 - (uv[0] - 0.5).abs();
-        }
-        let segs = params.fx.kaleidoscope_segments;
-        if segs >= 2.0 {
-            let px = (uv[0] - 0.5) * aspect;
-            let py = uv[1] - 0.5;
-            let r = px.hypot(py);
-            let a = py.atan2(if px.abs() < 1e-6 && py.abs() < 1e-6 { 1e-6 } else { px });
-            let sector_angle = TAU / segs;
-            let folded = (fract((a + PI) / sector_angle) * 2.0 - 1.0).abs() * (sector_angle * 0.5);
-            let (s, c) = folded.sin_cos();
-            uv = [(c * r) / aspect + 0.5, s * r + 0.5];
-        }
-        uv
-    }
-
-    fn sample_cpu_texture(tex: Option<&(u32, u32, Vec<u8>)>, luv: [f32; 2]) -> [f32; 4] {
-        let Some((w, h, data)) = tex else {
-            return [0.0, 0.0, 0.0, 1.0];
-        };
-        if *w == 0 || *h == 0 || data.len() < (*w as usize) * (*h as usize) * 4 {
-            return [0.0, 0.0, 0.0, 1.0];
-        }
-        let u = luv[0].clamp(0.0, 1.0);
-        let v = luv[1].clamp(0.0, 1.0);
-        let fx = (u * (*w as f32) - 0.5).clamp(0.0, (*w - 1) as f32);
-        let fy = (v * (*h as f32) - 0.5).clamp(0.0, (*h - 1) as f32);
-        let x0 = fx.floor() as u32;
-        let y0 = fy.floor() as u32;
-        let x1 = (x0 + 1).min(*w - 1);
-        let y1 = (y0 + 1).min(*h - 1);
-        let tx = fx - (x0 as f32);
-        let ty = fy - (y0 as f32);
-
-        let fetch = |x: u32, y: u32| -> [f32; 4] {
-            let idx = ((y as usize) * (*w as usize) + (x as usize)) * 4;
-            [
-                data[idx + 2] as f32 / 255.0,
-                data[idx + 1] as f32 / 255.0,
-                data[idx] as f32 / 255.0,
-                data[idx + 3] as f32 / 255.0,
-            ]
-        };
-        let p00 = fetch(x0, y0);
-        let p10 = fetch(x1, y0);
-        let p01 = fetch(x0, y1);
-        let p11 = fetch(x1, y1);
-
-        let mut out = [0.0f32; 4];
-        for c in 0..4 {
-            let top = p00[c] + (p10[c] - p00[c]) * tx;
-            let bot = p01[c] + (p11[c] - p01[c]) * tx;
-            out[c] = top + (bot - top) * ty;
-        }
-        out
-    }
-
-    fn eval_composite(
-        params: &StageCompositeParams,
-        layer_textures: &[Option<(u32, u32, Vec<u8>)>; 4],
-        use_texture: [bool; 4],
-        uv_raw: [f32; 2],
-        aspect: f32,
-        res_y: f32,
-    ) -> [f32; 3] {
-        let uv = apply_spatial_fx_uv(params, uv_raw, aspect);
-        let crossfader = params.crossfader.clamp(0.0, 1.0);
-        let mut canvas = [0.0f32, 0.0, 0.0];
-
-        for (idx, layer) in params.layers.iter().enumerate() {
-            if !layer.active || layer.bypassed {
-                continue;
-            }
-            let luv = transform_uv(uv, layer, aspect);
-            let edge_x = smoothstep(0.0, 0.008, luv[0]) * (1.0 - smoothstep(0.992, 1.0, luv[0]));
-            let edge_y = smoothstep(0.0, 0.008, luv[1]) * (1.0 - smoothstep(0.992, 1.0, luv[1]));
-            let bounds_mask = edge_x * edge_y;
-            if bounds_mask <= 0.0001 {
-                continue;
-            }
-
-            let bus_weight = match layer.bus {
-                CrossfaderBusGpu::Thru => 1.0,
-                CrossfaderBusGpu::BusA => 1.0 - crossfader,
-                CrossfaderBusGpu::BusB => crossfader,
-            };
-            let eff_alpha = layer.opacity.clamp(0.0, 1.0) * bus_weight * bounds_mask;
-            if eff_alpha <= 0.0001 {
-                continue;
-            }
-
-            if use_texture[idx] {
-                let texel = sample_cpu_texture(layer_textures[idx].as_ref(), luv);
-                let tex_alpha = eff_alpha * texel[3];
-                if tex_alpha > 0.0001 {
-                    canvas = apply_blend(canvas, [texel[0], texel[1], texel[2]], tex_alpha, layer.blend);
-                }
-            } else {
-                let layer_time = params.time_sec + layer.playhead * 4.0;
-                let ctx = ShaderCtx {
-                    aspect,
-                    res_y,
-                    t: layer_time,
-                    beat: params.beat_phase,
-                    low: params.fft_low,
-                    mid: params.fft_mid,
-                    high: params.fft_high,
-                    seed: layer.variant_seed,
-                };
-                let src = eval_shader(layer.shader, luv, &ctx);
-                canvas = apply_blend(canvas, src, eff_alpha, layer.blend);
-            }
-        }
-
-        let t_mix = params.transition_mix.clamp(0.0, 1.0);
-        if let Some(prev_shader) = params.preview_shader
-            && t_mix > 0.0001
-        {
-            let ctx = ShaderCtx {
-                aspect,
-                res_y,
-                t: params.time_sec,
-                beat: params.beat_phase,
-                low: params.fft_low,
-                mid: params.fft_mid,
-                high: params.fft_high,
-                seed: 0.0,
-            };
-            let prev_col = eval_shader(prev_shader, uv, &ctx);
-            canvas = mix3(canvas, prev_col, smoothstep(0.0, 1.0, t_mix));
-        }
-        canvas
-    }
-
-    #[allow(dead_code)]
-    pub fn render_composite(params: &StageCompositeParams, width: u32, height: u32) -> RenderedFrame {
-        let empty: [Option<(u32, u32, Vec<u8>)>; 4] = [None, None, None, None];
-        render_composite_full(params, &SliceWarpInput::default(), &empty, [false; 4], width, height)
-    }
-
-    pub fn render_composite_full(
-        params: &StageCompositeParams,
-        warp: &SliceWarpInput,
-        layer_textures: &[Option<(u32, u32, Vec<u8>)>; 4],
-        use_texture: [bool; 4],
-        width: u32,
-        height: u32,
-    ) -> RenderedFrame {
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-        if params.blackout {
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-                px[3] = 255;
-            }
-            return RenderedFrame {
-                width,
-                height,
-                bgra,
-            };
-        }
-
-        let wf = width as f32;
-        let hf = height as f32;
-        let aspect = wf / hf;
-        let inv_w = 1.0 / wf;
-        let master = params.master_opacity.clamp(0.0, 1.0);
-        let h_inv = if warp.enabled {
-            compute_inverse_homography(&warp.corners)
-        } else {
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        };
-        let gamma = warp.gamma.max(0.1);
-
-        for y in 0..height {
-            let sy = (y as f32 + 0.5) / hf;
-            for x in 0..width {
-                let sx = (x as f32 + 0.5) / wf;
-                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-
-                let (u, v, edge_att) = if warp.enabled {
-                    let w_u = h_inv[0][0] * sx + h_inv[0][1] * sy + h_inv[0][2];
-                    let w_v = h_inv[1][0] * sx + h_inv[1][1] * sy + h_inv[1][2];
-                    let w_w = h_inv[2][0] * sx + h_inv[2][1] * sy + h_inv[2][2];
-                    if w_w <= 1e-5 {
-                        bgra[idx] = 0;
-                        bgra[idx + 1] = 0;
-                        bgra[idx + 2] = 0;
-                        bgra[idx + 3] = 255;
-                        continue;
-                    }
-                    let su = w_u / w_w;
-                    let sv = w_v / w_w;
-                    if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
-                        bgra[idx] = 0;
-                        bgra[idx + 1] = 0;
-                        bgra[idx + 2] = 0;
-                        bgra[idx + 3] = 255;
-                        continue;
-                    }
-                    let mut att = 1.0f32;
-                    let eb = warp.edge_blend;
-                    if eb[0] > 0.0001 {
-                        att *= smoothstep(0.0, eb[0].clamp(0.0, 0.5), su).powf(gamma);
-                    }
-                    if eb[1] > 0.0001 {
-                        att *= smoothstep(0.0, eb[1].clamp(0.0, 0.5), 1.0 - su).powf(gamma);
-                    }
-                    if eb[2] > 0.0001 {
-                        att *= smoothstep(0.0, eb[2].clamp(0.0, 0.5), sv).powf(gamma);
-                    }
-                    if eb[3] > 0.0001 {
-                        att *= smoothstep(0.0, eb[3].clamp(0.0, 0.5), 1.0 - sv).powf(gamma);
-                    }
-                    (su, sv, att)
-                } else {
-                    (sx, sy, 1.0)
-                };
-
-                let mut col = eval_composite(params, layer_textures, use_texture, [u, v], aspect, hf);
-
-                if !params.global_bypass {
-                    if params.fx.rgb_shift_enabled && params.fx.rgb_shift_px > 0.001 {
-                        let dx = params.fx.rgb_shift_px * inv_w;
-                        let r_tap = eval_composite(params, layer_textures, use_texture, [u + dx, v], aspect, hf)[0];
-                        let b_tap = eval_composite(params, layer_textures, use_texture, [u - dx, v], aspect, hf)[2];
-                        col = [r_tap, col[1], b_tap];
-                    }
-                    if params.fx.bloom_intensity > 0.001 {
-                        let bloom = params.fx.bloom_intensity.clamp(0.0, 2.5);
-                        let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
-                        let knee = smoothstep(0.20, 1.15, luma);
-                        col = add3(col, scale3(col, knee * bloom * 1.10));
-                        col = add3(
-                            col,
-                            scale3(mix3(COL_STEEL, COL_ICE_BLUE, 0.5), luma.max(0.0).powf(1.45) * bloom * 0.12),
-                        );
-                    }
-                    if params.fx.chroma_enabled {
-                        let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
-                        let sat = params.fx.chroma_sat.clamp(0.0, 3.0);
-                        col = [
-                            luma + (col[0] - luma) * sat,
-                            luma + (col[1] - luma) * sat,
-                            luma + (col[2] - luma) * sat,
-                        ];
-                    }
-                    if params.fx.vignette_enabled {
-                        let d = (u - 0.5).hypot(v - 0.5) * core::f32::consts::SQRT_2;
-                        let rad = params.fx.vignette_radius.clamp(0.1, 2.0);
-                        let vig = (1.0 - smoothstep(rad * 0.45, rad * 1.15, d)).clamp(0.0, 1.0);
-                        col = scale3(col, vig);
-                    }
-                    if params.fx.strobe_enabled {
-                        let rate = params.fx.strobe_rate.max(1.0);
-                        let duty = fract(params.time_sec * rate);
-                        if duty < 0.18 {
-                            let flash = 1.0 - (duty / 0.18);
-                            col = mix3(col, [1.6, 1.6, 1.6], flash * 0.85);
-                        }
-                    }
-                }
-
-                let out = clamp3(scale3(aces_tonemap(col), master * edge_att));
-                bgra[idx] = (out[2] * 255.0 + 0.5) as u8;
-                bgra[idx + 1] = (out[1] * 255.0 + 0.5) as u8;
-                bgra[idx + 2] = (out[0] * 255.0 + 0.5) as u8;
-                bgra[idx + 3] = 255;
-            }
-        }
-
-        RenderedFrame {
-            width,
-            height,
-            bgra,
-        }
-    }
+    mod rack;
+    #[cfg(test)]
+    pub(crate) use rack::render_composite;
+    pub(crate) use rack::render_composite_full;
 }
 
 #[cfg(test)]
@@ -2442,10 +2498,102 @@ mod tests {
 
     static SHARED_RENDERER: Mutex<Option<OffscreenStageRenderer>> = Mutex::new(None);
 
-    fn with_renderer<R>(f: impl FnOnce(&mut OffscreenStageRenderer) -> R) -> R {
+    pub(super) fn with_renderer<R>(f: impl FnOnce(&mut OffscreenStageRenderer) -> R) -> R {
         let mut guard = SHARED_RENDERER.lock().unwrap_or_else(|e| e.into_inner());
         let renderer = guard.get_or_insert_with(OffscreenStageRenderer::new);
         f(renderer)
+    }
+
+    #[test]
+    fn layer_order_keeps_source_fx_and_cue_on_their_physical_textures() {
+        with_renderer(|renderer| {
+            let warp = SliceWarpInput::default();
+            let mut scene = StageCompositeParams::default();
+            let colors = [
+                [0, 0, 235, 255],
+                [0, 210, 0, 255],
+                [190, 0, 0, 255],
+                [20, 200, 245, 255],
+            ];
+            for (i, color) in colors.into_iter().enumerate() {
+                renderer.upload_layer_texture(i, 8, 4, &color.repeat(32));
+                scene.layers[i].active = true;
+            }
+            let draw = |r: &mut OffscreenStageRenderer, s: &StageCompositeParams| {
+                r.render_composite_with_warp(s, &warp, 32, 16)
+            };
+            let initial = draw(renderer, &scene);
+            assert_eq!(initial.bgra.len(), 32 * 16 * 4);
+            for bad in [[0, 1, 2, 255], [3, 3, 3, 3]] {
+                scene.layer_order = bad;
+                assert!(draw(renderer, &scene) == initial);
+            }
+            scene.layer_order = [2, 3, 1, 0];
+            let moved = draw(renderer, &scene);
+            assert!(moved.bgra[2] > 170 && moved.bgra[1] < 2);
+            assert!(renderer.upload_cue_texture(8, 4, &[250, 1, 1, 255].repeat(32)));
+            let cue = renderer
+                .render_cue(&scene, &warp, 0, true, [32, 16])
+                .unwrap();
+            assert!(cue.bgra[0] > 170 && cue.bgra[2] < 12);
+            assert!(draw(renderer, &scene) == moved);
+            renderer.clear_cue_texture();
+
+            // Mix direct sources between two independently processed layers.
+            // The CPU reference physically permutes the data before drawing
+            // in the original order; hardware must not rebind its inputs.
+            scene.layers[3].fx.invert_mix = 0.21;
+            scene.layers[1].fx.chroma_enabled = true;
+            scene.layers[1].fx.chroma_sat = 0.52;
+            for (i, layer) in scene.layers.iter_mut().enumerate() {
+                layer.opacity = 0.45 + i as f32 * 0.15;
+            }
+            for order in [[3, 0, 1, 2], [1, 2, 0, 3], [2, 0, 3, 1], [0, 1, 2, 3]] {
+                scene.layer_order = order;
+                let physical = order.map(usize::from);
+                let reference = StageCompositeParams {
+                    layers: physical.map(|i| scene.layers[i]),
+                    layer_order: [0, 1, 2, 3],
+                    ..scene
+                };
+                let inputs = physical.map(|i| renderer.cpu_layer_textures[i].clone());
+                let cpu = render_storyboard(&reference, &inputs, [32, 16]).unwrap();
+                let board =
+                    render_storyboard(&scene, &renderer.cpu_layer_textures, [32, 16]).unwrap();
+                assert!(board == cpu, "CPU: {order:?}");
+                let actual = draw(renderer, &scene);
+                assert_eq!(actual.bgra.len(), cpu.bgra.len());
+                assert!(
+                    actual
+                        .bgra
+                        .iter()
+                        .zip(&cpu.bgra)
+                        .all(|(a, b)| a.abs_diff(*b) <= 2),
+                    "stage and CPU differed: {order:?}"
+                );
+            }
+            for i in 0..4 {
+                renderer.clear_layer_texture(i);
+            }
+        });
+    }
+
+    #[test]
+    fn storyboard_rejects_malformed_posters_and_never_needs_a_render_device() {
+        let mut scene = StageCompositeParams::default();
+        scene.layers[0].active = true;
+        scene.layers[0].opacity = 1.;
+        let mut posters: LayerMedia = Default::default();
+        assert!(render_storyboard(&scene, &posters, [3840, 2160]).is_none());
+        assert!(render_storyboard(&scene, &posters, [u32::MAX, u32::MAX]).is_none());
+        posters[0] = Some((16, 9, Arc::new(vec![0; 16 * 9 * 4 - 1])));
+        assert!(render_storyboard(&scene, &posters, [16, 9]).is_none());
+        posters[0] = Some((16, 9, Arc::new([0, 0, 255, 255].repeat(16 * 9))));
+        let red = render_storyboard(&scene, &posters, [64, 36]).unwrap();
+        posters[0] = Some((16, 9, Arc::new([255, 0, 0, 255].repeat(16 * 9))));
+        let blue = render_storyboard(&scene, &posters, [64, 36]).unwrap();
+        assert!(red.bgra != blue.bgra);
+        assert!(red.bgra[2] > red.bgra[0] && blue.bgra[0] > blue.bgra[2]);
     }
 
     fn frame_signature(frame: &RenderedFrame) -> (u64, u64, u64) {
@@ -2453,7 +2601,7 @@ mod tests {
         let mut g_sum = 0u64;
         let mut b_sum = 0u64;
         let mut weighted = 0u64;
-        for (i, px) in frame.bgra.as_chunks::<4>().0.iter().enumerate() {
+        for (i, px) in frame.bgra.chunks_exact(4).enumerate() {
             b_sum += px[0] as u64;
             g_sum += px[1] as u64;
             r_sum += px[2] as u64;
@@ -2463,9 +2611,265 @@ mod tests {
     }
 
     #[test]
-    fn all_twelve_shaders_render_distinct_non_blank_bgra_frames() {
+    fn stage_effects_on_video_match_cpu_and_bypass_cleanly() {
         with_renderer(|renderer| {
-        assert_eq!(StarterShader::ALL.len(), 12);
+            let (w, h) = (128, 72);
+            let texture = (0..w * h).flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [((x * 9 + y) % 255) as u8, (y * 3) as u8, (x * 2) as u8, 255]
+            }).collect::<Vec<_>>();
+            renderer.upload_layer_texture(0, w, h, &texture);
+            let mut scene = StageCompositeParams {
+                time_sec: 1.21,
+                beat_phase: 0.025,
+                ..Default::default()
+            };
+            scene.layers[0].active = true;
+            let render = |r: &mut OffscreenStageRenderer, p: &StageCompositeParams| {
+                r.render_composite_internal(p, &SliceWarpInput::default(), [true, false, false, false], w, h)
+            };
+            let baseline = render(renderer, &scene);
+            let mut signatures = std::collections::HashSet::new();
+            signatures.insert(frame_signature(&baseline));
+            for kind in 0..20 {
+                let mut params = scene;
+                let fx = &mut params.fx;
+                match kind {
+                    0 => { fx.chroma_enabled = true; fx.chroma_sat = 0.3; }
+                    1 => { fx.rgb_shift_enabled = true; fx.rgb_shift_px = 3.0; }
+                    2 => { fx.vignette_enabled = true; fx.vignette_mix = 0.6; }
+                    3 => { fx.strobe_enabled = true; fx.strobe_mix = 0.4; fx.strobe_beat_sync = true; }
+                    4 => fx.bloom_intensity = 0.9,
+                    5 => { fx.kaleidoscope_segments = 6.0; fx.kaleidoscope_mix = 0.8; }
+                    6 => { fx.mirror_x = true; fx.mirror_mix = 0.65; }
+                    7 => fx.glitch_tear = 0.7,
+                    8 => fx.beat_refraction = 0.6,
+                    9 => fx.color_flow = 0.8,
+                    10 => fx.edge_glow = 0.75,
+                    11 => fx.radial_shift_px = 4.0,
+                    12 => fx.pixelate_px = 27.0,
+                    13 => { fx.posterize = 0.88; fx.posterize_mix = 0.71; }
+                    14 => { fx.hue_turns = 0.4; fx.hue_mix = 0.7; }
+                    15 => fx.invert_mix = 0.77,
+                    16 => fx.beat_blinds = 0.91,
+                    17 => fx.ink_tide = 0.85,
+                    18 => fx.prism_tile = 0.85,
+                    19 => fx.orbit_twist = 0.85,
+                    _ => unreachable!(),
+                }
+                let frame = render(renderer, &params);
+                assert!(signatures.insert(frame_signature(&frame)), "effect {kind} is inert or duplicate");
+                let cpu = cpu_fallback::render_composite_full(
+                    &params, &SliceWarpInput::default(), &renderer.cpu_layer_textures,
+                    [true, false, false, false], w, h,
+                );
+                // Driver interpolation of 8-bit samples near contour thresholds
+                // can round either way. Compare the mean absolute byte error.
+                let error = frame.bgra.iter().zip(&cpu.bgra)
+                    .map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f32 / (w * h * 3) as f32;
+                eprintln!("FX {kind:02} GPU/CPU mean RGB delta {error:.3}");
+                assert!(error < 2.0, "effect {kind} mismatched fallback, mean RGB error {error}");
+                params.global_bypass = true;
+                assert!(render(renderer, &params) == baseline, "bypass leaked effect {kind}");
+            }
+            renderer.clear_layer_texture(0);
+        });
+    }
+
+    #[test]
+    fn print_effects_respect_transport_color_and_safety_controls() {
+        let mut scene = StageCompositeParams::default();
+        let render = |p: &StageCompositeParams| cpu_fallback::render_composite(p, 64, 36);
+        let black = render(&scene);
+        scene.fx.ink_tide = 1.0;
+        assert!(render(&scene) == black);
+        scene.layers[0].active = true;
+        scene.layers[0].shader = StarterShader::TestBars;
+        scene.fx = FxChainInput::default();
+        let dry = render(&scene);
+        scene.fx.hue_turns = 1.0;
+        assert!(render(&scene) == dry);
+        scene.fx.hue_turns = 0.3;
+        scene.fx.hue_mix = 0.0;
+        scene.fx.posterize = 0.85;
+        scene.fx.posterize_mix = 0.0;
+        assert!(render(&scene) == dry);
+        scene.fx.invert_mix = 1.0;
+        let negative = render(&scene);
+        for (a, b) in negative.bgra.chunks_exact(4).zip(dry.bgra.chunks_exact(4)) {
+            for i in 0..3 {
+                assert!(a[i].abs_diff(255 - b[i]) <= 1);
+            }
+            assert_eq!(a[3], 255);
+        }
+        scene.blackout = true;
+        assert!(render(&scene) == black);
+        scene.blackout = false;
+        scene.master_opacity = 0.0;
+        assert!(render(&scene) == black);
+        scene.master_opacity = 1.0;
+        for kind in [16, 17, 19] {
+            scene.fx = FxChainInput::default();
+            match kind {
+                16 => scene.fx.beat_blinds = 0.8,
+                17 => scene.fx.ink_tide = 0.8,
+                _ => scene.fx.orbit_twist = 0.8,
+            }
+            scene.beat_phase = 0.0;
+            let hit = render(&scene);
+            scene.beat_phase = 0.5;
+            assert!(render(&scene) != hit, "effect {kind} did not follow the beat");
+        }
+    }
+
+    #[test]
+    fn performance_pad_matches_an_appended_effect_and_releases_without_residue() {
+        let mut dry = StageCompositeParams::default();
+        dry.layers[0].active = true;
+        dry.layers[0].shader = StarterShader::TestBars;
+        assert!(dry.fx.rack.push(0, 0.7, 1., 0., BlendModeGpu::Alpha));
+        let mut pressed = dry;
+        let mut appended = dry;
+        for rack in [&mut pressed.fx.performance, &mut appended.fx.rack] {
+            assert!(rack.push(FxKind::Negative as u8, 4., 1., 0., BlendModeGpu::Alpha));
+        }
+        let check = |render: &mut dyn FnMut(&StageCompositeParams) -> RenderedFrame| {
+            let base = render(&dry);
+            let wet = render(&pressed);
+            assert!(wet != base);
+            assert!(wet == render(&appended));
+            assert!(render(&dry) == base);
+        };
+        check(&mut |scene| cpu_fallback::render_composite(scene, 64, 36));
+        with_renderer(|renderer| {
+            check(&mut |scene| {
+                renderer.render_composite_internal(
+                    scene,
+                    &SliceWarpInput::default(),
+                    [false; 4],
+                    64,
+                    36,
+                )
+            });
+        });
+    }
+
+    #[test]
+    fn half_mirror_preserves_detail_across_the_fold() {
+        let mut params = StageCompositeParams::default();
+        params.layers[0].active = true;
+        params.fx.mirror_x = true;
+        params.fx.mirror_mix = 0.5;
+        let pixels = (0..32).flat_map(|x| [32, 48, 8 * x, 255]).collect();
+        let image = cpu_fallback::render_composite_full(
+            &params, &SliceWarpInput::default(), &[Some((32, 1, Arc::new(pixels))), None, None, None],
+            [true, false, false, false], 32, 1,
+        );
+        let red = |x: usize| image.bgra[4 * x + 2];
+        assert_ne!(red(17), red(23));
+        assert_eq!(red(17), red(30));
+        assert_eq!(red(23), red(24));
+    }
+
+    #[test]
+    fn beat_strobe_tracks_phase_independent_of_wall_clock() {
+        let mut params = StageCompositeParams::default();
+        params.fx.strobe_enabled = true;
+        params.fx.strobe_beat_sync = true;
+        params.fx.strobe_rate = 2.0;
+        let first = cpu_fallback::render_composite(&params, 8, 8);
+        params.time_sec = 1.275;
+        params.beat_phase = 0.5;
+        assert!(first == cpu_fallback::render_composite(&params, 8, 8));
+        params.beat_phase = 0.25;
+        assert!(first != cpu_fallback::render_composite(&params, 8, 8));
+    }
+
+    #[test]
+    fn beat_dot_is_round_expressive_and_transparent_with_and_without_layer_fx() {
+        // Alpha is tested over a live background, not against black.
+        let mut scene = StageCompositeParams::default();
+        scene.layers[0].active = true;
+        scene.layers[0].shader = StarterShader::TestBars;
+        let render = |scene: &StageCompositeParams| cpu_fallback::render_composite(scene, 256, 144);
+        let background = render(&scene);
+        scene.layers[1].active = true;
+        scene.layers[1].shader = StarterShader::BeatDot;
+        scene.layers[1].source_signal = Some([0.; 4]);
+        let rest = render(&scene);
+        scene.layers[1].source_signal = Some([0., 0., 1., 0.]);
+        let blink = render(&scene);
+        scene.layers[1].source_signal = Some([0., 0.62, 0., 0.58]);
+        let smile = render(&scene);
+        scene.layers[1].source_signal = Some([0., 1., 0., 0.96]);
+        let hit = render(&scene);
+        scene.layers[1].fx.bloom_intensity = 0.25;
+        let processed = render(&scene);
+        let px = |frame: &RenderedFrame, x: usize, y: usize| {
+            let index = (y * 256 + x) * 4;
+            [frame.bgra[index], frame.bgra[index + 1], frame.bgra[index + 2]]
+        };
+        for frame in [&rest, &blink, &smile, &hit, &processed] {
+            for (x, y) in [(24, 72), (127, 11), (210, 80)] {
+                assert_eq!(px(frame, x, y), px(&background, x, y));
+            }
+        }
+        assert_ne!(rest, blink);
+        assert_ne!(smile, hit);
+        assert_ne!(processed, background);
+        for (x, y) in [(151, 72), (128, 95)] {
+            assert_eq!(px(&rest, x, y), px(&background, x, y));
+            assert_ne!(px(&hit, x, y), px(&background, x, y));
+        }
+        assert!(px(&hit, 128, 72)[1] > px(&rest, 128, 72)[1]);
+        for x in [119, 136] {
+            assert!(px(&hit, x, 68)[1] < 80, "both eyes visible");
+        }
+    }
+
+    #[test]
+    fn beat_dot_lifts_squashes_lands_and_returns_to_rest() {
+        let mut scene = StageCompositeParams::default();
+        scene.layers[0].active = true;
+        scene.layers[0].shader = StarterShader::BeatDot;
+        let mut bounds = |phase, mood| {
+            scene.layers[0].source_signal = Some([phase, 0.8, 0., mood]);
+            let frame = cpu_fallback::render_composite(&scene, 192, 192);
+            let (mut left, mut top, mut right, mut bottom) = (192, 192, 0, 0);
+            for (i, px) in frame.bgra.chunks_exact(4).enumerate() {
+                if px[1] > 100 {
+                    let (x, y) = (i % 192, i / 192);
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+            (right - left, bottom - top, (top + bottom) / 2, frame)
+        };
+        let rest = bounds(0., 0.);
+        let crouch = bounds(0.095, 0.);
+        let jump = bounds(0.49, 0.);
+        let land = bounds(0.90, 0.);
+        let fluid = bounds(-0.49, 0.);
+        assert_eq!(fluid.2, rest.2);
+        assert_ne!(fluid.3, rest.3);
+        assert_eq!(rest, bounds(1., 0.));
+        assert!(crouch.0 > rest.0 && crouch.1 < rest.1 && crouch.2 > rest.2);
+        assert!(jump.2 + 20 < rest.2);
+        assert!(land.0 > rest.0 && land.1 < rest.1);
+        assert_ne!(rest.3, bounds(0., 0.55).3);
+        assert_ne!(bounds(0., 0.55).3, bounds(0., 1.).3);
+        scene.layers[0].source_signal = Some([0.49, 0., 0., 0.]);
+        let silent = cpu_fallback::render_composite(&scene, 192, 192);
+        scene.layers[0].source_signal = Some([0.; 4]);
+        assert_eq!(silent, cpu_fallback::render_composite(&scene, 192, 192));
+    }
+
+    #[test]
+    fn all_starter_shaders_render_distinct_non_blank_bgra_frames() {
+        with_renderer(|renderer| {
+        assert_eq!(StarterShader::ALL.len(), 13);
         for (idx, &shader) in StarterShader::ALL.iter().enumerate() {
             assert_eq!(shader as u32, idx as u32);
             assert_eq!(StarterShader::from_u32(idx as u32), shader);
@@ -2481,7 +2885,7 @@ mod tests {
 
             // Alpha must be 255 everywhere and pixels must not be all black/blank.
             let mut non_black = 0usize;
-            for px in frame.bgra.as_chunks::<4>().0 {
+            for px in frame.bgra.chunks_exact(4) {
                 assert_eq!(px[3], 255);
                 if px[0] > 4 || px[1] > 4 || px[2] > 4 {
                     non_black += 1;
@@ -2496,7 +2900,7 @@ mod tests {
             sigs.push(frame_signature(&frame));
         }
 
-        // All 12 shaders must produce mutually distinct signatures.
+        // All shaders must produce mutually distinct signatures.
         for i in 0..sigs.len() {
             for j in (i + 1)..sigs.len() {
                 assert_ne!(
@@ -2524,8 +2928,8 @@ mod tests {
 
         let frame = renderer.render_composite(&params, 256, 144);
         assert_eq!(frame.bgra.len(), 256 * 144 * 4);
-        for px in frame.bgra.as_chunks::<4>().0 {
-            assert_eq!(*px, [0, 0, 0, 255]);
+        for px in frame.bgra.chunks_exact(4) {
+            assert_eq!(px, [0, 0, 0, 255]);
         }
         });
     }
@@ -2592,6 +2996,7 @@ mod tests {
             kaleidoscope_segments: 0.0,
             mirror_x: false,
             bloom_intensity: 0.0,
+            ..Default::default()
         };
         let fx_on = renderer.render_composite(&fx_params, 256, 144);
         fx_params.global_bypass = true;
@@ -2694,7 +3099,7 @@ mod tests {
         let mut dark_pixels = 0usize;
         let mut clipped_white = 0usize;
         let total = frame.bgra.len() / 4;
-        for px in frame.bgra.as_chunks::<4>().0 {
+        for px in frame.bgra.chunks_exact(4) {
             if px[0] < 18 && px[1] < 18 && px[2] < 18 {
                 dark_pixels += 1;
             }
@@ -2717,7 +3122,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_fallback_matches_contract_for_all_12_shaders() {
+    fn cpu_fallback_matches_contract_for_all_starter_shaders() {
         for shader in StarterShader::ALL {
             let mut params = StageCompositeParams {
                 time_sec: 1.25,
@@ -2732,7 +3137,7 @@ mod tests {
             let frame = cpu_fallback::render_composite(&params, 128, 72);
             assert_eq!(frame.bgra.len(), 128 * 72 * 4);
             assert!(
-                frame.bgra.as_chunks::<4>().0.iter().any(|px| px[0] > 12 || px[1] > 12 || px[2] > 12),
+                frame.bgra.chunks_exact(4).any(|px| px[0] > 12 || px[1] > 12 || px[2] > 12),
                 "CPU fallback for {:?} produced blank frame",
                 shader
             );
@@ -2779,6 +3184,69 @@ mod tests {
                     frame_signature(&f2),
                     "variant_seed 1.0 vs 2.0 must produce distinct output for {:?}",
                     shader
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "Optional GPU timing probe for a rehearsal machine"]
+    fn rehearsal_fx_timing() {
+        with_renderer(|renderer| {
+            assert!(renderer.is_gpu_accelerated(), "requires a hardware GPU");
+            let mut scene = StageCompositeParams::default();
+            for (layer, shader) in scene.layers.iter_mut().zip([
+                StarterShader::ObsidianMonolith, StarterShader::PrismBeams, StarterShader::AudioFft,
+            ]) {
+                layer.active = true;
+                layer.shader = shader;
+                layer.blend = BlendModeGpu::Screen;
+            }
+            let warp = SliceWarpInput::default();
+            for (label, split, edges) in [
+                ("dry", false, false), ("split", true, false),
+                ("edges", false, true), ("stack", true, true), ("print", false, false),
+            ] {
+                scene.fx = FxChainInput {
+                    edge_glow: if edges { 0.8 } else { 0.0 },
+                    rgb_shift_enabled: split,
+                    rgb_shift_px: 4.0,
+                    radial_shift_px: if split { 2.0 } else { 0.0 },
+                    ..Default::default()
+                };
+                if label == "print" {
+                    scene.fx.ink_tide = 0.83;
+                    scene.fx.beat_blinds = 0.74;
+                    scene.fx.prism_tile = 0.58;
+                    scene.fx.orbit_twist = 0.70;
+                    scene.fx.hue_turns = 0.2;
+                    scene.fx.invert_mix = 0.12;
+                    scene.fx.posterize = 0.62;
+                    scene.fx.pixelate_px = 9.0;
+                }
+                if label == "stack" {
+                    scene.fx.glitch_tear = 0.45;
+                    scene.fx.beat_refraction = 0.65;
+                    scene.fx.color_flow = 0.60;
+                    scene.fx.kaleidoscope_segments = 8.0;
+                    scene.fx.bloom_intensity = 1.0;
+                }
+                let mut stamps = [0.0_f64; 100];
+                for n in 0..110 {
+                    scene.time_sec = n as f32 / 60.0;
+                    scene.beat_phase = (scene.time_sec * 2.0).fract();
+                    let begin = Instant::now();
+                    let frame = renderer.render_composite_internal(&scene, &warp, [false; 4], 768, 432);
+                    if n >= 10 {
+                        stamps[n - 10] = begin.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    assert_eq!(frame.bgra.len(), 768 * 432 * 4);
+                }
+                stamps.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{} {} 768x432 {label}: p50={:.3} p95={:.3} p99={:.3} ms",
+                    renderer.adapter_name(), renderer.backend_name(),
+                    stamps[49], stamps[94], stamps[98]
                 );
             }
         });
@@ -2966,7 +3434,7 @@ mod tests {
             }
             enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(20, 1)))
                 .unwrap();
-            enc.encode_frame(Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(20, 1)))
+            enc.encode_frame(Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(500, 1)))
                 .unwrap();
         }
 
@@ -3014,7 +3482,7 @@ mod tests {
         let tex_w = 32u32;
         let tex_h = 32u32;
         let mut tex_bgra = vec![0u8; (tex_w * tex_h * 4) as usize];
-        for px in tex_bgra.as_chunks_mut::<4>().0 {
+        for px in tex_bgra.chunks_exact_mut(4) {
             px[0] = 220;
             px[1] = 220;
             px[2] = 220;
@@ -3059,8 +3527,8 @@ mod tests {
         });
 
         // Verify CPU fallback parity for slice_warp + texture sampling
-        let textures: [Option<(u32, u32, Vec<u8>)>; 4] = [
-            Some((tex_w, tex_h, tex_bgra)),
+        let textures: LayerMedia = [
+            Some((tex_w, tex_h, Arc::new(tex_bgra))),
             None,
             None,
             None,

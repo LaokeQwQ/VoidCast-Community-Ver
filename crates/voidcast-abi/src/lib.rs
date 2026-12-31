@@ -10,6 +10,9 @@ pub const VOIDCAST_ABI_VERSION: u32 = 0x0001_0000;
 /// Magic number `"VCT1"` (`0x5643_5431`) identifying a 64-byte `TelemetryFrame64`.
 pub const VOIDCAST_TELEMETRY_MAGIC: u32 = 0x5643_5431;
 
+/// Protocol version of the fixed telemetry layout, independent of the library ABI.
+pub const VOIDCAST_TELEMETRY_VERSION: u16 = 1;
+
 /// Magic number `"VCS1"` (`0x5643_5331`) identifying a Drop-Oldest `ShmRingHeader`.
 pub const VOIDCAST_SHM_RING_MAGIC: u32 = 0x5643_5331;
 
@@ -53,7 +56,7 @@ impl Default for TelemetryFrame64 {
     fn default() -> Self {
         Self {
             magic: VOIDCAST_TELEMETRY_MAGIC,
-            version: 1,
+            version: VOIDCAST_TELEMETRY_VERSION,
             mode: TELEMETRY_MODE_AUTHORING,
             frame_seq: 0,
             frame_time_us: 0,
@@ -71,10 +74,15 @@ impl Default for TelemetryFrame64 {
 }
 
 impl TelemetryFrame64 {
-    /// Returns `true` when the packet header magic matches [`VOIDCAST_TELEMETRY_MAGIC`].
+    /// Returns `true` when the packet version and mode are supported and the magic matches [`VOIDCAST_TELEMETRY_MAGIC`].
     #[inline]
     pub const fn is_valid(&self) -> bool {
-        self.magic == VOIDCAST_TELEMETRY_MAGIC && self.version != 0
+        self.magic == VOIDCAST_TELEMETRY_MAGIC
+            && self.version == VOIDCAST_TELEMETRY_VERSION
+            && matches!(
+                self.mode,
+                TELEMETRY_MODE_AUTHORING | TELEMETRY_MODE_ON_AIR | TELEMETRY_MODE_HOT_FIX_OVERLAY
+            )
     }
 
     /// Encodes the struct into a canonical 64-byte little-endian buffer.
@@ -160,31 +168,56 @@ impl Default for ShmRingHeader {
 }
 
 impl ShmRingHeader {
-    /// Returns `true` if magic, version, and non-zero slot count are valid.
+    /// Validates immutable ring geometry. Consumers check the mutable slot
+    /// separately after loading it atomically.
     #[inline]
     pub const fn is_valid(&self) -> bool {
+        let width = self.width as u64;
+        let min_stride = match self.pixel_format {
+            PIXEL_FORMAT_BGRA8_UNORM | PIXEL_FORMAT_RGBA8_UNORM => width * 4,
+            PIXEL_FORMAT_NV12 => width.div_ceil(2) * 2,
+            PIXEL_FORMAT_P010 => width.div_ceil(2) * 4,
+            _ => return false,
+        };
         self.magic == VOIDCAST_SHM_RING_MAGIC
             && self.version == VOIDCAST_SHM_RING_VERSION
             && self.slot_count > 0
+            && self.width > 0
+            && self.height > 0
+            && self.stride as u64 >= min_stride
     }
 
     /// Returns the total byte size required for one frame slot (saturating on overflow).
     #[inline]
     pub const fn slot_byte_len(&self) -> usize {
-        (self.stride as usize).saturating_mul(self.height as usize)
+        match self.checked_slot_byte_len() {
+            Some(bytes) => bytes,
+            None => usize::MAX,
+        }
     }
 
     /// Checked byte size required for one frame slot, returning `None` on overflow.
     #[inline]
     pub const fn checked_slot_byte_len(&self) -> Option<usize> {
-        (self.stride as usize).checked_mul(self.height as usize)
+        // NV12 and P010 store interleaved UV after Y at the same pitch.
+        let height = self.height as usize;
+        let rows = match self.pixel_format {
+            PIXEL_FORMAT_NV12 | PIXEL_FORMAT_P010 => {
+                let Some(rows) = height.checked_add(height.div_ceil(2)) else {
+                    return None;
+                };
+                rows
+            }
+            _ => height,
+        };
+        (self.stride as usize).checked_mul(rows)
     }
 
     /// Checked total byte size of the SHM ring (`size_of::<ShmRingHeader>() + slot_count * slot_byte_len`),
     /// returning `None` if dimensions or slot counts overflow `usize` / `isize::MAX`.
     #[inline]
     pub const fn checked_ring_byte_len(&self) -> Option<usize> {
-        if !self.is_valid() {
+        if !self.is_valid() || self.active_slot >= self.slot_count {
             return None;
         }
         let Some(slot_bytes) = self.checked_slot_byte_len() else {
@@ -431,6 +464,41 @@ mod tests {
         assert_eq!(huge.checked_ring_byte_len(), None);
         if usize::BITS == 64 {
             assert_eq!(huge.checked_slot_byte_len(), Some((u32::MAX as usize) * (u32::MAX as usize)));
+        }
+    }
+
+    #[test]
+    fn reject_unsupported_protocol_headers() {
+        let mut frame = TelemetryFrame64 { version: 2, ..Default::default() };
+        assert!(!frame.is_valid());
+        frame.version = 1;
+        frame.mode = 3;
+        assert!(!frame.is_valid());
+        let hdr = ShmRingHeader { width: 8, height: 5, stride: 32, ..Default::default() };
+        for bad in [
+            ShmRingHeader { width: 0, ..hdr },
+            ShmRingHeader { height: 0, ..hdr },
+            ShmRingHeader { stride: 31, ..hdr },
+            ShmRingHeader { width: u32::MAX, ..hdr },
+            ShmRingHeader { pixel_format: 0, ..hdr },
+            ShmRingHeader { active_slot: 3, ..hdr },
+        ] {
+            assert_eq!(bad.checked_ring_byte_len(), None);
+        }
+    }
+
+    #[test]
+    fn planar_slots_include_padded_chroma_rows_and_check_overflow() {
+        for (pixel_format, stride) in [(PIXEL_FORMAT_NV12, 6), (PIXEL_FORMAT_P010, 12)] {
+            let hdr = ShmRingHeader {
+                pixel_format, width: 5, height: 3, stride, ..Default::default()
+            };
+            assert_eq!(hdr.slot_byte_len(), stride as usize * 5);
+            assert_eq!(hdr.checked_ring_byte_len(), Some(64 + 3 * stride as usize * 5));
+            assert!(!ShmRingHeader { stride: stride - 1, ..hdr }.is_valid());
+            let huge = ShmRingHeader { stride: u32::MAX, height: u32::MAX, ..hdr };
+            assert_eq!(huge.checked_slot_byte_len(), None);
+            assert_eq!(huge.slot_byte_len(), usize::MAX);
         }
     }
 

@@ -2,12 +2,10 @@
 
 use voidcast_abi::{TelemetryFrame64, VOIDCAST_ABI_VERSION};
 use voidcast_presenter::output::{
-    OutputAction, OutputTargetPlatform, PresentMode, SurfaceTick, VirtualOutput,
-    select_present_mode,
+    select_present_mode, OutputAction, OutputTargetPlatform, PresentMode, SurfaceTick,
+    VirtualOutput,
 };
-use voidcast_presenter::recovery::{
-    PresentedOutput, RecoveryConfig, RecoveryStateMachine,
-};
+use voidcast_presenter::recovery::{PresentedOutput, RecoveryConfig, RecoveryStateMachine};
 
 fn run_self_test() -> Result<(), String> {
     if core::mem::size_of::<TelemetryFrame64>() != 64 {
@@ -29,10 +27,7 @@ fn run_self_test() -> Result<(), String> {
     for _ in 0..10 {
         sm.tick(50.0);
     }
-    if !matches!(
-        sm.tick(0.0),
-        PresentedOutput::Live { frame_seq: 2 }
-    ) {
+    if !matches!(sm.tick(0.0), PresentedOutput::Live { frame_seq: 2 }) {
         return Err("crossfade did not complete to Live".to_string());
     }
 
@@ -65,7 +60,8 @@ fn main() {
 
     if version {
         println!(
-            "voidcast-presenter 0.1.0 (abi=0x{:08x})",
+            "voidcast-presenter {} (abi=0x{:08x})",
+            env!("CARGO_PKG_VERSION"),
             VOIDCAST_ABI_VERSION
         );
         return;
@@ -76,13 +72,11 @@ fn main() {
             Ok(()) => {
                 let mode = if self_test {
                     "self-test"
-                } else if dry_run {
-                    "dry-run"
                 } else {
-                    "keeper-ready"
+                    "dry-run"
                 };
                 println!(
-                    "voidcast-presenter {} OK (abi=0x{:08x}, freeze-hold=3f, crossfade=500ms)",
+                    "voidcast-presenter {} OK (abi=0x{:08x}, freeze-hold=3f, crossfade=500ms, simulated, no physical output)",
                     mode, VOIDCAST_ABI_VERSION
                 );
             }

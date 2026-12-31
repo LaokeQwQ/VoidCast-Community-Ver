@@ -44,10 +44,7 @@ impl Color {
 
     /// Returns 32-bit `0xRRGGBBAA` packed integer.
     pub const fn to_u32_rgba(self) -> u32 {
-        ((self.r as u32) << 24)
-            | ((self.g as u32) << 16)
-            | ((self.b as u32) << 8)
-            | (self.a as u32)
+        ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
     }
 
     /// Computes WCAG 2.1 linearized relative luminance in `[0.0, 1.0]`.
@@ -90,6 +87,131 @@ pub enum ThemeMode {
     DarkStudio,
     /// High-ambient-light daytime rehearsal theme.
     WarmLight,
+}
+
+/// UI-only text sizing. The old, dense layout remains available for operators
+/// with large projects. A fresh profile uses the more legible middle setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDensity {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[cfg(any(test, feature = "gpui-ui"))]
+#[derive(Clone, Copy)]
+struct DeskType {
+    density: TextDensity,
+    narrow: bool,
+    scale: f32,
+}
+
+#[cfg(any(test, feature = "gpui-ui"))]
+impl DeskType {
+    fn new(density: TextDensity, width: f32, scale: f32) -> Self {
+        Self {
+            density,
+            narrow: !width.is_finite() || width < 1270.,
+            scale: if scale.is_finite() {
+                scale.clamp(1., 8.)
+            } else {
+                1.
+            },
+        }
+    }
+
+    // These are logical pixels. Quantize the em to a whole *physical* pixel
+    // first, not each glyph advance, so GPUI can still kern and shape text.
+    fn size(self, base: f32, fixed: bool) -> f32 {
+        let base = if base.is_finite() { base.max(8.) } else { 12. };
+        let compact = self.density == TextDensity::Compact;
+        let large = self.density == TextDensity::Large;
+        let target = if compact {
+            base.max(10.)
+        } else if fixed {
+            // Never expand an occupied tool strip like a paragraph. Tiny
+            // key labels and readouts still benefit from a minimum size.
+            if self.narrow {
+                base.max(if large { 11. } else { 10.5 })
+            } else {
+                (base + if large { 1. } else { 0.5 }).max(if large { 12. } else { 11. })
+            }
+        } else if self.narrow {
+            (base + if large { 1.5 } else { 0.5 }).max(if large { 12. } else { 11. })
+        } else {
+            (base + if large { 2. } else { 1. }).max(if large { 13. } else { 12. })
+        };
+        (target * self.scale).round() / self.scale
+    }
+}
+
+#[cfg(feature = "gpui-ui")]
+std::thread_local! {
+    // Only consulted by the operator view when constructing elements. No
+    // global flags, asset reloads, effects or changes to Stage resolution.
+    static DESK_TYPE: std::cell::Cell<DeskType> = const { std::cell::Cell::new(DeskType {
+        density: TextDensity::Standard, narrow: true, scale: 1.,
+    }) };
+}
+
+/// Refresh even without a preference change: the window can cross a DPI boundary.
+#[cfg(feature = "gpui-ui")]
+pub(crate) fn begin_ui_frame(density: TextDensity, width: f32, scale: f32) {
+    DESK_TYPE.set(DeskType::new(density, width, scale));
+}
+
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub(crate) fn ui_px(base: f32) -> gpui::Pixels {
+    gpui::px(DESK_TYPE.get().size(base, false))
+}
+
+#[cfg(feature = "gpui-ui")]
+#[inline]
+pub(crate) fn compact_px(base: f32) -> gpui::Pixels {
+    gpui::px(DESK_TYPE.get().size(base, true))
+}
+
+/// Prefer the OS screen face to an unbundled outline font. Keep the Chinese
+/// fallback explicit even when Studio runs on an English-language desktop.
+#[cfg(feature = "gpui-ui")]
+pub(crate) fn desk_font() -> gpui::Font {
+    static FALLBACK: std::sync::OnceLock<gpui::FontFallbacks> = std::sync::OnceLock::new();
+    let mut face = gpui::font(desk_family());
+    if cfg!(any(windows, target_os = "macos")) {
+        let fallbacks = FALLBACK.get_or_init(|| {
+            let cjk = if cfg!(windows) {
+                "Microsoft YaHei UI"
+            } else {
+                "PingFang SC"
+            };
+            gpui::FontFallbacks::from_fonts(vec![cjk.to_owned()])
+        });
+        face.fallbacks = Some(fallbacks.clone());
+    }
+    face
+}
+
+#[cfg(feature = "gpui-ui")]
+pub(crate) fn desk_family() -> &'static str {
+    if cfg!(windows) {
+        "Segoe UI"
+    } else {
+        ".SystemUIFont"
+    }
+}
+
+#[cfg(feature = "gpui-ui")]
+pub(crate) fn mono_family() -> &'static str {
+    if cfg!(windows) {
+        "Consolas"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "monospace"
+    }
 }
 
 /// Modern rounded corner radius scale (in logical px).
@@ -140,9 +262,24 @@ impl Default for FontStack {
     }
 }
 
+/// Operators can match the selected matrix color to their controller LEDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    #[default]
+    Jade,
+    Ice,
+    Gold,
+}
+
+impl Accent {
+    pub const ALL: [Self; 3] = [Self::Jade, Self::Ice, Self::Gold];
+}
+
 /// Complete ShadCN + VoidCast semantic palette tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StudioPalette {
+    pub accent: Accent,
     pub background: Color,
     pub card: Color,
     pub popover: Color,
@@ -175,6 +312,7 @@ pub struct SemanticPair {
 impl StudioPalette {
     /// ShadCN Dark Studio default palette (stage control room).
     pub const DARK_STUDIO: Self = Self {
+        accent: Accent::Jade,
         background: Color::hex(0x141413),
         card: Color::hex(0x1c1c1a),
         popover: Color::hex(0x242421),
@@ -194,6 +332,7 @@ impl StudioPalette {
 
     /// Warm Light rehearsal palette (daytime venue / bright ambient environment).
     pub const WARM_LIGHT: Self = Self {
+        accent: Accent::Jade,
         background: Color::hex(0xfaf9f5),
         card: Color::hex(0xe8e6dc),
         popover: Color::hex(0xf4f2ea),
@@ -305,24 +444,26 @@ impl StudioTheme {
             ThemeMode::DarkStudio => ThemeMode::WarmLight,
             ThemeMode::WarmLight => ThemeMode::DarkStudio,
         };
+        let accent = self.palette.accent;
         *self = Self::new(next);
+        self.palette.accent = accent;
     }
 
-    /// Tight Pro-Studio dock corner radius (`1px` hairline edge-to-edge panels).
+    /// Tight Studio dock corner radius (`1px` hairline edge-to-edge panels).
     #[inline]
-    pub const fn pro_dock_radius_px(&self) -> f32 {
+    pub const fn studio_dock_radius_px(&self) -> f32 {
         1.0
     }
 
-    /// Tight Pro-Studio inner control radius (`3px`).
+    /// Tight Studio inner control radius (`3px`).
     #[inline]
-    pub const fn pro_control_radius_px(&self) -> f32 {
+    pub const fn studio_control_radius_px(&self) -> f32 {
         3.0
     }
 
-    /// Micro Pro-Studio indicator radius (`2px`).
+    /// Micro Studio indicator radius (`2px`).
     #[inline]
-    pub const fn pro_badge_radius_px(&self) -> f32 {
+    pub const fn studio_badge_radius_px(&self) -> f32 {
         2.0
     }
 
@@ -348,374 +489,209 @@ impl StudioTheme {
 }
 
 impl StudioPalette {
-    /// Deep recessed well background (`#0b0b0d` in dark mode) for monitor surrounds,
-    /// fader grooves, and waveform tracks.
-    #[inline]
-    pub const fn well_bg(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x0b0b0d)
+    // Keep the stage and rehearsal versions of each console token side by side.
+    const fn desk(&self, night: u32, daylight: u32) -> Color {
+        Color::hex(if self.background.r < 0x40 {
+            night
         } else {
-            Color::hex(0xefede4)
-        }
+            daylight
+        })
     }
 
-    /// App base carbon surface (`#131316` in dark mode).
-    #[inline]
-    pub const fn app_base(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x131316)
-        } else {
-            Color::hex(0xf6f4ec)
-        }
-    }
-
-    /// Subtle darker recessed surface (`#101013` in dark mode).
-    #[inline]
-    pub const fn inset_bg(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x101013)
-        } else {
-            Color::hex(0xeae7dd)
-        }
-    }
-
-    /// Studio panel body surface (`#1a1a1e` in dark mode).
-    #[inline]
-    pub const fn panel_bg(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x1a1a1e)
-        } else {
-            self.card
-        }
-    }
-
-    /// Panel header bar surface (`#212126` in dark mode).
-    #[inline]
-    pub const fn panel_header_bg(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x212126)
-        } else {
-            Color::hex(0xe2dfd4)
-        }
-    }
-
-    /// Panel header top gradient stop (`#25252b` in dark mode).
-    #[inline]
-    pub const fn panel_header_top(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x25252b)
-        } else {
-            Color::hex(0xeae7dd)
-        }
-    }
-
-    /// Panel header bottom gradient stop (`#1c1c21` in dark mode).
-    #[inline]
-    pub const fn panel_header_bottom(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x1c1c21)
-        } else {
-            Color::hex(0xdcd9cd)
-        }
-    }
-
-    /// 1px top specular highlight for panel headers (`#2f2f37` in dark mode).
-    #[inline]
-    pub const fn panel_specular(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x2f2f37)
-        } else {
-            Color::hex(0xffffff)
-        }
-    }
-
-    /// 1px bottom seam below panel headers (`#0c0c0e` in dark mode).
-    #[inline]
-    pub const fn panel_seam(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x0c0c0e)
-        } else {
-            Color::hex(0xc9c5b7)
-        }
-    }
-
-    /// Tactile hardware keycap surface (`#28282f` in dark mode).
-    #[inline]
-    pub const fn control_bg(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x28282f)
-        } else {
-            Color::hex(0xdfdcd0)
-        }
-    }
-
-    /// Tactile hardware keycap top gradient stop (`#2e2e36` in dark mode).
-    #[inline]
-    pub const fn keycap_top(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x2e2e36)
-        } else {
-            Color::hex(0xebe8de)
-        }
-    }
-
-    /// Tactile hardware keycap bottom gradient stop (`#222228` in dark mode).
-    #[inline]
-    pub const fn keycap_bottom(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x222228)
-        } else {
-            Color::hex(0xd7d3c6)
-        }
-    }
-
-    /// 1px top specular highlight for machined keycaps (`#3b3b45` in dark mode).
-    #[inline]
-    pub const fn keycap_highlight(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x3b3b45)
-        } else {
-            Color::hex(0xfaf8f2)
-        }
-    }
-
-    /// Crisp silver primary typography (`#e4e4e8` in dark mode).
-    #[inline]
-    pub const fn silver_primary(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0xe4e4e8)
-        } else {
-            self.foreground
-        }
-    }
-
-    /// Muted steel secondary typography (`#92929d` in dark mode).
-    #[inline]
-    pub const fn steel_secondary(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x92929d)
-        } else {
-            self.muted_foreground
-        }
-    }
-
-    /// Subtle tertiary steel typography (`#5a5a65` in dark mode).
-    #[inline]
-    pub const fn steel_tertiary(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x5a5a65)
-        } else {
-            Color::hex(0x828077)
-        }
-    }
-
-    /// Subtle structural 1px hairline separator (`#2c2c33` in dark mode).
-    #[inline]
-    pub const fn hairline(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x2c2c33)
-        } else {
-            self.border
-        }
-    }
-
-    /// Neutral steel slate accent (`#8d96a5` in dark mode).
-    #[inline]
-    pub const fn cat_slate(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x8d96a5)
-        } else {
-            Color::hex(0x475569)
-        }
-    }
-
-    /// Muted steel blue accent (`#6a9bcc`).
-    #[inline]
-    pub const fn cat_cyan(&self) -> Color {
-        self.preview
-    }
-
-    /// Muted warm terracotta accent (`#d97757`).
-    #[inline]
-    pub const fn cat_amber(&self) -> Color {
-        self.primary
-    }
-
-    /// Neutral graphite secondary accent (eliminates carnival purple).
-    #[inline]
-    pub const fn cat_violet(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x92929d)
-        } else {
-            Color::hex(0x57554e)
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Resolume Arena 7 Native Industrial Chrome Tokens
-    // -------------------------------------------------------------------------
-
-    /// Structural 2px splitters & 1px cell grid seams (`#0b0b0b`).
-    #[inline]
+    // Structural seams, recessed wells and working surfaces, in order of depth.
     pub const fn arena_seam(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x0b0b0b)
-        } else {
-            Color::hex(0xc6c2b4)
-        }
+        self.desk(0x0e141d, 0xc4cbd1)
     }
 
-    /// Recessed slider tracks, empty clip slots, and monitor wells (`#131313`).
-    #[inline]
     pub const fn arena_well(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x131313)
-        } else {
-            Color::hex(0xefede4)
-        }
+        self.desk(0x111822, 0xe3e8ec)
     }
 
-    /// Flush dock panel background — authentic Resolume charcoal (`#1e1e1e`).
-    #[inline]
-    pub const fn arena_panel(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x1e1e1e)
-        } else {
-            Color::hex(0xe8e5db)
-        }
-    }
-
-    /// Flat 20px dock panel title bar background (`#292929`).
-    #[inline]
-    pub const fn arena_header(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x292929)
-        } else {
-            Color::hex(0xddd9cd)
-        }
-    }
-
-    /// Top 22px native menu bar & matrix footer background (`#242424`).
-    #[inline]
     pub const fn arena_menu_bar(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x242424)
-        } else {
-            Color::hex(0xe2dfd4)
-        }
+        self.desk(0x151c27, 0xeff1f1)
     }
 
-    /// Inactive clip cell bottom title strip (`#262626`).
-    #[inline]
+    pub const fn arena_panel(&self) -> Color {
+        self.desk(0x171f2a, 0xf6f6f3)
+    }
+
     pub const fn arena_clip_title(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x262626)
-        } else {
-            Color::hex(0xdad6ca)
-        }
+        self.desk(0x1d2734, 0xe8edef)
     }
 
-    /// Flat industrial control button background (`#2f2f2f`).
-    #[inline]
+    pub const fn arena_header(&self) -> Color {
+        self.desk(0x202a37, 0xeaeef0)
+    }
+
     pub const fn arena_control(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x2f2f2f)
-        } else {
-            Color::hex(0xd5d1c4)
-        }
+        self.desk(0x283546, 0xdde4ea)
     }
 
-    /// Hovered flat industrial control button (`#3c3c3c`).
-    #[inline]
     pub const fn arena_control_hover(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x3c3c3c)
-        } else {
-            Color::hex(0xc9c4b6)
+        self.desk(0x334255, 0xcbd8e2)
+    }
+
+    pub const fn arena_text(&self) -> Color {
+        self.desk(0xf0f6ff, 0x101d2c)
+    }
+
+    pub const fn arena_muted(&self) -> Color {
+        self.desk(0xc8d6e9, 0x24384c)
+    }
+
+    pub const fn arena_dim(&self) -> Color {
+        self.desk(0xb3c4d9, 0x37485a)
+    }
+
+    /// Filled toggles, clips and faders. Pair with `arena_active_clip_text`.
+    pub const fn arena_teal(&self) -> Color {
+        match self.accent {
+            Accent::Jade => self.desk(0x53e1c1, 0x36bea2),
+            Accent::Ice => self.desk(0x86bcff, 0x72aff1),
+            Accent::Gold => self.desk(0xf4c66e, 0xefb35e),
         }
     }
 
-    /// Iconic Resolume Arena seafoam-teal (`#2f9e8f`) for slider fills, active clips, toggles & playheads.
-    #[inline]
-    pub const fn arena_teal(&self) -> Color {
-        Color::hex(0x2f9e8f)
+    const fn accent_hover(&self) -> Color {
+        match self.accent {
+            Accent::Jade => Color::hex(0x76f1d2),
+            Accent::Ice => Color::hex(0x99caff),
+            Accent::Gold => Color::hex(0xffd47c),
+        }
     }
 
-    /// Bright leading edge & focus border (`#45c4b0`).
-    #[inline]
+    /// Accent ink and focus outlines on neutral surfaces, not a button fill.
     pub const fn arena_teal_bright(&self) -> Color {
-        Color::hex(0x45c4b0)
+        if self.background.r < 0x40 {
+            return self.accent_hover();
+        }
+        match self.accent {
+            Accent::Jade => Color::hex(0x005747),
+            Accent::Ice => Color::hex(0x084878),
+            Accent::Gold => Color::hex(0x653f00),
+        }
     }
 
-    /// VoidCast signature subtle amber accent for Preview/Secondary highlight (`#d97757`).
-    #[inline]
+    /// Preview tally and filled buttons, independent of the selected accent.
     pub const fn arena_amber(&self) -> Color {
-        self.primary
+        self.desk(0xffb965, 0xf7a84e)
     }
 
-    /// Broadcast red strictly for ON-AIR tally & CDJ ON-AIR flag (`#dc2626`).
-    #[inline]
+    pub const fn arena_amber_text(&self) -> Color {
+        self.desk(0xffc680, 0x743e08)
+    }
+
+    pub const fn arena_active_clip_text(&self) -> Color {
+        Color::hex(0x081920)
+    }
+
+    /// On-air and destructive fills need the light `destructive_foreground`.
     pub const fn arena_red(&self) -> Color {
         self.destructive
     }
 
-    /// Crisp industrial primary label (`#dcdcdc`).
-    #[inline]
-    pub const fn arena_text(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0xdcdcdc)
-        } else {
-            self.foreground
-        }
+    pub const fn arena_red_text(&self) -> Color {
+        self.desk(0xff98a3, 0x860d28)
     }
 
-    /// Muted secondary label (`#8e8e8e`).
-    #[inline]
-    pub const fn arena_muted(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x8e8e8e)
-        } else {
-            self.muted_foreground
-        }
+    // Keep older panels and the clip matrix on the same surface scale.
+    pub const fn well_bg(&self) -> Color {
+        self.arena_well()
     }
 
-    /// Dim tertiary label (`#5c5c5c`).
-    #[inline]
-    pub const fn arena_dim(&self) -> Color {
-        if self.background.r < 0x40 {
-            Color::hex(0x5c5c5c)
-        } else {
-            Color::hex(0x828077)
-        }
+    pub const fn app_base(&self) -> Color {
+        self.desk(0x101621, 0xf1f3f3)
     }
 
-    /// Crisp dark text on `#2f9e8f` teal active clip title strip (`#0f0f0f`).
-    #[inline]
-    pub const fn arena_active_clip_text(&self) -> Color {
-        Color::hex(0x0f0f0f)
+    pub const fn inset_bg(&self) -> Color {
+        self.arena_well()
+    }
+
+    pub const fn panel_bg(&self) -> Color {
+        self.arena_panel()
+    }
+
+    pub const fn panel_header_bg(&self) -> Color {
+        self.arena_header()
+    }
+
+    pub const fn panel_header_top(&self) -> Color {
+        self.panel_header_bg()
+    }
+
+    pub const fn panel_header_bottom(&self) -> Color {
+        self.panel_header_bg()
+    }
+
+    pub const fn panel_specular(&self) -> Color {
+        self.arena_control()
+    }
+
+    pub const fn panel_seam(&self) -> Color {
+        self.arena_seam()
+    }
+
+    pub const fn control_bg(&self) -> Color {
+        self.arena_control()
+    }
+
+    pub const fn keycap_top(&self) -> Color {
+        self.control_bg()
+    }
+
+    pub const fn keycap_bottom(&self) -> Color {
+        self.control_bg()
+    }
+
+    pub const fn keycap_highlight(&self) -> Color {
+        self.arena_control_hover()
+    }
+
+    pub const fn silver_primary(&self) -> Color {
+        self.arena_text()
+    }
+
+    pub const fn steel_secondary(&self) -> Color {
+        self.arena_muted()
+    }
+
+    pub const fn steel_tertiary(&self) -> Color {
+        self.arena_dim()
+    }
+
+    pub const fn hairline(&self) -> Color {
+        self.desk(0x475d72, 0x8496a8)
+    }
+
+    pub const fn cat_slate(&self) -> Color {
+        self.arena_dim()
+    }
+
+    pub const fn cat_cyan(&self) -> Color {
+        self.desk(0x87cbef, 0x145376)
+    }
+
+    pub const fn cat_amber(&self) -> Color {
+        self.arena_amber_text()
+    }
+
+    pub const fn cat_violet(&self) -> Color {
+        self.desk(0xc3b5f5, 0x4b3b80)
     }
 }
 
-/// Subtle vertical linear gradient for panel headers (`#25252b -> #1c1c21`).
+/// Flat surface for callers of the original header paint helper.
 #[cfg(feature = "gpui-ui")]
 #[inline]
 pub fn panel_header_gradient(p: StudioPalette) -> gpui::Background {
-    gpui::linear_gradient(
-        180.0,
-        gpui::linear_color_stop(to_gpui_hsla(p.panel_header_top()), 0.0),
-        gpui::linear_color_stop(to_gpui_hsla(p.panel_header_bottom()), 1.0),
-    )
+    to_gpui_hsla(p.panel_header_bg()).into()
 }
 
-/// Subtle vertical linear gradient for machined hardware keycaps (`#2e2e36 -> #222228`).
+/// Flat surface for callers of the original keycap paint helper.
 #[cfg(feature = "gpui-ui")]
 #[inline]
 pub fn keycap_gradient(p: StudioPalette) -> gpui::Background {
-    gpui::linear_gradient(
-        180.0,
-        gpui::linear_color_stop(to_gpui_hsla(p.keycap_top()), 0.0),
-        gpui::linear_color_stop(to_gpui_hsla(p.keycap_bottom()), 1.0),
-    )
+    to_gpui_hsla(p.control_bg()).into()
 }
 
 /// Converts a [`Color`] to GPUI [`gpui::Hsla`] with custom alpha (`0.0..=1.0`).
@@ -741,8 +717,7 @@ pub fn to_gpui_hsla(c: Color) -> gpui::Hsla {
     gpui::Hsla::from(to_gpui_rgb(c))
 }
 
-/// Synchronizes `gpui-component` global theme tokens with VoidCast's Resolume Arena 7 [`StudioTheme`]
-/// so `Resizable`, `TabBar`, `PopupMenu`, `Tooltip`, and `Scrollbar` share flush `0px` industrial chrome.
+/// Keep native controls and text selection in sync with the operator console.
 #[cfg(feature = "gpui-ui")]
 pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     let p = studio.palette;
@@ -752,9 +727,11 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     };
     let theme = gpui_component::Theme::global_mut(cx);
     theme.mode = mode;
-    theme.radius = gpui::px(1.0);
-    theme.radius_lg = gpui::px(0.0);
-    theme.window_radius = gpui::px(0.0);
+    theme.font_family = desk_family().into();
+    theme.mono_font_family = mono_family().into();
+    theme.radius = gpui::px(6.0);
+    theme.radius_lg = gpui::px(9.0);
+    theme.tile_radius = gpui::px(0.0);
     theme.shadow = false;
     theme.colors.background = to_gpui_hsla(p.arena_panel());
     theme.colors.border = to_gpui_hsla(p.arena_seam());
@@ -766,7 +743,7 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     theme.colors.muted_foreground = to_gpui_hsla(p.arena_muted());
     theme.colors.primary = to_gpui_hsla(p.arena_teal());
     theme.colors.primary_foreground = to_gpui_hsla(p.arena_active_clip_text());
-    theme.colors.primary_hover = to_gpui_hsla(p.arena_teal_bright());
+    theme.colors.primary_hover = to_gpui_hsla(p.accent_hover());
     theme.colors.primary_active = to_gpui_hsla(p.arena_teal());
     theme.colors.secondary = to_gpui_hsla(p.arena_control());
     theme.colors.secondary_foreground = to_gpui_hsla(p.arena_text());
@@ -774,18 +751,27 @@ pub fn sync_gpui_component_theme(studio: &StudioTheme, cx: &mut gpui::App) {
     theme.colors.secondary_active = to_gpui_hsla(p.arena_control_hover());
     theme.colors.accent = to_gpui_hsla(p.arena_control());
     theme.colors.accent_foreground = to_gpui_hsla(p.arena_text());
+    theme.colors.list = to_gpui_hsla(p.arena_panel());
+    theme.colors.list_even = to_gpui_hsla(p.arena_clip_title());
+    theme.colors.list_head = to_gpui_hsla(p.arena_header());
+    theme.colors.list_hover = to_gpui_hsla(p.arena_control());
+    theme.colors.list_active = to_gpui_hsla(p.arena_control_hover());
+    theme.colors.list_active_border = to_gpui_hsla(p.arena_teal_bright());
     theme.colors.tab_bar = to_gpui_hsla(p.arena_header());
     theme.colors.tab_bar_segmented = to_gpui_hsla(p.arena_well());
     theme.colors.tab = gpui::transparent_black();
     theme.colors.tab_foreground = to_gpui_hsla(p.arena_muted());
     theme.colors.tab_active = to_gpui_hsla(p.arena_panel());
     theme.colors.tab_active_foreground = to_gpui_hsla(p.arena_text());
-    theme.colors.input = to_gpui_hsla(p.arena_well());
+    theme.colors.input = to_gpui_hsla(p.hairline());
+    theme.colors.selection = to_gpui_hsla_alpha(p.arena_teal(), 0.24);
     theme.colors.caret = to_gpui_hsla(p.arena_teal_bright());
     theme.colors.scrollbar = to_gpui_hsla(p.arena_well());
-    theme.colors.scrollbar_thumb = to_gpui_hsla(p.arena_control());
-    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.arena_control_hover());
+    theme.colors.scrollbar_thumb = to_gpui_hsla_alpha(p.arena_dim(), 0.72);
+    theme.colors.scrollbar_thumb_hover = to_gpui_hsla(p.arena_muted());
     theme.colors.danger = to_gpui_hsla(p.arena_red());
+    theme.colors.danger_hover = to_gpui_hsla(Color::hex(0xc52335));
+    theme.colors.danger_active = to_gpui_hsla(Color::hex(0xaa1f34));
     theme.colors.danger_foreground = to_gpui_hsla(p.destructive_foreground);
     theme.colors.ring = to_gpui_hsla(p.arena_teal_bright());
 }
@@ -877,5 +863,102 @@ mod tests {
         assert_eq!(theme.fonts.cjk_fallback, "Noto Sans CJK SC");
         assert_eq!(theme.fonts.mono_telemetry, "JetBrains Mono");
         assert_eq!(theme.fonts.serif_editorial, "Lora");
+    }
+}
+
+#[cfg(test)]
+mod console_contrast {
+    use super::*;
+
+    #[test]
+    fn desktop_type_is_pixel_aligned_monotonic_and_bounded() {
+        for scale in [1., 1.25, 1.5, 1.75, 2., 2.25, 3.] {
+            for width in [960., 1200., 1600., 3440.] {
+                for base in [8., 8.5, 9., 9.5, 10., 10.5, 11., 11.5, 12., 14., 18.] {
+                    for fixed in [true, false] {
+                        let [dense, normal, large] = [
+                            TextDensity::Compact,
+                            TextDensity::Standard,
+                            TextDensity::Large,
+                        ]
+                        .map(|density| DeskType::new(density, width, scale).size(base, fixed));
+                        assert!(dense <= normal && normal <= large);
+                        assert!(normal >= 10. && large <= base.max(11.) + 2.51);
+                        assert!(fixed || normal >= 10.6);
+                        for value in [dense, normal, large] {
+                            let pixels = scale * value;
+                            assert!((pixels - pixels.round()).abs() < 0.0001);
+                        }
+                        if fixed && width == 960. {
+                            assert!(large <= base.max(11.) + 0.5);
+                        }
+                    }
+                }
+            }
+        }
+        let fallback = DeskType::new(TextDensity::default(), f32::NAN, f32::NAN);
+        assert_eq!(fallback.size(f32::NAN, false), 13.);
+    }
+
+    #[test]
+    fn small_console_labels_have_extra_contrast_even_on_hover() {
+        for p in [StudioPalette::DARK_STUDIO, StudioPalette::WARM_LIGHT] {
+            for bg in [
+                p.arena_control_hover(),
+                p.arena_control(),
+                p.arena_seam(),
+                p.arena_well(),
+            ] {
+                for (fg, minimum) in [
+                    (p.arena_text(), 9.),
+                    (p.arena_muted(), 6.5),
+                    (p.arena_dim(), 5.5),
+                ] {
+                    assert!(fg.contrast_ratio(bg) >= minimum, "{fg} on {bg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_controls_and_labels_readable_on_both_desks() {
+        for mode in [ThemeMode::DarkStudio, ThemeMode::WarmLight] {
+            for accent in Accent::ALL {
+                let mut theme = StudioTheme::new(mode);
+                theme.palette.accent = accent;
+                let p = theme.palette;
+                for fill in [p.arena_teal(), p.accent_hover(), p.arena_amber()] {
+                    assert!(p.arena_active_clip_text().contrast_ratio(fill) >= 4.5);
+                }
+                assert!(p.destructive_foreground.contrast_ratio(p.arena_red()) >= 4.5);
+                for bg in [
+                    p.arena_header(),
+                    p.arena_panel(),
+                    p.arena_control(),
+                    p.arena_control_hover(),
+                    p.arena_well(),
+                    p.arena_menu_bar(),
+                    p.arena_clip_title(),
+                    p.arena_seam(),
+                ] {
+                    for fg in [
+                        p.arena_text(),
+                        p.arena_muted(),
+                        p.arena_dim(),
+                        p.arena_teal_bright(),
+                        p.arena_amber_text(),
+                        p.arena_red_text(),
+                    ] {
+                        let ratio = fg.contrast_ratio(bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{mode:?} {accent:?}: {fg} on {bg} = {ratio:.2}"
+                        );
+                    }
+                }
+                theme.toggle_mode();
+                assert_eq!(theme.palette.accent, accent);
+            }
+        }
     }
 }
