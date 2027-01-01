@@ -1,9 +1,9 @@
 //! Explicit, independent stage selections for offline reference sheets.
 //! Times label frames only: they never drive a clock, seek or transport.
-use super::{plain_path, Path};
+use super::{plain_path, Path, MAX_FRAMES};
 #[cfg(test)]
 use crate::smart_assist::TrackRole;
-use crate::workspace::{StudioWorkspace, STAGE_COLUMNS, STAGE_LAYERS};
+use crate::workspace::{StudioWorkspace, STAGE_LAYERS};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{fs, io::Read};
@@ -29,7 +29,7 @@ pub(super) struct Frame {
     bpm: Option<f64>,
 }
 
-pub(super) fn read(path: &Path) -> Result<Vec<Frame>, String> {
+pub(super) fn read(path: &Path, stage_columns: u16) -> Result<Vec<Frame>, String> {
     if !path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -42,10 +42,10 @@ pub(super) fn read(path: &Path) -> Result<Vec<Frame>, String> {
     fs::File::open(path)
         .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("Cannot read frame plan: {e}"))?;
-    parse(&bytes)
+    parse(&bytes, stage_columns)
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Frame>, String> {
+fn parse(bytes: &[u8], stage_columns: u16) -> Result<Vec<Frame>, String> {
     // Struct sequences are not part of this protocol. Keep raw objects so
     // serde can reject duplicate keys rather than losing them in a Value.
     if bytes.len() as u64 > LIMIT || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{')
@@ -54,8 +54,10 @@ fn parse(bytes: &[u8]) -> Result<Vec<Frame>, String> {
     }
     let plan: Plan<'_> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Invalid frame plan JSON ({}:{})", e.line(), e.column()))?;
-    if plan.version != 1 || !(1..=20).contains(&plan.frames.len()) {
-        return Err("Expected frame plan version 1 and 1–20 frames".into());
+    if plan.version != 1 || !(1..=MAX_FRAMES).contains(&plan.frames.len()) {
+        return Err(format!(
+            "Expected frame plan version 1 and 1–{MAX_FRAMES} frames"
+        ));
     }
     let mut frames = Vec::with_capacity(plan.frames.len());
     let mut previous = 0;
@@ -64,7 +66,6 @@ fn parse(bytes: &[u8]) -> Result<Vec<Frame>, String> {
         let frame: Frame = serde_json::from_str(raw.get()).map_err(|_| bad_frame())?;
         if !raw.get().starts_with('{')
             || !(previous..=86_400_000).contains(&frame.at_ms)
-            || frame.columns.iter().any(|&col| col > STAGE_COLUMNS)
             || frame
                 .opacity
                 .iter()
@@ -76,6 +77,11 @@ fn parse(bytes: &[u8]) -> Result<Vec<Frame>, String> {
         {
             return Err(bad_frame());
         }
+        // Validate the entire plan before selecting a still. An out-of-show
+        // address is an error, not an empty slot or an offline source.
+        frame
+            .check_columns(stage_columns)
+            .map_err(|error| format!("{}: {error}", bad_frame()))?;
         previous = frame.at_ms;
         frames.push(frame);
     }
@@ -83,12 +89,25 @@ fn parse(bytes: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 impl Frame {
+    fn check_columns(&self, stage_columns: u16) -> Result<(), String> {
+        for (row, &column) in self.columns.iter().enumerate() {
+            if column > stage_columns {
+                return Err(format!(
+                    "layer {} requests column {column}, but this show has {stage_columns} columns",
+                    row + 1
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// None marks a missing source, never an instruction to reuse a prior
     /// picture. Only a zero column means an intentionally empty layer.
     pub(super) fn scene(
         &self,
         project: &StudioWorkspace,
     ) -> Result<Option<StudioWorkspace>, String> {
+        self.check_columns(project.stage_columns())?;
         let mut ws = project.clone();
         ws.eject_all_arena_layers();
         for (i, layer) in STAGE_LAYERS.into_iter().enumerate() {
@@ -123,6 +142,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::{MAX_DECKS, STAGE_COLUMNS};
     use serde_json::{json, Value};
     use tempfile::tempdir;
 
@@ -136,7 +156,7 @@ mod tests {
 
     fn invalid(value: Value) {
         assert!(
-            parse(&serde_json::to_vec(&value).unwrap()).is_err(),
+            parse(&serde_json::to_vec(&value).unwrap(), STAGE_COLUMNS).is_err(),
             "{value}"
         );
     }
@@ -147,7 +167,12 @@ mod tests {
             invalid(plan(vec![frame(); count]));
         }
         let valid = plan(vec![frame(); 20]);
-        assert_eq!(parse(valid.to_string().as_bytes()).unwrap().len(), 20);
+        assert_eq!(
+            parse(valid.to_string().as_bytes(), STAGE_COLUMNS)
+                .unwrap()
+                .len(),
+            20
+        );
         invalid(json!([1, [frame()]]));
         invalid(json!({"version":1, "frames":[frame()], "extra":true}));
         invalid(json!({"version":2, "frames":[frame()]}));
@@ -161,7 +186,7 @@ mod tests {
         ])]));
         invalid(plan(vec![Value::Null]));
         let duplicate = r#"{"version":1,"frames":[{"at_ms":0,"at_ms":0,"columns":[0,0,0,0],"opacity":[0,0,0,0]}]}"#;
-        assert!(parse(duplicate.as_bytes()).is_err());
+        assert!(parse(duplicate.as_bytes(), STAGE_COLUMNS).is_err());
         let mut late = frame();
         late["at_ms"] = json!(86_400_000);
         invalid(plan(vec![late, frame()]));
@@ -196,30 +221,60 @@ mod tests {
     }
 
     #[test]
+    fn frame_plan_uses_the_actual_deck_count_but_keeps_twenty_frames() {
+        let mut project = StudioWorkspace::new();
+        for decks in 2..=MAX_DECKS {
+            if decks > 2 {
+                project.add_deck().unwrap();
+            }
+            let last = project.stage_columns();
+            project.assign_slot_shader(0, last - 1, 1, "Last").unwrap();
+            let request = |column: u16, count| {
+                let mut selected = frame();
+                selected["columns"] = json!([column, 0, 0, 0]);
+                let bytes = serde_json::to_vec(&plan(vec![selected; count])).unwrap();
+                parse(&bytes, last)
+            };
+            let valid = request(last, 20).unwrap();
+            let scene = valid[19].scene(&project).unwrap().unwrap();
+            assert!(scene.clip_matrix.slot(0, last - 1).unwrap().active);
+            assert!(request(last, 21).is_err());
+            let error = request(last + 1, 1).err().unwrap();
+            assert!(error.contains(&format!("column {}", last + 1)), "{error}");
+            assert!(error.contains(&format!("{last} columns")), "{error}");
+            // Don't silently treat the last Deck as offline if a plan is
+            // accidentally reused with a shorter show.
+            if decks > 2 {
+                assert!(valid[0].scene(&StudioWorkspace::new()).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn read_only_regular_json_up_to_64_kib() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("frames.JSON");
         let mut data = serde_json::to_vec(&plan(vec![frame()])).unwrap();
         data.resize(LIMIT as usize, b' ');
         fs::write(&path, &data).unwrap();
-        assert_eq!(read(&path).unwrap().len(), 1);
+        assert_eq!(read(&path, STAGE_COLUMNS).unwrap().len(), 1);
         let other = dir.path().join("frames.txt");
         fs::write(&other, &data).unwrap();
-        assert!(read(&other).is_err());
+        assert!(read(&other, STAGE_COLUMNS).is_err());
         let linked = dir.path().join("linked.json");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&path, &linked).unwrap();
         #[cfg(windows)]
         let _ = std::os::windows::fs::symlink_file(&path, &linked);
         if linked.exists() {
-            assert!(read(&linked).is_err());
+            assert!(read(&linked, STAGE_COLUMNS).is_err());
         }
         data.push(b' ');
         fs::write(&path, data).unwrap();
-        assert!(read(&path).is_err());
+        assert!(read(&path, STAGE_COLUMNS).is_err());
         let folder = dir.path().join("folder.json");
         fs::create_dir(&folder).unwrap();
-        assert!(read(&folder).is_err());
+        assert!(read(&folder, STAGE_COLUMNS).is_err());
     }
 
     #[test]
@@ -233,7 +288,11 @@ mod tests {
         for columns in [[11, 0, 0, 0], [0, 11, 0, 0]] {
             let mut selected = frame();
             selected["columns"] = json!(columns);
-            let plan = parse(&serde_json::to_vec(&plan(vec![selected])).unwrap()).unwrap();
+            let plan = parse(
+                &serde_json::to_vec(&plan(vec![selected])).unwrap(),
+                ws.stage_columns(),
+            )
+            .unwrap();
             assert!(plan[0].scene(&ws).unwrap().is_none());
         }
     }
@@ -256,7 +315,11 @@ mod tests {
         first["bpm"] = json!(40);
         let second = json!({"at_ms":0,"columns":[0,0,20,11],"opacity":[null,null,0,1],"master":null,"crossfader":null,"bpm":null});
         let last = json!({"at_ms":86400000,"columns":[0,0,0,0],"opacity":[null,null,null,null]});
-        let frames = parse(&serde_json::to_vec(&plan(vec![first, second, last])).unwrap()).unwrap();
+        let frames = parse(
+            &serde_json::to_vec(&plan(vec![first, second, last])).unwrap(),
+            project.stage_columns(),
+        )
+        .unwrap();
         let a = frames[0].scene(&project).unwrap().unwrap();
         let b = frames[1].scene(&project).unwrap().unwrap();
         let c = frames[2].scene(&project).unwrap().unwrap();

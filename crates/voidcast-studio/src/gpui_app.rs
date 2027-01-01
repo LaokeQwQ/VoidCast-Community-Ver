@@ -1956,7 +1956,8 @@ impl VoidCastStudioView {
                     MidiAction::StepRelative { target, delta } => {
                         apply_midi_fader(&mut self.workspace, target, delta, true);
                     }
-                    MidiAction::Trigger { target, pressed } if pressed => match target {
+                    MidiAction::Trigger { target, pressed: true }
+                        if target.available_in(self.workspace.stage_columns()) => match target {
                         t if t.is_phrase() => {
                             reject_phrase_light = !self.handle_phrase_note(t, &mut phrase_notes);
                         }
@@ -3909,7 +3910,7 @@ impl VoidCastStudioView {
     }
 
     fn fire_live_column(&mut self, col: u16) {
-        if self.midi_routing() != MidiRouting::Perform {
+        if col >= self.workspace.stage_columns() || self.midi_routing() != MidiRouting::Perform {
             return;
         }
         self.launch.clear();
@@ -3952,11 +3953,14 @@ impl VoidCastStudioView {
     // Pointer and mapped MIDI pads share this gate. In particular, restoring
     // an unbound show placeholder must not open a default input.
     fn fire_live_pad(&mut self, layer: u16, col: u16) {
-        if self.midi_routing() != MidiRouting::Perform {
+        if col >= self.workspace.stage_columns()
+            || !STAGE_LAYERS.contains(&layer)
+            || self.midi_routing() != MidiRouting::Perform
+        {
             return;
         }
-        self.launch.clear();
         let Some(slot) = self.workspace.clip_matrix.slot(layer, col) else { return; };
+        self.launch.clear();
         if self.waiting_spout_layer() == Some(layer) {
             self.flash(self.tr(crate::msg::shared::SPOUT_WAITING_STOP_RECEIVING_FIRST));
             return;

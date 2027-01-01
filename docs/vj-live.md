@@ -23,6 +23,7 @@ With **Play now** selected, a click on a thumbnail restarts its clip. A click on
 ## Organize the desk
 
 - **Decks:** Click **+** beside the tabs to add a page. Right-click a tab and choose **Name and color…** to mark a section of the set. Each Deck has ten columns. You can have up to six. Switching Decks doesn’t stop playback.
+- **Controllers:** MIDI mappings and OSC target absolute columns. Column 21 is the first column on Deck 3. In a two-Deck show, pressing that MIDI note won't launch a clip or cancel a queued change. To review all pages at once, use `--inspect-show` with `--contact-sheet`.
 - **Layers:** Right-click a layer name and open **Layer order**. Bring a logo to the front or send a background to the back. Layer numbers and MIDI assignments stay the same. The change affects the live picture.
 - **Selection:** Choose **Select** and click two opposite corners. Shift-click inside the range to exclude a pad or add it back. Shift-click outside to extend the range. Press Esc to leave selection mode.
 - **Load:** Turn on **Settings → General → Performance meter**. If temperatures aren’t available, check utilization and playback. A missing reading does not mean zero.

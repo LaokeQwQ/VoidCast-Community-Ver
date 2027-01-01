@@ -23,6 +23,7 @@ pub(super) fn led_velocity(
     // A mouse, hotkey or emergency cut can change the actual latch between
     // MIDI presses. Legacy Value notes have no toggle state at all.
     let on = match binding.target {
+        target if !target.available_in(ws.stage_columns()) => false,
         MidiTarget::Blackout => ws.arena.blackout,
         MidiTarget::Freeze => ws.arena.freeze_hold,
         MidiTarget::LayerBypass(layer) if track_index_for_layer(layer).is_some() => {
@@ -84,6 +85,26 @@ mod tests {
         ws.arena.freeze_hold = true;
         assert_eq!(led_velocity(&router, &ws, 0x9f, 82, 96), 7);
         assert_eq!(led_velocity(&router, &ws, 0x90, 82, 7), 96);
+    }
+
+    #[test]
+    fn unmapped_deck_notes_remain_idle_until_the_page_exists() {
+        let mut ws = StudioWorkspace::new();
+        for target in [MidiTarget::ClipTrigger(4, 20), MidiTarget::ColumnTrigger(20)] {
+            let mut router = UserMidiRouter::new();
+            router.upsert_binding(MidiBinding {
+                mode: MidiBindMode::Piano,
+                ..note(target)
+            });
+            assert_eq!(led_velocity(&router, &ws, 0x9f, 82, 96), 7);
+        }
+        ws.add_deck().unwrap();
+        let mut router = UserMidiRouter::new();
+        router.upsert_binding(MidiBinding {
+            mode: MidiBindMode::Piano,
+            ..note(MidiTarget::ColumnTrigger(20))
+        });
+        assert_eq!(led_velocity(&router, &ws, 0x9f, 82, 96), 96);
     }
 
     #[test]

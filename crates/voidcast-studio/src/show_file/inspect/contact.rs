@@ -1,12 +1,13 @@
 //! Reference frames for the Studio columns or an explicit frame plan. The atlas
-//! uses 5 × 4 tiles in request order; alpha zero means "not rendered",
+//! uses five tiles per row in request order, with a fixed four rows for
+//! explicit plans. Alpha zero means "not rendered",
 //! distinct from a deliberately black, opaque look. Never publish a
 //! partial composite with a placeholder image for a missing texture.
-use super::{frames, plain_path, LoadedShow, NamedTempFile, Path};
+use super::{frames, plain_path, LoadedShow, NamedTempFile, Path, MAX_FRAMES};
 use crate::{
     gpu_preview::{visual_signal, GpuPreviewPipeline, THUMB_HEIGHT, THUMB_WIDTH},
     telemetry::TelemetryBank,
-    workspace::{ClipTransport, StudioWorkspace, STAGE_COLUMNS, STAGE_LAYERS},
+    workspace::{ClipTransport, StudioWorkspace, STAGE_LAYERS},
 };
 use image::{codecs::png::PngEncoder, ImageEncoder};
 use std::{
@@ -19,8 +20,7 @@ use voidcast_native::{
 };
 
 const ACROSS: u32 = 5;
-const WIDTH: u32 = THUMB_WIDTH * ACROSS;
-const HEIGHT: u32 = THUMB_HEIGHT * (STAGE_COLUMNS as u32).div_ceil(ACROSS);
+const POSTER_LIMIT: usize = MAX_FRAMES * STAGE_LAYERS.len();
 type Poster = (u32, u32, Arc<Vec<u8>>);
 
 const SNAPSHOT_SEC: f32 = 1.25;
@@ -32,11 +32,20 @@ struct Layout {
     across: u32,
 }
 
-const GRID: Layout = Layout {
-    tile: [THUMB_WIDTH, THUMB_HEIGHT],
-    canvas: [WIDTH, HEIGHT],
-    across: ACROSS,
-};
+impl Layout {
+    const fn grid(count: u16) -> Self {
+        Self {
+            tile: [THUMB_WIDTH, THUMB_HEIGHT],
+            canvas: [
+                THUMB_WIDTH * ACROSS,
+                THUMB_HEIGHT * (count as u32).div_ceil(ACROSS),
+            ],
+            across: ACROSS,
+        }
+    }
+}
+
+const PLAN_GRID: Layout = Layout::grid(MAX_FRAMES as u16);
 
 fn shader_time(t: ClipTransport) -> f32 {
     let (lo, hi) = t.range();
@@ -81,7 +90,7 @@ fn compose(
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     let mut renderer = OffscreenStageRenderer::new();
     let telemetry = TelemetryBank::new();
-    let mut posters = HashMap::new();
+    let mut posters = HashMap::<_, (usize, Option<Poster>)>::new();
     // These are static references, not simulation of a live track.
     // Use the same project, clock phase, knobs, racks and transform for all.
     let arena = &project.arena;
@@ -95,7 +104,7 @@ fn compose(
         },
         gamma: arena.edge_blend_gamma,
     };
-    let count = plan.map_or(usize::from(STAGE_COLUMNS), |frames| frames.len());
+    let count = plan.map_or(usize::from(project.stage_columns()), |frames| frames.len());
     if count > (layout.across * (height / th)) as usize {
         return Err("Too many references for output size".into());
     }
@@ -115,6 +124,14 @@ fn compose(
             scene
         };
         let mut params = GpuPreviewPipeline::build_composite_params(&ws, &telemetry, SNAPSHOT_SEC);
+        // Keep the two-Deck poster budget. Under pressure retain the last
+        // 19 tiles' sources (at most 76), including any shared backgrounds.
+        // This leaves room for all four layers of the next tile.
+        if posters.len() + STAGE_LAYERS.len() > POSTER_LIMIT {
+            posters.retain(|_, (last_used, _)| tile - *last_used < MAX_FRAMES);
+        }
+        // Program supplies the stacking order in params.layer_order. Textures
+        // and transport stay on their physical layers, even after a reorder.
         for (index, layer) in STAGE_LAYERS.into_iter().enumerate() {
             renderer.set_layer_use_texture(index, false);
             // Each layer may be playing a different column. Resolve the same
@@ -137,13 +154,13 @@ fn compose(
             let Some(path) = slot.media_path.as_deref() else {
                 continue;
             };
-            // A file can appear at several distinct in-points. Still bounded
-            // by 80 thumbnail entries or four sources for one full-size frame.
+            // A file can appear at several distinct in-points.
             let start = slot.transport.range().0;
-            let Some((w, h, data)) = posters
+            let (last_used, cached) = posters
                 .entry((path.to_owned(), start.to_bits()))
-                .or_insert_with(|| load(path, start))
-            else {
+                .or_insert_with(|| (tile, load(path, start)));
+            *last_used = tile;
+            let Some((w, h, data)) = cached else {
                 continue 'tile;
             };
             renderer.upload_layer_texture(index, *w, *h, data);
@@ -184,9 +201,11 @@ pub(super) fn write(
     }
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     let dir = path.parent().ok_or("Expected a target directory")?;
-    let frames = plan.map(frames::read).transpose()?;
     let mut ws = StudioWorkspace::new();
     show.apply(&mut ws, true)?;
+    let frames = plan
+        .map(|file| frames::read(file, ws.stage_columns()))
+        .transpose()?;
     // A single still follows exactly the requested row of the same frame plan.
     // Never inflate an atlas tile or render a full atlas at print resolution.
     let (selection, layout) = if let Some((index, width)) = still {
@@ -206,8 +225,10 @@ pub(super) fn write(
                 across: 1,
             },
         )
+    } else if let Some(frames) = frames.as_deref() {
+        (Some(frames), PLAN_GRID)
     } else {
-        (frames.as_deref(), GRID)
+        (None, Layout::grid(ws.stage_columns()))
     };
     let pixels = compose(&ws, selection, layout, |file, start| {
         poster(file, start, layout.tile)
@@ -231,12 +252,16 @@ mod tests {
     use super::*;
     use crate::show_file::{inspect, Pad, Show};
     use crate::smart_assist::TrackRole;
+    use crate::workspace::{LayerMove, MAX_DECKS};
     use std::fs;
     use tempfile::tempdir;
 
     fn fixture(dir: &Path) -> String {
-        let ws = StudioWorkspace::new();
-        let mut show = Show::capture(&ws, dir).unwrap();
+        fixture_from(dir, &StudioWorkspace::new())
+    }
+
+    fn fixture_from(dir: &Path, ws: &StudioWorkspace) -> String {
+        let mut show = Show::capture(ws, dir).unwrap();
         show.track_layout.as_mut().unwrap().tracks[3].role = Some(TrackRole::Material);
         show.clips.clear();
         show.master = 1.;
@@ -288,8 +313,9 @@ mod tests {
     fn posters_keep_source_bounds_and_alpha_within_the_tile_budget() {
         let temp = tempdir().unwrap();
         fixture(temp.path());
-        let read =
-            |name: &str| poster(temp.path().join(name).to_str().unwrap(), 0., GRID.tile).unwrap();
+        let read = |name: &str| {
+            poster(temp.path().join(name).to_str().unwrap(), 0., PLAN_GRID.tile).unwrap()
+        };
         let (w, h, _) = read("red.png");
         assert_eq!((w, h), (48, 27));
         let (w, h, data) = read("overlay.png");
@@ -345,6 +371,173 @@ mod tests {
         assert!(inspect::run(&args, &mut out).is_err());
         assert!(out.is_empty());
         assert_eq!(fs::read(&png).unwrap(), before);
+    }
+
+    #[test]
+    fn six_decks_keep_absolute_columns_and_physical_layers_in_both_grids() {
+        let temp = tempdir().unwrap();
+        let mut ws = StudioWorkspace::new();
+        for _ in 2..MAX_DECKS {
+            ws.add_deck().unwrap();
+        }
+        ws.select_deck(5);
+        ws.move_layer(0, LayerMove::Top).unwrap();
+        let input = fixture_from(temp.path(), &ws);
+        let mut show: Show = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+        // Red above a blue overlay in C60. C59 has an undecodable file;
+        // C21 is the first column outside a legacy show's two Decks.
+        for pad in &mut show.clips {
+            pad.col = match pad.col {
+                0 => 59,
+                1 => 58,
+                19 => 20,
+                other => other,
+            };
+        }
+        fs::write(&input, serde_json::to_vec(&show).unwrap()).unwrap();
+        let atlas = temp.path().join("columns.png");
+        let mut report = Vec::new();
+        inspect::run(
+            &[
+                "--inspect-show",
+                &input,
+                "--contact-sheet",
+                atlas.to_str().unwrap(),
+            ]
+            .map(str::to_owned),
+            &mut report,
+        )
+        .unwrap();
+        let atlas = image::open(atlas).unwrap().to_rgba8();
+        assert_eq!(atlas.dimensions(), (1280, 1728));
+        let sample = |sheet: &image::RgbaImage, i: u32| {
+            sheet
+                .get_pixel(
+                    i % ACROSS * THUMB_WIDTH + THUMB_WIDTH * 7 / 8,
+                    i / ACROSS * THUMB_HEIGHT + THUMB_HEIGHT / 2,
+                )
+                .0
+        };
+        for i in [0, 19, 57, 58] {
+            assert_eq!(sample(&atlas, i), [0; 4], "tile {i}");
+        }
+        assert_eq!(sample(&atlas, 17)[3], 255);
+        assert_eq!(sample(&atlas, 20)[3], 255);
+        let red = sample(&atlas, 59);
+        assert!(red[3] == 255 && red[0] > red[2], "{red:?}");
+
+        let plan = temp.path().join("frames.json");
+        let output = temp.path().join("frames.png");
+        fs::write(
+            &plan,
+            br#"{"version":1,"frames":[
+            {"at_ms":0,"columns":[60,60,0,0],"opacity":[null,null,null,null]},
+            {"at_ms":1,"columns":[60,60,0,0],"opacity":[0,null,null,null]},
+            {"at_ms":2,"columns":[0,59,0,0],"opacity":[null,null,null,null]}
+        ]}"#,
+        )
+        .unwrap();
+        let mut explicit_report = Vec::new();
+        inspect::run(
+            &[
+                "--inspect-show",
+                &input,
+                "--frames",
+                plan.to_str().unwrap(),
+                "--contact-sheet",
+                output.to_str().unwrap(),
+            ]
+            .map(str::to_owned),
+            &mut explicit_report,
+        )
+        .unwrap();
+        assert_eq!(report, explicit_report);
+        let explicit = image::open(output).unwrap().to_rgba8();
+        assert_eq!(explicit.dimensions(), (1280, 576));
+        assert_eq!(sample(&explicit, 0), red);
+        let blue = sample(&explicit, 1);
+        assert!(blue[3] == 255 && blue[2] > blue[0], "{blue:?}");
+        assert_eq!(sample(&explicit, 2), [0; 4]);
+        assert_eq!(sample(&explicit, 19), [0; 4]);
+    }
+
+    #[test]
+    fn extended_sheet_bounds_poster_memory_and_reuses_shared_backgrounds() {
+        let mut ws = StudioWorkspace::new();
+        for _ in 2..MAX_DECKS {
+            ws.add_deck().unwrap();
+        }
+        ws.set_track_role(4, TrackRole::Material).unwrap();
+        for column in 0..ws.stage_columns() {
+            for layer in STAGE_LAYERS {
+                let file = if layer == 0 {
+                    "background.png".to_owned()
+                } else {
+                    format!("{layer}-{column}.png")
+                };
+                ws.place_slot_media(layer, column, file, "Tile".into(), "PNG".into(), (16, 9))
+                    .unwrap();
+            }
+        }
+        let grid = Layout {
+            tile: [16, 9],
+            canvas: [80, 108],
+            across: ACROSS,
+        };
+        let mut posters = Vec::new();
+        let mut backgrounds = 0;
+        let atlas = compose(&ws, None, grid, |name, _| {
+            if name == "background.png" {
+                backgrounds += 1;
+            }
+            let data = Arc::new(vec![255; 16 * 9 * 4]);
+            posters.push(Arc::downgrade(&data));
+            assert!(posters.iter().filter(|p| p.strong_count() > 0).count() <= 80);
+            Some((16, 9, data))
+        })
+        .unwrap();
+        assert!(atlas.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert_eq!(backgrounds, 1);
+        assert_eq!(posters.len(), 1 + 60 * 3);
+        assert!(posters.iter().all(|p| p.strong_count() == 0));
+    }
+
+    #[test]
+    fn still_rejects_out_of_show_columns_even_in_unselected_frames() {
+        let temp = tempdir().unwrap();
+        let input = fixture(temp.path());
+        let plan = temp.path().join("frames.json");
+        let output = temp.path().join("still.png");
+        fs::write(
+            &plan,
+            br#"{"version":1,"frames":[
+            {"at_ms":0,"columns":[1,0,0,0],"opacity":[null,null,null,null]},
+            {"at_ms":1,"columns":[0,0,0,21],"opacity":[null,null,null,null]}
+        ]}"#,
+        )
+        .unwrap();
+        let mut report = Vec::new();
+        let error = inspect::run(
+            &[
+                "--inspect-show",
+                &input,
+                "--frames",
+                plan.to_str().unwrap(),
+                "--still",
+                "1",
+                "1280",
+                output.to_str().unwrap(),
+            ]
+            .map(str::to_owned),
+            &mut report,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("frame 2") && error.contains("column 21"),
+            "{error}"
+        );
+        assert!(error.contains("20 columns"), "{error}");
+        assert!(!output.exists() && report.is_empty());
     }
 
     #[test]
@@ -489,7 +682,7 @@ mod tests {
         }
         let mut ws = StudioWorkspace::new();
         for l in STAGE_LAYERS {
-            for c in 0..STAGE_COLUMNS {
+            for c in 0..ws.stage_columns() {
                 ws.clear_slot(l, c).unwrap();
             }
         }
@@ -522,14 +715,16 @@ mod tests {
         show.apply(&mut ws, true).unwrap();
         assert!(ws.is_launchable_column(2));
         let mut starts = Vec::new();
-        let pixels = compose(&ws, None, GRID, |path, start| {
+        let grid = Layout::grid(ws.stage_columns());
+        let pixels = compose(&ws, None, grid, |path, start| {
             assert!(path.ends_with("two.gif"));
             starts.push(start);
-            poster(path, start, GRID.tile)
+            poster(path, start, grid.tile)
         })
         .unwrap();
         assert_eq!(starts, [0., 0.75]);
-        let atlas = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels).unwrap();
+        let [width, height] = grid.canvas;
+        let atlas = image::RgbaImage::from_raw(width, height, pixels).unwrap();
         let center = |i: u32| {
             atlas
                 .get_pixel(i * THUMB_WIDTH + THUMB_WIDTH / 2, THUMB_HEIGHT / 2)
@@ -604,7 +799,7 @@ mod tests {
             .unwrap();
         ws.arena.blackout = true;
         let mut count = 0;
-        let atlas = compose(&ws, None, GRID, |_, _| {
+        let atlas = compose(&ws, None, Layout::grid(ws.stage_columns()), |_, _| {
             count += 1;
             None
         })

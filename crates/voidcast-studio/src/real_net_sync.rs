@@ -296,7 +296,10 @@ impl LiveNetSyncSnapshot {
         signals: crate::workspace::PictureSignals,
         failed: impl Fn((u16, u16)) -> bool,
     ) -> usize {
-        use crate::workspace::{stage_layer, StudioMode, STAGE_COLUMNS};
+        use crate::workspace::{stage_layer, StudioMode};
+        // Parsing knows the protocol limit. Only the receiving show knows
+        // which pages are available when this packet reaches the desk.
+        let columns = usize::from(ws.stage_columns());
         use NetSyncCommand::*;
         let live = outputs_active || ws.mode == StudioMode::OnAir;
         let mut rejected = 0;
@@ -312,14 +315,14 @@ impl LiveNetSyncSnapshot {
             // restore the picture. Faders, FX and note-off alone remain free.
             let mut route = (live && group.iter().any(|cmd| match *cmd {
                 TriggerColumn(_) => true,
-                TriggerClip { layer, col, active: true } => col < usize::from(STAGE_COLUMNS)
+                TriggerClip { layer, col, active: true } => col < columns
                     && stage_layer(layer).is_some_and(|l| ws.picture_pad(l, col as u16)),
                 _ => false,
             })).then(|| signals.route(ws));
             let initial = route;
             if !group.iter().all(|cmd| match *cmd {
                 TriggerClip { layer, col, active: true } => {
-                    let valid = col < usize::from(STAGE_COLUMNS) && stage_layer(layer)
+                    let valid = col < columns && stage_layer(layer)
                         .is_some_and(|model| {
                             ws.can_trigger_remote_clip(model, col as u16)
                                 && !ws.failed_launch(model, col as u16, &failed)
@@ -332,7 +335,7 @@ impl LiveNetSyncSnapshot {
                 // Column GO follows the local scene rules. In particular it
                 // skips manual pads rather than treating them as direct hits.
                 TriggerColumn(c) => {
-                    c < usize::from(STAGE_COLUMNS)
+                    c < columns
                         && !ws.failed_column(c as u16, &failed)
                         && match &mut route {
                             Some(r) => r.project_column(ws, c as u16),
@@ -1871,7 +1874,7 @@ fn map_resolume_osc_address(
         _ => return None,
     };
     if !val_f.is_finite() { return None; }
-    let valid_column = |index: usize| index < usize::from(crate::workspace::STAGE_COLUMNS);
+    let valid_column = |index: usize| index < usize::from(crate::workspace::MAX_STAGE_COLUMNS);
     let valid_layer = |index: usize| crate::workspace::stage_layer(index).is_some();
 
     match address {
@@ -2586,7 +2589,7 @@ mod tests {
     #[test]
     fn rejects_invalid_controls_before_they_can_change_program() {
         for addr in ["/composition/layers/5/clips/1/connect", "/composition/columns/65537/connect",
-            "/composition/layers/0/video/opacity", "/composition/columns/21/connect"] {
+            "/composition/layers/0/video/opacity", "/composition/columns/61/connect"] {
             assert!(parse_osc_packet(&build_osc_int_packet(addr,1)).is_empty());
         }
         let mut master = build_osc_float_packet("/composition/master", f32::NAN);
@@ -2632,6 +2635,36 @@ mod tests {
     }
 
     #[test]
+    fn osc_extra_deck_launches_revalidate_the_entire_group_against_the_open_show() {
+        use crate::workspace::{StudioWorkspace, MAX_DECKS, MAX_STAGE_COLUMNS};
+
+        let last = MAX_STAGE_COLUMNS - 1;
+        let fade = build_osc_float_packet("/composition/master", 0.25);
+        for addr in ["/composition/layers/4/clips/60/connect", "/composition/columns/60/connect"] {
+            let hub = fixture_hub();
+            let mut ws = StudioWorkspace::new();
+            ws.arena.master_opacity = 0.9;
+            ws.set_track_role(4, crate::smart_assist::TrackRole::Material).unwrap();
+            let go = build_osc_int_packet(addr, 1);
+            let packet = bundle(&[&fade, &go]);
+            let cmds = parse_osc_packet(&packet);
+            assert_eq!(cmds.len(), 2, "{addr}");
+            hub.state.lock().unwrap().apply_osc_commands(cmds.clone());
+            assert_eq!(hub.poll_snapshot().apply_controls(&mut ws), 1);
+            assert_eq!(ws.arena.master_opacity, 0.9);
+
+            for _ in ws.deck_count()..MAX_DECKS {
+                ws.add_deck().unwrap();
+            }
+            ws.assign_slot_shader(4, last, 7, "Chrome").unwrap();
+            hub.state.lock().unwrap().apply_osc_commands(cmds);
+            assert_eq!(hub.poll_snapshot().apply_controls(&mut ws), 0, "{addr}");
+            assert_eq!(ws.arena.master_opacity, 0.25);
+            assert_eq!(ws.running_slot(4).unwrap().column, last, "{addr}");
+        }
+    }
+
+    #[test]
     fn osc_column_release_keeps_the_new_go_and_fader_in_one_group() {
         use NetSyncCommand::*;
         let hub = fixture_hub();
@@ -2657,7 +2690,7 @@ mod tests {
         let press = build_osc_int_packet("/composition/columns/2/connect", 1);
         for release in [
             build_osc_int_packet("/composition/columns/0/connect", 0),
-            build_osc_int_packet("/composition/columns/21/connect", 0),
+            build_osc_int_packet("/composition/columns/61/connect", 0),
             build_osc_int_packet("/composition/columns/1/connect", -1),
             build_osc_float_packet("/composition/columns/1/connect", f32::NAN),
         ] {

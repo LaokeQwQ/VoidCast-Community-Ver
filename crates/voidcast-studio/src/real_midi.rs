@@ -115,10 +115,22 @@ pub enum MidiTarget {
 }
 
 impl MidiTarget {
+    /// A saved mapping can target a page that the current show doesn't have.
+    /// Ignore that note before converting to u16 or touching a queued launch.
+    pub(crate) fn available_in(self, columns: u16) -> bool {
+        match self {
+            Self::ClipTrigger(layer, col) => {
+                col < usize::from(columns) && crate::workspace::track_index_for_layer(layer).is_some()
+            }
+            Self::ColumnTrigger(col) => col < usize::from(columns),
+            _ => true,
+        }
+    }
+
     /// Operator-facing name only. Presets retain their zero-based model indices;
     /// the legacy scratch layer must never be presented as a live track.
     pub fn label_ui(self, english: bool) -> String {
-        use crate::workspace::{track_index_for_layer, STAGE_COLUMNS};
+        use crate::workspace::{track_index_for_layer, MAX_STAGE_COLUMNS};
 
         let s = if english { &crate::i18n::EN_US } else { &crate::i18n::ZH_CN };
         let invalid = crate::msg::get(english, crate::msg::midi::INVALID_TARGET);
@@ -140,8 +152,8 @@ impl MidiTarget {
             Self::DashboardKnob(k) => s.knob_names.get(k).copied().unwrap_or(invalid).into(),
             Self::LayerOpacity(l) => track(l, s.opacity_label),
             Self::LayerBypass(l) => track(l, crate::msg::get(english, crate::msg::shared::BYPASS)),
-            Self::ClipTrigger(l, c) if c < usize::from(STAGE_COLUMNS) => track(l, &column(c)),
-            Self::ColumnTrigger(c) if c < usize::from(STAGE_COLUMNS) => column(c),
+            Self::ClipTrigger(l, c) if self.available_in(MAX_STAGE_COLUMNS) => track(l, &column(c)),
+            Self::ColumnTrigger(c) if self.available_in(MAX_STAGE_COLUMNS) => column(c),
             Self::DrumPad(pad) => DRUM_PADS.get(pad).map_or_else(
                 || invalid.to_owned(),
                 |pad| format!("FX · {}", pad.label(english)),
@@ -1339,11 +1351,12 @@ impl BindingRecord {
             led_active_vel: self.led_active_vel.unwrap_or(127),
             led_idle_vel: self.led_idle_vel.unwrap_or(if target.is_phrase() { 0 } else { 12 }),
         };
-        use crate::workspace::{track_index_for_layer, STAGE_COLUMNS};
+        use crate::workspace::{track_index_for_layer, MAX_STAGE_COLUMNS};
         let valid_target = match binding.target {
             MidiTarget::LayerOpacity(l) | MidiTarget::LayerBypass(l) => track_index_for_layer(l).is_some(),
-            MidiTarget::ClipTrigger(l, c) => track_index_for_layer(l).is_some() && c < usize::from(STAGE_COLUMNS),
-            MidiTarget::ColumnTrigger(c) => c < usize::from(STAGE_COLUMNS),
+            target @ (MidiTarget::ClipTrigger(..) | MidiTarget::ColumnTrigger(_)) => {
+                target.available_in(MAX_STAGE_COLUMNS)
+            }
             MidiTarget::DashboardKnob(k) => k < 8,
             MidiTarget::DrumPad(pad) => pad < DRUM_PADS.len(),
             _ => true,
@@ -1397,7 +1410,7 @@ mod tests {
             assert_eq!(MidiTarget::LayerBypass(layer).label_ui(true), format!("L{track} · Bypass"));
             assert_eq!(MidiTarget::ClipTrigger(layer, 0).label_ui(false), format!("L{track} · 第 1 列"));
         }
-        let last = usize::from(crate::workspace::STAGE_COLUMNS) - 1;
+        let last = usize::from(crate::workspace::MAX_STAGE_COLUMNS) - 1;
         assert_eq!(MidiTarget::ClipTrigger(4, last).label_ui(true), format!("L4 · Column {}", last + 1));
         assert_eq!(MidiTarget::ColumnTrigger(10).label_ui(false), "第 11 列");
         assert_eq!(MidiTarget::DashboardKnob(7).label_ui(false), "D8 暗角");
@@ -1415,7 +1428,7 @@ mod tests {
             MidiTarget::LayerBypass(2),
             MidiTarget::ClipTrigger(2, 0),
             MidiTarget::LayerOpacity(usize::MAX),
-            MidiTarget::ClipTrigger(0, usize::from(crate::workspace::STAGE_COLUMNS)),
+            MidiTarget::ClipTrigger(0, usize::from(crate::workspace::MAX_STAGE_COLUMNS)),
             MidiTarget::ColumnTrigger(usize::MAX),
             MidiTarget::DashboardKnob(8),
         ] {
@@ -1938,6 +1951,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_last_deck_mappings_follow_the_current_show_size() {
+        use crate::workspace::{MAX_STAGE_COLUMNS, STAGE_COLUMNS};
+
+        let last = usize::from(MAX_STAGE_COLUMNS) - 1;
+        let mut router = UserMidiRouter::new();
+        for (note, target) in [(37, MidiTarget::ClipTrigger(4, last)), (38, MidiTarget::ColumnTrigger(last))] {
+            assert!(!target.available_in(STAGE_COLUMNS));
+            assert!(target.available_in(MAX_STAGE_COLUMNS));
+            router.arm_learn(target);
+            router.ingest_bytes([0x90, note, 127]);
+        }
+        assert_eq!(router.bindings().len(), 2);
+        let mut restored = UserMidiRouter::new();
+        restored.import_json(&router.export_json()).unwrap();
+        assert_eq!(restored.bindings(), router.bindings());
+        assert!(!MidiTarget::ClipTrigger(2, 0).available_in(MAX_STAGE_COLUMNS));
+        assert!(!MidiTarget::ColumnTrigger(usize::MAX).available_in(MAX_STAGE_COLUMNS));
+    }
+
+    #[test]
     fn invalid_stage_targets_or_modes_reject_the_whole_preset_with_a_location() {
         let mut router = UserMidiRouter::new();
         router.arm_learn(MidiTarget::ClipTrigger(4, 19));
@@ -1949,6 +1982,7 @@ mod tests {
             ("ClipTrigger:2:1", "Piano"), ("ClipTrigger:3:4", "Absolute"),
             ("LayerBypass:4", "Piano"), ("Freeze", "Absolute"),
             ("ColumnTrigger:19", "Toggle"), ("MasterOpacity", "Value"),
+            ("ClipTrigger:4:60", "Piano"), ("ColumnTrigger:60", "Value"),
         ] {
             let json = format!(r#"{{"bindings":[
                 {{"channel":1,"kind":"NoteOn","mode":"Value","target":"BpmTap"}},

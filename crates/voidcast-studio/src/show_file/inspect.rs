@@ -18,6 +18,8 @@ use std::{
 use tempfile::NamedTempFile;
 
 const USAGE: &str = "Usage: voidcast-studio --inspect-show FILE.voidshow [--collect-plan | --report OUT.json | [--frames PLAN.json] --contact-sheet NEW.png | --frames PLAN.json --still INDEX WIDTH NEW.png]";
+// Explicit plans have their own fixed capacity, independent of the Deck count.
+const MAX_FRAMES: usize = 20;
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -165,8 +167,8 @@ pub(crate) fn run(args: &[String], stdout: impl Write) -> Result<(), String> {
             let n = index
                 .parse::<usize>()
                 .ok()
-                .filter(|i| (1..=20).contains(i))
-                .ok_or("Expected a frame number in 1..20")?;
+                .filter(|i| (1..=MAX_FRAMES).contains(i))
+                .ok_or_else(|| format!("Expected a frame number in 1..{MAX_FRAMES}"))?;
             let w = match width.as_str() {
                 "1280" => 1280,
                 "1920" => 1920,
