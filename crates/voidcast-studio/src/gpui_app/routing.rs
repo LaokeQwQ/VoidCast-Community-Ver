@@ -1,7 +1,7 @@
 //! Network controls keep unsaved edits separate from active listeners.
 use super::*;
 use crate::network::{self, Inventory, NetworkSettings, Route};
-use crate::transfer::{Event, Transfer, TransferConfig};
+use crate::transfer::{Event, Failure, Transfer, TransferConfig};
 use std::net::Ipv4Addr;
 
 // The settings pane and the standalone F8 drawer have different gutters.
@@ -458,7 +458,22 @@ impl VoidCastStudioView {
                     self.network_panel.progress = None;
                     self.flash(self.tr(crate::msg::routing::VERIFIED_OPEN_F8_SHARING_FILES_STAGE));
                 }
-                Event::Error(e) => {
+                Event::Error(reason) => {
+                    let e = match reason {
+                        Failure::PublisherKey => {
+                            self.tr(crate::msg::routing::TRANSFER_KEY_REQUIRED).into()
+                        }
+                        Failure::ManifestVersion => {
+                            self.tr(crate::msg::routing::TRANSFER_REISSUE).into()
+                        }
+                        Failure::SignatureMismatch => {
+                            self.tr(crate::msg::routing::TRANSFER_MISMATCH).into()
+                        }
+                        Failure::OutdatedHelper => {
+                            self.tr(crate::msg::routing::TRANSFER_UPDATE).into()
+                        }
+                        Failure::Detail(message) => message,
+                    };
                     self.network_panel.failure = Some(e.clone());
                     self.network_panel.progress = None;
                     self.network_panel.busy = false;

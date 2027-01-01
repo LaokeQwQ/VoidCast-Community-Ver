@@ -63,7 +63,7 @@ type FFGLBridgeHook interface {
 	ShutdownPlugin(handle uint64) error
 }
 
-// LicenseLease defines offline Ed25519 subscription lease validation with venue grace periods.
+// LicenseLease defines offline subscription lease validation with venue grace periods.
 type LicenseLease interface {
 	IsProLicensed() bool
 	InVenueGracePeriod() bool

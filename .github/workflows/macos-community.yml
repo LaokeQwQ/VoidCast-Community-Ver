@@ -41,8 +41,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Match the Windows release toolchain and retain macOS 12 support.
+          go-version: "1.26.12"
           cache: false
+      - name: Test the signed media flow on the native architecture
+        env:
+          CGO_ENABLED: "0"
+        run: go test -mod=readonly -count=1 ./internal/transfer ./cmd/voidcast-sign ./cmd/voidcast-transfer
 
       - name: Check the native build environment
         run: |

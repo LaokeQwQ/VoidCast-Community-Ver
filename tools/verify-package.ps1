@@ -39,7 +39,7 @@ function Get-CommunityPackageLayout {
         Docs = @(
             "LICENSE", "LICENSE-EXCEPTION-PLUGINS.md", "NOTICE", "CONTRIBUTING.md", "README.md", "README.zh-CN.md",
             "docs/EDITIONS.md", "docs/vj-live.md", "docs/vj-live.zh-CN.md",
-            "docs/PLUGINS.md", "docs/PLUGINS.zh-CN.md", "docs/fx-catalog.md"
+            "docs/PLUGINS.md", "docs/PLUGINS.zh-CN.md", "docs/fx-catalog.md", "docs/transfers.md"
         )
         Assets = @(
             "assets/brand/tokens.json", "assets/brand/voidcast-app-icon.png", "assets/brand/voidcast-icon.ico",

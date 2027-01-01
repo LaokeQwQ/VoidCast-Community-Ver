@@ -346,6 +346,8 @@ def test_copy(root, tmp, version, includes_ndi, target):
     def probe(*args, quiet=True):
         return run(*launcher, *args, cwd=tmp, env=env, quiet=quiet)
 
+    media_format = probe(bins / "voidcast-transfer", "--print-format")
+    require(media_format == "v2:ML-DSA-65", "Expected a v2 ML-DSA-65 transfer helper")
     for name in ("ffmpeg", "ffprobe"):
         probe(bins / name, "-version")
     metadata = plistlib.loads((root / "Contents/Info.plist").read_bytes())

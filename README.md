@@ -8,6 +8,8 @@ Mix video, stills and built-in visuals across four layers. Keep a logo on screen
 
 **[Download Community 0.3.0](https://github.com/LaokeQwQ/VoidCast-Community-Ver/releases/tag/v0.3.0)** · [First show](./docs/vj-live.md) · [Community vs Pro](./docs/EDITIONS.md)
 
+**Testing 0.3.1?** Ask the publisher for a new public key and v2 manifest for [signed media](./docs/transfers.md). Local projects and media need no conversion.
+
 ## Install
 
 Choose an installer under **Assets** on the release page. The Windows installer and Mac app include the video tools. You don't need the source archives, Rust or Go to run them.

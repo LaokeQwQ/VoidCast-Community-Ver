@@ -8,6 +8,8 @@
 
 **[下载 Community 0.3.0](https://github.com/LaokeQwQ/VoidCast-Community-Ver/releases/tag/v0.3.0)** · [第一场演出](./docs/vj-live.zh-CN.md) · [Community 和 Pro 有什么区别？](./docs/EDITIONS.md)
 
+**0.3.1 测试版**　使用[团队签名素材](./docs/transfers.md)时，请向发行方索取新版公钥和 v2 清单。已有的本地工程和媒体文件可以继续用。
+
 ## 安装
 
 在发布页的 **Assets** 下选择安装包。Windows 安装包和 Mac 应用已附带视频处理工具。只想使用软件，不必下载 Source code 源码压缩包，也不用安装 Rust 或 Go。

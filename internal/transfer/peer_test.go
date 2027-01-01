@@ -138,7 +138,8 @@ func TestPeerNetworkPolicy(t *testing.T) {
 	if !p.allows(net.ParseIP("192.168.9.22")) {
 		t.Fatal("rejected team peer")
 	}
-	cfg := Config{Key: make([]byte, 32), Cache: t.TempDir(), Workers: 4, DownloadIP: "0.0.0.0", LANIP: "192.0.2.1", P2P: true}
+	publisher := makeFixture(t, []byte("peer"), "https://cdn.example/peer.mov").key
+	cfg := Config{Key: publisher, Cache: t.TempDir(), Workers: 4, DownloadIP: "0.0.0.0", LANIP: "192.0.2.1", P2P: true}
 	s, ready, err := New(cfg)
 	if err != nil || s.peer != nil || !strings.Contains(ready, "unavailable") {
 		t.Fatalf("unexpected unavailable adapter state %v", err)

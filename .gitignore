@@ -200,3 +200,12 @@ desktop.ini
 .vscode/
 .vs/
 .cache/
+
+# Local publisher keys, subscriptions and media receipts
+*.priv
+*.seed
+*.mldsa
+*.lic
+*.receipt
+transfer.pub
+*.voidasset.json

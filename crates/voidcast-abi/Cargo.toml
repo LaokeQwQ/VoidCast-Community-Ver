@@ -1,6 +1,6 @@
 [package]
 name = "voidcast-abi"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Shared C-ABI structs, 60Hz telemetry frame, SHM ring header, and external GPU handle contracts for VoidCast"
