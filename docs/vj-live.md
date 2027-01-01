@@ -13,6 +13,8 @@ Press `F1`, choose **Practice with me** and follow Domo’s arrows. For the step
 
 ## Rehearse a change without losing the overlay
 
+New shows start with rotation modulation off for the mix and layer 2. Existing shows keep their saved settings.
+
 1. Above the grid, choose **Preview**, not **Play now**. Click an empty pad, then **Import**. Place two backgrounds on L1 and a transparent image on L2, an Overlay layer. No files? Press `F7`, pick a scene, check the Deck and column, and click **Stage**. This leaves Program unchanged.
 2. Click the first background’s **title**. Wait for Preview, then click **TAKE**. Repeat for the overlay and lower L2 opacity.
 3. Click the second background’s title. Only Preview should change. **TAKE** replaces L1, keeping L2. Video continues from the preview position. Shift-click TAKE for the next beat.
@@ -69,11 +71,15 @@ Run these checks off the audience feed.
 - **Camera:** Refresh sources and preview the camera before routing it to a layer. **Back to preview** restores the layer. Stop receiving and stop sending are separate controls.
 - **Verify:** Show the backup picture. Preview something else and confirm the receiver has not changed. TAKE, then test freeze and blackout, clearing each in turn. External delay applies to both; local monitors bypass it.
 
+[Video routing and speed tests · 2-page PDF in Chinese](./video-routing.zh-CN.pdf)
+
 ### On the same computer: Syphon and Spout
 
 Use **Syphon** on Mac or **Spout 2** on Windows. Enable the sender in the other app first. In **F8**, refresh local sources, check the app and source name, then choose a material or overlay layer and start receiving. The original picture returns if the sender drops or you stop receiving. Stop reception before changing the target layer. If a sender restarts and the picture does not return, stop receiving, refresh and select the source again. Syphon will not silently switch to another sender with the same name.
 
 To send the mix to another app, open the Syphon or Spout output under **Settings → Program & Output**, then select `VoidCast Program` in the other app. Avoid routing the two apps back into one another.
+
+On Mac, the Syphon bridge uses shared memory when available. Metal can skip a copy on compatible devices. The bridge switches to a fallback automatically. To check for stutter, watch the picture in the receiving app, not the network meter.
 
 ### Troubleshoot NDI stutter
 

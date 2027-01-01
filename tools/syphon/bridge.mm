@@ -1,5 +1,6 @@
-// macOS local GPU sharing. One process per direction; stdout is reserved for
-// the same framed protocol as tools/spout/bridge.cpp. No NSApplication or UI.
+// macOS local GPU sharing. One process per direction. The pipe protocol
+// matches tools/spout/bridge.cpp. --shared-v1 keeps pixels off that pipe and
+// transfers only framed control messages over a socket. No NSApplication or UI.
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -13,15 +14,20 @@
 #include <cstdint>
 #include <cstring>
 #include <libkern/OSByteOrder.h>
+#include <memory>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 constexpr size_t kMaxName = 255;
+constexpr NSUInteger kMaxPixels = 4096 * 2160;
 constexpr size_t kID = 36; // UUID, then a tab, then a UTF-8 display label
 constexpr MTLPixelFormat kFormat = MTLPixelFormatBGRA8Unorm;
 
 bool validSize(NSUInteger w, NSUInteger h) {
-    return w && h && w <= 4096 && h <= 4096 && w * h <= 4096 * 2160;
+    return w && h && w <= 4096 && h <= 4096 && w * h <= kMaxPixels;
 }
 
 ssize_t readSome(void *p, size_t n) {
@@ -165,7 +171,7 @@ NSDictionary *findSource(NSString *target) {
     return match;
 }
 
-// This object lives on the pipe worker. Only one request can be in flight;
+// This object lives on the bridge worker. Only one request can be in flight;
 // completing the command before replying also fences reuse of the same buffer.
 struct Bridge {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -181,6 +187,58 @@ struct Bridge {
         [server stop];
     }
 
+    // Optional shared transport. The sender gives us a private, already
+    // unlinked POSIX memory object on fd 0 and a local control socket on
+    // fd 1. No names or paths on the wire. Acknowledgements fence reuse of
+    // this one frame; waitUntilCompleted remains mandatory in both directions.
+    std::shared_ptr<void> slot;
+    bool direct = false;
+
+    bool mapFrames() {
+        constexpr NSUInteger bytes = kMaxPixels * 4;
+        struct stat info{};
+        // Darwin's anonymous shm descriptors have no file type and no links.
+        // Never let this mode read or write a regular file.
+        if (fstat(STDIN_FILENO, &info) != 0 || info.st_size != bytes ||
+            info.st_nlink != 0 || (info.st_mode & S_IFMT) != 0) return false;
+        void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, STDIN_FILENO, 0);
+        if (p == MAP_FAILED) return false;
+        // Metal may retain the buffer after Bridge is destroyed. Capture
+        // the mapping in the finalizer and release it exactly once, including
+        // on a nil buffer or an exception during creation.
+        slot = std::shared_ptr<void>(p, [](void *base) {
+            munmap(base, bytes);
+        });
+        if (!device.hasUnifiedMemory) return true;
+        const auto lifetime = slot;
+        @try {
+            staging = [device newBufferWithBytesNoCopy:p length:bytes
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:^(void *, NSUInteger) { (void)lifetime; }];
+        } @catch (NSException *exception) {
+            (void)exception;
+            staging = nil;
+        }
+        direct = staging != nil && staging.contents == p && staging.length >= bytes;
+        if (!direct) staging = nil;
+        return true;
+    }
+
+    bool negotiate() {
+        int kind = 0;
+        socklen_t n = sizeof(kind);
+        struct sockaddr_storage address{};
+        socklen_t len = sizeof(address);
+        if (getsockopt(STDOUT_FILENO, SOL_SOCKET, SO_TYPE, &kind, &n) ||
+            kind != SOCK_STREAM || getpeername(STDOUT_FILENO, (sockaddr *)&address, &len) ||
+            address.ss_family != AF_UNIX) return false;
+        const bool mapped = mapFrames();
+        // In either mode, use the socket for subsequent control traffic.
+        // If the OS cannot share this buffer, keep the original protocol.
+        if (dup2(STDOUT_FILENO, STDIN_FILENO) < 0) return false;
+        return reply(mapped ? "MAP1" : "PIPE");
+    }
+
     bool reserve(NSUInteger n) {
         if (staging.length < n)
             staging = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
@@ -194,7 +252,7 @@ struct Bridge {
                                                         width:w height:h mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
         // Aligned Apple GPU frames can be published straight from a texture
-        // view over the pipe's buffer. Intel and odd pitches use a GPU blit.
+        // view over the staging buffer. Intel and odd pitches use a GPU blit.
         if (@available(macOS 11.0, *)) {
             if ([device supportsFamily:MTLGPUFamilyApple1]) {
                 NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:kFormat];
@@ -218,7 +276,11 @@ struct Bridge {
         const NSUInteger h = OSSwapLittleToHostInt32(dims[1]);
         if (!validSize(w, h)) return fail("Invalid Syphon frame size");
         if (!reserve(w * h * 4)) return fail("Metal upload buffer unavailable");
-        if (!readAll(staging.contents, w * h * 4)) return fail("Incomplete Syphon frame");
+        if (slot) {
+            if (!direct) memcpy(staging.contents, slot.get(), w * h * 4);
+        } else if (!readAll(staging.contents, w * h * 4)) {
+            return fail("Incomplete Syphon frame");
+        }
         if (!prepareUpload(w, h)) return fail("Metal upload texture unavailable");
 
         const bool first = !server;
@@ -292,13 +354,18 @@ struct Bridge {
         if (command.status != MTLCommandBufferStatusCompleted)
             return fail("Syphon Metal readback failed");
         if (!client.isValid) return reply("WAIT");
+        if (slot) {
+            if (!direct) memcpy(slot.get(), staging.contents, n);
+            return reply("MAPF", uint32_t(w), uint32_t(h));
+        }
         return reply("BGRA", uint32_t(w), uint32_t(h), staging.contents, n);
     }
 };
 
-bool stream(bool sending, NSString *target) {
+bool stream(bool sending, NSString *target, bool shared) {
     Bridge bridge;
     if (!bridge.queue) return fail("Metal device unavailable");
+    if (shared && !bridge.negotiate()) return false;
     for (;;) {
         @autoreleasepool {
             char request;
@@ -329,6 +396,8 @@ int run(int argc, char **argv) {
     [SyphonServerDirectory sharedDirectory];
     if (argc == 2 && !strcmp(argv[1], "--list")) return listSources() ? 0 : 1;
 
+    const bool shared = argc == 4 && !strcmp(argv[3], "--shared-v1");
+    if (shared) --argc;
     NSString *arg = argc == 3 ? decode(argv[2]) : nil;
     const bool sending = argc == 3 && !strcmp(argv[1], "--send");
     NSString *target = nil;
@@ -348,7 +417,7 @@ int run(int argc, char **argv) {
         @autoreleasepool {
             int result = 1;
             @try {
-                result = stream(sending, target) ? 0 : 1;
+                result = stream(sending, target, shared) ? 0 : 1;
             } @catch (NSException *exception) {
                 (void)exception;
                 fail("Syphon or Metal rejected the operation");

@@ -47,7 +47,7 @@ fn routes(ws: &StudioWorkspace, params: &StageCompositeParams) -> Option<Routes>
             generation: slot.transport.generation,
             media_epoch: slot.transport.media_epoch,
             shader: slot.shader_kind,
-            visible: layer.active && contributes(layer, params.crossfader),
+            visible: layer_visible(layer, params.crossfader),
         });
     }
     Some(Routes {
@@ -70,6 +70,11 @@ pub(super) struct Gate {
     pub(super) rescue_from: Option<Arc<RenderImage>>,
 }
 
+pub(super) fn layer_visible(layer: &LayerRenderInput, crossfader: f32) -> bool {
+    layer.active && contributes(layer, crossfader)
+}
+
+// A missing first frame is inactive, but its strip can still be needed by the gate.
 fn contributes(layer: &LayerRenderInput, crossfader: f32) -> bool {
     let muted_by_bus = match layer.bus {
         CrossfaderBusGpu::BusA => crossfader >= 1.,
@@ -91,7 +96,7 @@ impl Gate {
     ) {
         let visible = |i: usize| {
             let layer = &params.layers[i];
-            layer.active && contributes(layer, params.crossfader)
+            layer_visible(layer, params.crossfader)
         };
         self.reusable = !test_card
             && !params.blackout

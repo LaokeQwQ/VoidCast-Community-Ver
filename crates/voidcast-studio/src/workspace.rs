@@ -1504,7 +1504,7 @@ impl Default for ArenaDeckState {
                     rotation_deg: 0.0,
                     mod_opacity: ModSource::None,
                     mod_scale: ModSource::None,
-                    mod_rotation: ModSource::Lfo,
+                    mod_rotation: ModSource::None,
                 },
                 ArenaLayerState {
                     name: "L3 Audio",
@@ -1562,7 +1562,7 @@ impl Default for ArenaDeckState {
                 MidiKnobState { index: 3, cc_label: "CC51", value: 0.00, default_value: 0.00, mod_source: ModSource::None },
                 MidiKnobState { index: 4, cc_label: "CC52", value: 0.00, default_value: 0.00, mod_source: ModSource::Bpm },
                 MidiKnobState { index: 5, cc_label: "CC53", value: 0.50, default_value: 0.50, mod_source: ModSource::None },
-                MidiKnobState { index: 6, cc_label: "CC54", value: 0.50, default_value: 0.50, mod_source: ModSource::Lfo },
+                MidiKnobState { index: 6, cc_label: "CC54", value: 0.50, default_value: 0.50, mod_source: ModSource::None },
                 MidiKnobState { index: 7, cc_label: "CC55", value: 0.24, default_value: 0.20, mod_source: ModSource::None },
             ],
             piano_flash: PianoFlashState::default(),

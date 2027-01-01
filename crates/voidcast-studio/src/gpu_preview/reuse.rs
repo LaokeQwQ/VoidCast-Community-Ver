@@ -12,11 +12,17 @@ pub(super) struct Program {
 }
 
 impl Program {
-    // A slot number survives seeks, source replacement and lyric changes.
-    // Invalidate where the binding changes, including uploads performed
-    // between two compose calls by sync_workspace_media.
     pub(super) fn invalidate(&mut self) {
         self.image = None;
+    }
+
+    // A slot number survives seeks, source replacement and lyric changes.
+    // Uploads can happen between compose calls. Consult the published
+    // receipt, not the desk's current mutes or its compositing order.
+    pub(super) fn invalidate_layer(&mut self, index: usize) {
+        if self.scene.layers[index].active {
+            self.invalidate();
+        }
     }
 
     /// On a miss, stage the inputs. Only a successful draw can commit them.
@@ -41,9 +47,10 @@ impl Program {
         inputs.fft_mid = 0.;
         inputs.fft_high = 0.;
         for layer in &mut inputs.layers {
-            // An empty strip can have an LFO assigned by the project.
-            // Its motion must not invalidate an unrelated, visible still.
-            if layer.active {
+            // Only normalize the receipt, never the actual render or Preview.
+            // Reopening a muted strip changes active, even for the same slot.
+            // Master FX (including effects from pads) are already resolved.
+            if scene_gate::layer_visible(layer, scene.crossfader) {
                 layer.playhead = 0.;
             } else {
                 *layer = LayerRenderInput::default();
@@ -102,20 +109,22 @@ impl GpuPreviewPipeline {
     pub(super) fn texture_scene(&self, scene: &StageCompositeParams) -> bool {
         if scene.preview_shader.is_some()
             || scene.transition_mix != 0.
+            || !scene.crossfader.is_finite()
             || (!scene.global_bypass && clocked(&scene.fx))
         {
             return false;
         }
         let mut picture = false;
         for (index, layer) in scene.layers.iter().enumerate() {
-            if !layer.active {
+            if layer.active && !layer.opacity.is_finite() {
+                return false;
+            }
+            if !scene_gate::layer_visible(layer, scene.crossfader) {
                 continue;
             }
             if self.active_tex_slots[index].is_none()
                 || !self.renderer.layer_use_texture(index)
-                || (!scene.global_bypass
-                    && !layer.bypassed
-                    && (layer.clip_fx.uses_clock() || clocked(&layer.fx)))
+                || (!scene.global_bypass && (layer.clip_fx.uses_clock() || clocked(&layer.fx)))
             {
                 return false;
             }
@@ -160,17 +169,170 @@ mod tests {
         assert!(!saved.prepare(Some(&other), Some(&scene), warp, None));
     }
 
+    #[test]
+    fn receipt_uses_physical_slots_and_the_last_published_visibility() {
+        let image = bgra_bytes_to_render_image(1, 1, vec![10, 20, 30, 255]).unwrap();
+        let mut scene = StageCompositeParams::default();
+        scene.layer_order.swap(0, 1);
+        scene.layers[0].active = true;
+        scene.layers[1].active = true;
+        scene.layers[1].bypassed = true;
+        let mut saved = Program::default();
+        let hit = |saved: &mut Program, scene: &StageCompositeParams| {
+            saved.prepare(Some(&image), Some(scene), SliceWarpInput::default(), None)
+        };
+        assert!(!hit(&mut saved, &scene));
+        saved.publish(Some(&image));
+        saved.invalidate_layer(1);
+        scene.layers[1].scale = 1.4;
+        assert!(hit(&mut saved, &scene));
+        saved.invalidate_layer(0);
+        assert!(!hit(&mut saved, &scene));
+        saved.publish(Some(&image));
+
+        // A pad can alter the master even if it supplies no pixels itself.
+        scene.fx.punch_zoom = 0.25;
+        assert!(!hit(&mut saved, &scene));
+        saved.publish(Some(&image));
+        scene.layers[1].bypassed = false;
+        assert!(!hit(&mut saved, &scene));
+        saved.publish(Some(&image));
+        // Mute, upload, then unmute before compose: same scene, new pixels.
+        saved.invalidate_layer(1);
+        assert!(!hit(&mut saved, &scene));
+        saved.publish(Some(&image));
+        scene.layer_order.swap(0, 1);
+        assert!(!hit(&mut saved, &scene));
+    }
+
     fn setup() -> (GpuPreviewPipeline, StudioWorkspace) {
         let mut ws = StudioWorkspace::new();
         ws.eject_all_arena_layers();
         ws.arena.selected_clip = None;
-        ws.arena.knobs[6].mod_source = ModSource::None;
         ws.arena.global_bypass = true;
         ws.arena.layer_strips[0].bus = CrossfaderBus::None;
         ws.clip_matrix.layer_opacity[0] = 1.;
         let mut pipe = GpuPreviewPipeline::new();
         pipe.set_live_input(Some((0, 1, 1, Arc::new(vec![230, 0, 0, 255]))));
         (pipe, ws)
+    }
+
+    #[test]
+    fn new_desk_reuses_a_still_with_master_fx_but_respects_both_rotation_lfos() {
+        let mut ws = StudioWorkspace::new();
+        assert!(!ws.arena.global_bypass);
+        assert_eq!(ws.arena.knobs[0].mod_source, ModSource::Fft);
+        assert_eq!(ws.arena.knobs[4].mod_source, ModSource::Bpm);
+        let mut pipe = GpuPreviewPipeline::new();
+        pipe.set_live_input(Some((1, 1, 1, Arc::new(vec![80, 40, 190, 255]))));
+        pipe.output_tick(&ws, 0., false);
+        let still = pipe.program_image.clone().unwrap();
+        let scene = pipe.scene(&ws, 0., None, None);
+        assert!(scene.layers[1].active && !scene.global_bypass && !scene.fx.rack.is_empty());
+        ws.arena.beat_phase = 0.72;
+        pipe.output_tick(&ws, 0.24, false);
+        assert!(Arc::ptr_eq(&still, pipe.program_image.as_ref().unwrap()));
+
+        ws.arena.knobs[6].mod_source = ModSource::Lfo;
+        pipe.output_tick(&ws, 0.50, false);
+        let global = pipe.program_image.clone().unwrap();
+        assert!(!Arc::ptr_eq(&global, &still));
+        ws.arena.knobs[6].mod_source = ModSource::None;
+        ws.arena.layer_strips[1].mod_rotation = ModSource::Lfo;
+        pipe.output_tick(&ws, 0.75, false);
+        let local = pipe.program_image.clone().unwrap();
+        assert!(!Arc::ptr_eq(&local, &global));
+        pipe.output_tick(&ws, 1., false);
+        assert!(!Arc::ptr_eq(&local, pipe.program_image.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn muted_generator_does_not_block_a_still_or_leak_into_a_take() {
+        let (mut pipe, mut ws) = setup();
+        ws.arena.global_bypass = false;
+        ws.trigger_clip_live(1, 0).unwrap();
+        ws.arena.selected_clip = None;
+        ws.arena.layer_strips[1].bypassed = true;
+        pipe.output_tick(&ws, 0., false);
+        let still = pipe.program_image.clone().unwrap();
+        let scene = pipe.scene(&ws, 0., None, None);
+        assert!(scene.layers[1].active && scene.layers[1].source_time_sec.is_some());
+        assert!(pipe.texture_scene(&scene));
+        ws.arena.layer_strips[1].bypassed = false;
+        ws.clip_matrix.layer_opacity[1] = 0.;
+        ws.arena.layer_strips[1].mod_rotation = ModSource::Lfo;
+        pipe.output_tick(&ws, 0.4, false);
+        assert!(Arc::ptr_eq(&still, pipe.program_image.as_ref().unwrap()));
+
+        // At either hard stop the other bus is silent, not one step before.
+        ws.clip_matrix.layer_opacity[1] = 1.;
+        for (bus, stop, almost) in [
+            (CrossfaderBus::A, 1., 0.9999),
+            (CrossfaderBus::B, 0., 0.0001),
+        ] {
+            ws.arena.layer_strips[1].bus = bus;
+            ws.arena.crossfader = stop;
+            assert!(pipe.texture_scene(&pipe.scene(&ws, 0.5, None, None)));
+            ws.arena.crossfader = almost;
+            assert!(!pipe.texture_scene(&pipe.scene(&ws, 0.6, None, None)));
+        }
+        ws.arena.crossfader = 0.5;
+        ws.arena.layer_strips[1].bypassed = true;
+        ws.arena.selected_clip = Some((1, 1));
+        ws.arena.take_active = true;
+        ws.arena.take_mix = 0.5;
+        pipe.output_tick(&ws, 0.8, false);
+        assert!(pipe.program_reuse.image.is_none());
+        assert!(!Arc::ptr_eq(&still, pipe.program_image.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn hidden_capture_and_decoder_keep_uploading_but_only_visible_writes_invalidate() {
+        use crate::playback::column_tests::Mailbox;
+
+        let (mut pipe, mut ws) = setup();
+        ws.place_slot_media(1, 8, "still.mov".into(), "Still".into(), "video".into(), (1, 1))
+            .unwrap();
+        ws.trigger_clip_live(1, 8).unwrap();
+        ws.arena.selected_clip = None;
+        let decoder = Mailbox::open(&mut pipe.playback, &ws, (1, 8));
+        decoder.deliver();
+        ws.arena.layer_strips[0].bypassed = true;
+        pipe.output_tick(&ws, 0., false);
+        let still = pipe.program_image.clone().unwrap();
+        assert_eq!(pipe.active_tex_slots[1], Some((1, 8)));
+
+        // A capture disconnect, reconnect and same-slot refresh all happen
+        // off screen, including uploads between successive output ticks.
+        pipe.set_live_input(None);
+        pipe.sync_workspace_media(&ws);
+        assert!(pipe.active_tex_slots[0].is_none());
+        for red in [100, 220] {
+            pipe.set_live_input(Some((0, 1, 1, Arc::new(vec![0, 0, red, 255]))));
+            pipe.sync_workspace_media(&ws);
+            assert!(pipe.texture_upload_pending);
+            pipe.output_tick(&ws, red as f32 / 1000., false);
+            assert!(Arc::ptr_eq(&still, pipe.program_image.as_ref().unwrap()));
+        }
+
+        ws.arena.layer_strips[0].bypassed = false;
+        ws.clip_matrix.layer_opacity[1] = 0.;
+        pipe.output_tick(&ws, 0.3, false);
+        let revealed = pipe.program_image.clone().unwrap();
+        assert!(!Arc::ptr_eq(&still, &revealed));
+        decoder.deliver();
+        pipe.sync_workspace_media(&ws);
+        assert!(pipe.texture_upload_pending);
+        pipe.output_tick(&ws, 0.4, false);
+        assert!(Arc::ptr_eq(&revealed, pipe.program_image.as_ref().unwrap()));
+
+        // Compare against an uncached draw with a fresh copy of the latest
+        // capture. A missed upload while muted must not resurrect the blue frame.
+        pipe.set_live_input(Some((0, 1, 1, Arc::new(vec![0, 0, 220, 255]))));
+        pipe.output_tick(&ws, 0.5, false);
+        let fresh = pipe.program_image.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&revealed, fresh));
+        assert!(revealed.as_bytes(0).unwrap() == fresh.as_bytes(0).unwrap());
     }
 
     #[test]
@@ -378,6 +540,12 @@ mod tests {
         let mut scene = pipe.scene(&ws, 0., None, None);
         scene.fx = FxChainInput::default();
         assert!(pipe.texture_scene(&scene));
+        scene.transition_mix = 0.5;
+        assert!(!pipe.texture_scene(&scene));
+        scene.transition_mix = 0.;
+        scene.preview_shader = Some(StarterShader::TestBars);
+        assert!(!pipe.texture_scene(&scene));
+        scene.preview_shader = None;
         scene.fx.edge_glow = 0.6;
         assert!(!pipe.texture_scene(&scene));
         scene.fx.edge_glow = 0.;
@@ -386,5 +554,9 @@ mod tests {
         scene.layers[0].fx.strobe_enabled = false;
         scene.layers[1].active = true;
         assert!(!pipe.texture_scene(&scene));
+        scene.layers[1].bypassed = true;
+        assert!(pipe.texture_scene(&scene));
+        scene.layers[0].opacity = 0.;
+        assert!(!pipe.texture_scene(&scene)); // no visible texture left
     }
 }

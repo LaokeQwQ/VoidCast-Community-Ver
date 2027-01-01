@@ -1132,6 +1132,32 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn v7_saved_rotation_lfos_override_the_new_fixed_defaults() {
+        use crate::workspace::ModSource;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rotating.voidshow");
+        let mut ws = StudioWorkspace::new();
+        assert_eq!(ws.arena.knobs[6].mod_source, ModSource::None);
+        assert_eq!(ws.arena.layer_strips[1].mod_rotation, ModSource::None);
+        let mut legacy = Show::snapshot(&ws, |s| Ok(s.to_owned())).unwrap();
+        assert_eq!(legacy.version, 7);
+        // The on-disk LFO id in shows authored before the default changed.
+        legacy.knobs[6].1 = 3;
+        legacy.strips[1].mod_sources[2] = 3;
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        LoadedShow::open(&path, None)
+            .unwrap()
+            .apply(&mut ws, true)
+            .unwrap();
+        assert_eq!(ws.arena.knobs[6].mod_source, ModSource::Lfo);
+        assert_eq!(ws.arena.layer_strips[1].mod_rotation, ModSource::Lfo);
+        let saved = Show::snapshot(&ws, |s| Ok(s.to_owned())).unwrap();
+        assert_eq!(saved.knobs[6].1, 3);
+        assert_eq!(saved.strips[1].mod_sources[2], 3);
+    }
+
+    #[test]
     fn layer_order_is_optional_validated_and_never_restores_previous_undo() {
         use crate::workspace::LayerMove;
 

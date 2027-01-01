@@ -503,7 +503,7 @@ impl GpuPreviewPipeline {
             self.renderer.clear_cue_texture();
         }
         if let Some(i) = self.active_tex_slots.iter().position(|k| *k == Some(key)) {
-            self.program_reuse.invalidate();
+            self.program_reuse.invalidate_layer(i);
             self.renderer.clear_layer_texture(i);
             self.active_tex_slots[i] = None;
         }
@@ -644,7 +644,7 @@ impl GpuPreviewPipeline {
                 self.lyric_textures.forget_layer(i);
                 let key = (layer, u16::MAX);
                 if self.live_input_dirty || self.active_tex_slots[i] != Some(key) {
-                    self.program_reuse.invalidate();
+                    self.program_reuse.invalidate_layer(i);
                     self.texture_upload_pending = true;
                     self.active_tex_slots[i] = self
                         .renderer
@@ -678,7 +678,7 @@ impl GpuPreviewPipeline {
                 active.and_then(|key| self.playback.frame(key).map(|v| (key, v)))
             {
                 if self.active_tex_slots[i] != Some(key) || updates.frames.contains(&key) {
-                    self.program_reuse.invalidate();
+                    self.program_reuse.invalidate_layer(i);
                     let promoted = self.media_preview == Some(key)
                         && ws
                             .clip_transport(key)
@@ -711,10 +711,10 @@ impl GpuPreviewPipeline {
         }
         // Disabling sampling alone pins both CPU and GPU copies, including
         // a disconnected capture. Release them on unbind, not during seeks.
-        if previous_slots != self.active_tex_slots {
-            self.program_reuse.invalidate();
-        }
         for (i, previous) in previous_slots.into_iter().enumerate() {
+            if previous != self.active_tex_slots[i] {
+                self.program_reuse.invalidate_layer(i);
+            }
             if previous.is_some() && self.active_tex_slots[i].is_none() {
                 self.renderer.clear_layer_texture(i);
             }

@@ -537,7 +537,7 @@ impl GpuPreviewPipeline {
 
         // Do not display a stale line, a file in this position, or a built-in
         // shader while waiting for the worker. Other layers keep moving.
-        self.program_reuse.invalidate();
+        self.program_reuse.invalidate_layer(index);
         self.active_tex_slots[index] = None;
         self.lyric_textures.program[index] = None;
         self.renderer.set_layer_use_texture(index, false);

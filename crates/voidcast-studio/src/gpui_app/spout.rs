@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 
+#[cfg(target_os = "macos")]
+mod shared;
+
 const PROGRAM: &[u8] = b"VoidCast Program";
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
@@ -94,8 +97,10 @@ enum Reply {
 
 // Must match valid_size() and the tightly packed BGRA8 wire layout in
 // tools/spout/bridge.cpp and tools/syphon/bridge.mm. Inputs can be smaller than Program.
+const MAX_BRIDGE_PIXELS: u32 = 4096 * 2160;
+
 fn bridge_frame_bytes(w: u32, h: u32) -> Option<usize> {
-    if (1..=4096).contains(&w) && (1..=4096).contains(&h) && w * h <= 4096 * 2160 {
+    if (1..=4096).contains(&w) && (1..=4096).contains(&h) && w * h <= MAX_BRIDGE_PIXELS {
         Some((w * h * 4) as usize)
     } else {
         None
@@ -105,6 +110,10 @@ fn bridge_frame_bytes(w: u32, h: u32) -> Option<usize> {
 fn read_reply(r: &mut impl Read) -> io::Result<Reply> {
     let mut header = [0u8; 12];
     r.read_exact(&mut header)?;
+    read_payload(r, header)
+}
+
+fn read_payload(r: &mut impl Read, header: [u8; 12]) -> io::Result<Reply> {
     let a = u32::from_le_bytes(header[4..8].try_into().unwrap());
     let b = u32::from_le_bytes(header[8..12].try_into().unwrap());
     let invalid = || io::Error::other(format!("Invalid {BRAND} bridge reply"));
@@ -180,23 +189,30 @@ fn program_dimensions(image: &RenderImage) -> Option<[u32; 2]> {
     })
 }
 
+fn publication(image: &RenderImage) -> io::Result<([u8; 9], &[u8])> {
+    // Check the entire request before writing its first byte: one
+    // short or oversized payload would desynchronize the next frame.
+    let invalid = || io::Error::other("Unexpected Program image size");
+    let [width, height] = program_dimensions(image)
+        .filter(|size| crate::workspace::valid_spout_size(*size))
+        .ok_or_else(invalid)?;
+    let expected = bridge_frame_bytes(width, height).ok_or_else(invalid)?;
+    let bytes = image
+        .as_bytes(0)
+        .filter(|data| data.len() == expected)
+        .ok_or_else(invalid)?;
+    let mut header = [0; 9];
+    header[0] = b'S';
+    header[1..5].copy_from_slice(&width.to_le_bytes());
+    header[5..9].copy_from_slice(&height.to_le_bytes());
+    Ok((header, bytes))
+}
+
 fn exchange(r: &mut impl Read, w: &mut impl Write, request: Request) -> io::Result<Reply> {
     match request {
         Request::Program(image) => {
-            // Check the entire request before writing its first byte: one
-            // short or oversized payload would desynchronize the next frame.
-            let invalid = || io::Error::other("Unexpected Program image size");
-            let [width, height] = program_dimensions(&image)
-                .filter(|size| crate::workspace::valid_spout_size(*size))
-                .ok_or_else(invalid)?;
-            let expected = bridge_frame_bytes(width, height).ok_or_else(invalid)?;
-            let bytes = image
-                .as_bytes(0)
-                .filter(|data| data.len() == expected)
-                .ok_or_else(invalid)?;
-            w.write_all(b"S")?;
-            w.write_all(&width.to_le_bytes())?;
-            w.write_all(&height.to_le_bytes())?;
+            let (header, bytes) = publication(&image)?;
+            w.write_all(&header)?;
             w.write_all(bytes)?;
         }
         Request::Poll => w.write_all(b"P")?,
@@ -241,29 +257,47 @@ impl Worker {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    #[cfg(target_os = "macos")]
+                    let shared = if matches!(mode, "--send" | "--receive") {
+                        shared::Channel::attach(&mut cmd).ok()
+                    } else {
+                        None
+                    };
                     let mut child = cmd.spawn()?;
-                    let mut stdin = child.stdin.take().expect("piped stdin");
-                    let mut stdout = child.stdout.take().expect("piped stdout");
+                    // An inherited socket retained in Command would mask EOF
+                    // on a crashed worker. Register the child before any I/O.
+                    drop(cmd);
+                    let pipes = child.stdin.take().zip(child.stdout.take());
                     if let Err(e) = pid.send(child) {
                         let mut child = e.0;
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());
                     }
+                    let serve = |transfer: &mut dyn FnMut(Request) -> io::Result<Reply>| {
+                        while let Ok(next) = inbox.recv() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let reply = transfer(next)?;
+                            if outbox.send(Ok(reply)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    };
+                    #[cfg(target_os = "macos")]
+                    if let Some(mut channel) = shared {
+                        channel.negotiate()?;
+                        return serve(&mut |next| channel.exchange(next));
+                    }
+                    let (mut stdin, mut stdout) =
+                        pipes.ok_or_else(|| io::Error::other("Missing video bridge pipes"))?;
                     if mode == "--list" {
                         let _ = outbox.send(read_list(&mut stdout));
                         return Ok(());
                     }
-                    while let Ok(next) = inbox.recv() {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let reply = exchange(&mut stdout, &mut stdin, next)?;
-                        if outbox.send(Ok(reply)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(())
+                    serve(&mut |next| exchange(&mut stdout, &mut stdin, next))
                 };
                 if let Err(e) = run() {
                     let _ = outbox.send(Err(e));
@@ -1578,12 +1612,11 @@ mod integration {
         let mut tx = Worker::start("--send", Some(&Source(label.clone().into_bytes()))).unwrap();
         let pattern = |w: u32, h: u32| {
             // Distinct top and bottom rows detect vertical flips as well as BGRA swaps.
-            let mut data = [11, 33, 201, 255].repeat((w * h) as usize);
+            let mut data = [11, 33, 101, 157].repeat((w * h) as usize);
             data[..w as usize * 4].copy_from_slice(&[191, 17, 24, 255].repeat(w as usize));
             bgra_bytes_to_render_image(w, h, data).unwrap()
         };
-        let first = pattern(320, 180);
-        assert!(tx.submit(Request::Program(first.clone())));
+        assert!(tx.submit(Request::Program(pattern(320, 180))));
         let Reply::Name(address) = wait(&mut tx) else {
             panic!("missing Syphon address");
         };
@@ -1601,8 +1634,9 @@ mod integration {
             thread::sleep(Duration::from_millis(80));
         };
         let mut rx = Worker::start("--receive", Some(&discovered)).unwrap();
-        for image in [first, pattern(640, 360)] {
-            let [width, height] = program_dimensions(&image).unwrap();
+        // Odd pitches, UHD and a downsize exercise both Metal upload paths.
+        for [width, height] in [[320, 180], [833, 467], [3840, 2160], [640, 360]] {
+            let image = pattern(width, height);
             let until = Instant::now() + TIMEOUT;
             loop {
                 assert!(Instant::now() < until, "no matching Syphon frame");
