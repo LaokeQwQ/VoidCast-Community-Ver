@@ -1,4 +1,4 @@
-<img src="./assets/brand/voidcast-logo.png" alt="" width="72" height="72">
+<img src="./assets/brand/voidcast-app-icon.png" alt="" width="72" height="72">
 
 # VoidCast Community
 
