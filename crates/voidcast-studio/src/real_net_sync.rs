@@ -2034,7 +2034,7 @@ fn read_utf16be_len_prefixed(data: &[u8], cursor: &mut usize) -> Option<String> 
     }
     let end = start.checked_add(byte_len)?;
     let raw = data.get(start..end)?;
-    let units = raw.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+    let units = raw.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes);
     let mut text = char::decode_utf16(units).collect::<Result<String, _>>().ok()?;
     text.truncate(text.trim_end_matches('\0').len());
     *cursor = end;

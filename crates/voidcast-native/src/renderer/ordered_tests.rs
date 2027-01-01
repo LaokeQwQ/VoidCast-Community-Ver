@@ -170,7 +170,9 @@ fn blend_modes_are_pixel_operations_with_continuous_low_mix() {
             if mode == BlendModeGpu::LumaKey {
                 let mut seen_bright = false;
                 let mut seen_dark = false;
-                for (before, after) in base.bgra.chunks_exact(4).zip(frame.bgra.chunks_exact(4)) {
+                let initial = base.bgra.as_chunks::<4>().0;
+                let changed = frame.bgra.as_chunks::<4>().0;
+                for (before, after) in initial.iter().zip(changed) {
                     let luma = (before[0] as f32 * 0.0722
                         + before[1] as f32 * 0.7152
                         + before[2] as f32 * 0.2126)
@@ -231,7 +233,7 @@ fn ordered_effects_on_all_four_layers_rebind_after_source_resize() {
             scene.fx.rack = FxRack::default();
             push(&mut scene.fx.rack, (id + 6) % count, 2.9, 0.72, MODES[0]);
             let frame = paired(r, &scene, &warp, size);
-            assert!(frame.bgra.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(frame.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
             assert_eq!(&frame.bgra[..4], &[0, 0, 0, 255]);
         }
         scene.layers[2].clip_fx = FxRack::default();
@@ -244,7 +246,7 @@ fn ordered_effects_on_all_four_layers_rebind_after_source_resize() {
         assert!(before != after);
         scene.blackout = true;
         let black = paired(r, &scene, &warp, size);
-        assert!(black.bgra.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(black.bgra.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
         for i in 0..4 {
             r.clear_layer_texture(i)
         }
@@ -385,7 +387,7 @@ fn rejected_program_upload_retires_old_cpu_and_gpu_pixels() {
             assert!(r.cpu_layer_textures[0].is_none() && !r.layer_use_texture(0));
             r.set_layer_use_texture(0, true);
             let black = paired(r, &scene, &SliceWarpInput::default(), [16, 8]);
-            assert!(black.bgra.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+            assert!(black.bgra.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
         }
         r.clear_layer_texture(0);
     });
@@ -680,7 +682,7 @@ fn sweep_moves_across_a_plain_fill_and_scan_lines_move_without_a_flash() {
         for (phase, side) in [(0.375, 0), (0.625, 1)] {
             let beam = render(21, phase);
             let mut light = [0u32; 2];
-            for (i, p) in beam.bgra.chunks_exact(4).enumerate() {
+            for (i, p) in beam.bgra.as_chunks::<4>().0.iter().enumerate() {
                 light[i % 96 / 48] += u32::from(p[1]);
             }
             assert!(light[side] > light[1 - side] + 3 * 48 * 96);
@@ -688,7 +690,9 @@ fn sweep_moves_across_a_plain_fill_and_scan_lines_move_without_a_flash() {
         let a = render(24, 0.);
         let b = render(24, 0.5);
         let (mut lo, mut hi, mut total) = (0, 0, 0);
-        for (p, q) in a.bgra.chunks_exact(96 * 4).zip(b.bgra.chunks_exact(96 * 4)) {
+        const ROW: usize = 96 * 4;
+        let previous = a.bgra.as_chunks::<ROW>().0;
+        for (p, q) in previous.iter().zip(b.bgra.as_chunks::<ROW>().0) {
             let delta = i32::from(p[1]) - i32::from(q[1]);
             lo = lo.min(delta);
             hi = hi.max(delta);
@@ -736,7 +740,7 @@ fn print_filters_have_distinct_textures_and_a_continuous_pad_fade() {
         assert!(r.try_upload_layer_texture(0, 1, 1, &[28, 75, 174, 255]));
         let dry = paired(r, &scene, &warp, size);
         assert!(
-            dry.bgra.chunks_exact(4).all(|p| p == &dry.bgra[..4]),
+            dry.bgra.as_chunks::<4>().0.iter().all(|p| p == &dry.bgra[..4]),
             "grain measurement requires a flat source, including the corners"
         );
         let mut draw = |kind, depth, phase| {
@@ -771,15 +775,16 @@ fn print_filters_have_distinct_textures_and_a_continuous_pad_fade() {
                 );
             } else {
                 assert_eq!(full.bgra, later.bgra, "grain and dots must not crawl");
-                let green = full.bgra.chunks_exact(4).map(|p| p[1]);
+                let green = full.bgra.as_chunks::<4>().0.iter().map(|p| p[1]);
                 let span = green.clone().max().unwrap() - green.min().unwrap();
                 if kind == 25 {
                     assert!((2..=12).contains(&span), "grain span: {span}");
-                    assert!(full.bgra.chunks_exact(4).all(|p| p[0].abs_diff(p[2]) < 24));
+                    let pixels = full.bgra.as_chunks::<4>().0;
+                    assert!(pixels.iter().all(|p| p[0].abs_diff(p[2]) < 24));
                 } else {
                     assert!(span > 155, "print span: {span}");
                     assert!(
-                        full.bgra.chunks_exact(4).any(|p| (40..180).contains(&p[1])),
+                        full.bgra.as_chunks::<4>().0.iter().any(|p| (40..180).contains(&p[1])),
                         "no antialiased dot edges"
                     );
                 }
@@ -793,8 +798,8 @@ fn print_filters_have_distinct_textures_and_a_continuous_pad_fade() {
         let edged = paired(r, &scene, &warp, size);
         for (i, (a, b)) in flat
             .bgra
-            .chunks_exact(4)
-            .zip(edged.bgra.chunks_exact(4))
+            .as_chunks::<4>().0.iter()
+            .zip(edged.bgra.as_chunks::<4>().0)
             .enumerate()
         {
             match (i % 96, i / 96) {
@@ -811,7 +816,7 @@ fn print_filters_have_distinct_textures_and_a_continuous_pad_fade() {
             push(&mut scene.fx.rack, id, 4., 1., MODES[0]);
         }
         let black = paired(r, &scene, &warp, size);
-        assert!(black.bgra.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(black.bgra.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
         r.clear_layer_texture(0);
     });
 }
@@ -825,7 +830,7 @@ fn duotone_splits_neutral_values_and_lens_magnifies_the_alpha_mask() {
         assert!(r.try_upload_layer_texture(0, 2, 1, &[20, 20, 20, 255, 153, 153, 153, 255]));
         push(&mut scene.fx.rack, 22, 4., 1., MODES[0]);
         let frame = paired(r, &scene, &warp, [96, 96]);
-        let mut pixels = frame.bgra.chunks_exact(4);
+        let mut pixels = frame.bgra.as_chunks::<4>().0.iter();
         let dark = pixels.next().unwrap();
         let light = pixels.next_back().unwrap();
         assert!(dark[0] > dark[2] && light[2] > light[0]);

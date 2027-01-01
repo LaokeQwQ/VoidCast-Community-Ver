@@ -127,7 +127,7 @@ fn decode_lrc(bytes: Vec<u8>) -> Result<String, String> {
     if !bytes.len().is_multiple_of(2) {
         return Err(ENCODING.into());
     }
-    let units = bytes[2..].chunks_exact(2).map(|b| decode([b[0], b[1]]));
+    let units = bytes[2..].as_chunks::<2>().0.iter().copied().map(decode);
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| ENCODING.into())

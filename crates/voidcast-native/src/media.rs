@@ -344,7 +344,7 @@ impl LoopCache {
         if reserved > STREAM_CACHE_LIMIT {
             return None;
         }
-        LOOP_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        LOOP_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(reserved).filter(|&n| n <= TOTAL_CACHE_LIMIT)
         }).ok()?;
         let mut cache = Self { reserved, frames: Vec::new(), cursor: 0 };
@@ -1854,7 +1854,7 @@ pub fn resize_straight_alpha(mut image: RgbaImage, width: u32, height: u32) -> R
 
 fn rgba_to_bgra(rgba: RgbaImage) -> Vec<u8> {
     let mut pixels = rgba.into_raw();
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     pixels
@@ -1891,7 +1891,7 @@ fn render_thumbnail_256x144(img: &DynamicImage) -> Vec<u8> {
     let fitted_rgba = fitted.into_rgba8();
 
     let mut out = vec![0u8; (THUMB_WIDTH as usize) * (THUMB_HEIGHT as usize) * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 
@@ -2050,8 +2050,8 @@ fn decode_complex_hap_section(
                             {
                                 return Err("invalid Hap size/offset table".into());
                             }
-                            for c in ipayload.chunks_exact(4) {
-                                table.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize);
+                            for c in ipayload.as_chunks::<4>().0 {
+                                table.push(u32::from_le_bytes(*c) as usize);
                             }
                         }
                         _ => {}
@@ -3143,8 +3143,8 @@ mod tests {
         let raw_chunk = make_hap_section(0xAB, &dxt1_block);
         let bgra_raw = decode_hap_frame(&raw_chunk, 4, 4).unwrap();
         assert_eq!(bgra_raw.len(), 4 * 4 * 4);
-        for px in bgra_raw.chunks_exact(4) {
-            assert_eq!(px, [0, 0, 255, 255]); // BGRA pure red
+        for px in bgra_raw.as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 0, 255, 255]); // BGRA pure red
         }
 
         // Same block Snappy-compressed (0xBB)
@@ -3161,8 +3161,8 @@ mod tests {
         dxt5_block[9] = 0x07;
         let snappy_bc3 = make_hap_section(0xBC, &encode_snappy_literal(&dxt5_block));
         let bgra_bc3 = decode_hap_frame(&snappy_bc3, 4, 4).unwrap();
-        for px in bgra_bc3.chunks_exact(4) {
-            assert_eq!(px, [0, 255, 0, 128]);
+        for px in bgra_bc3.as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 255, 0, 128]);
         }
     }
 
@@ -3758,7 +3758,7 @@ mod tests {
         assert_eq!((w, h), (256, 144));
         assert_eq!(bgra.len(), 256 * 144 * 4);
         assert!(
-            bgra.chunks_exact(4)
+            bgra.as_chunks::<4>().0.iter()
                 .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
         );
 

@@ -691,7 +691,7 @@ pub(crate) fn render_composite_full(
     let mut bgra = vec![0u8; width as usize * height as usize * 4];
     let master = params.master_opacity.clamp(0., 1.);
     if params.blackout || master <= 0. || width == 0 || height == 0 {
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         return RenderedFrame {
@@ -828,7 +828,7 @@ pub(crate) fn render_composite_full(
     }
     drop(scratch);
     for (y, row) in bgra.chunks_exact_mut(width as usize * 4).enumerate() {
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[3] = 255;
             let uv = [(x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf];
             let (uv, mask) = if let Some(warp) = &projection {

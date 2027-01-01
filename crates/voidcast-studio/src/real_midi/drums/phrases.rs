@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(half.hits[353][0].tap, 1);
         assert_eq!(half.hits[355][1].held, [63, 54]);
         let repeat = a.variant(RepeatLastBeat).unwrap();
-        for beat in repeat.hits.chunks_exact(TICKS_PER_BEAT) {
+        for beat in repeat.hits.as_chunks::<TICKS_PER_BEAT>().0 {
             assert_eq!(beat, &a.hits[288..]);
         }
         assert!(repeat.variant(RepeatLastBeat).is_none());

@@ -239,7 +239,7 @@ impl BandPass {
         let width = hi - lo;
         let center_sq = hi * lo;
         let mut coeff = [[0.; 3]; BAND_SECTIONS];
-        for (i, pair) in coeff.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in coeff.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             // For pole p, solve s² - width*p*s + center² = 0. Use the
             // product of the roots to avoid cancellation for wide bands.
             let angle = (i as f64 + 0.5) * core::f64::consts::PI / BAND_SECTIONS as f64;

@@ -391,7 +391,7 @@ impl Mailbox {
     fn note_dropout(&self) {
         let _ = self
             .dropouts
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(1))
             });
     }
@@ -740,8 +740,8 @@ fn read_pcm_timed(
             analyzer.set_selection(selected);
             last_selection = selected;
         }
-        for (dst, raw) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
-            *dst = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        for (dst, raw) in samples.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*raw);
         }
         let features = analyzer.process(&mut samples, mailbox);
         mailbox.publish_at(features, now, SIGNAL_TTL)?;

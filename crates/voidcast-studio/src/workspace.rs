@@ -3751,9 +3751,10 @@ mod tests {
 
         ws.eject_all_arena_layers();
         assert_eq!(ws.arena.active_column, None);
-        for layer in 0..4 {
-            assert_eq!(ws.clip_matrix.active_slot_per_layer[layer], None);
+        for layer in STAGE_LAYERS {
+            assert_eq!(ws.clip_matrix.active_slot_per_layer[usize::from(layer)], None);
         }
+        assert_eq!(ws.clip_matrix.active_slot_per_layer[2], None);
     }
 
     #[test]

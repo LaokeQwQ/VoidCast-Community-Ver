@@ -585,7 +585,7 @@ fn same_tick_pair_preserves_cue_isolation_and_exact_program_monitor() {
         let (black, _, small) =
             r.try_render_realtime_monitored(&scene, &warp, size, None, Some([33, 19]));
         let black = black.unwrap();
-        assert!(black.bgra.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(black.bgra.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
         compare_box(&black, &small.unwrap(), 4);
         r.clear_layer_texture(0);
     });

@@ -127,7 +127,7 @@ pub(crate) fn poster_color(bytes: &[u8]) -> Option<Rgb> {
     // Four bins per channel. Ignore transparency, letterboxing and white titles.
     let mut bins = [[0_u32; 4]; 64];
     let step = (bytes.len() / 4).div_ceil(97);
-    for px in bytes.chunks_exact(4).step_by(step) {
+    for px in bytes.as_chunks::<4>().0.iter().step_by(step) {
         let [b, g, r] = [px[0], px[1], px[2]];
         if px[3] < 220 || r.max(g).max(b) < 15 || r.min(g).min(b) > 245 {
             continue;

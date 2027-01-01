@@ -197,7 +197,7 @@ impl Drop for Job {
 
 impl Job {
     pub fn start(path: Arc<str>, index: usize) -> Option<Self> {
-        JOBS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        JOBS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < 2).then_some(n + 1)
         })
         .ok()?;
