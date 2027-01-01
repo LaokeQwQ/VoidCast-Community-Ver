@@ -2612,21 +2612,44 @@ mod tests {
             assert!(pipe.program_black && pipe.media_notice.is_some());
             assert!(pipe.program_retry.is_some() && pipe.preview_image.is_none());
         }
-        let size = if pipe.supports_program_size([1280, 720]) {
-            [1280, 720]
+        let hd = [1280, 720];
+        let size = if pipe.supports_program_size(hd) {
+            // Mirror the output settings: adapter limits alone do not mean
+            // a cold GPU can allocate and read back the new target. One
+            // off-air retry is safe only if the rejected size was not used.
+            let held = pipe.program_image.clone().unwrap();
+            if !pipe.prepare_program_size(hd) {
+                assert_eq!(ws.arena.program_size(), HERO_SIZE);
+                assert_eq!(pipe.program_size, HERO_SIZE);
+                assert!(Arc::ptr_eq(&held, pipe.program_image.as_ref().unwrap()));
+                assert!(
+                    pipe.prepare_program_size(hd),
+                    "{}: 720p preflight failed twice",
+                    pipe.adapter_name()
+                );
+            }
+            hd
         } else {
             HERO_SIZE
         };
         assert!(ws.set_program_size(size));
         ws.assign_slot_shader(0, 0, 4, "bars").unwrap();
         ws.start_take_transition();
+        assert!(ws.arena.take_active);
         ws.arena.take_mix = 0.5;
+        // A same-sized fallback black image must not pass as a real TAKE.
         pipe.render_tick(&ws, &bank, 1., false);
+        assert!(
+            !pipe.program_black() && !pipe.program_fault() && pipe.preview_retry.is_none(),
+            "{} at {size:?}: {:?}",
+            pipe.adapter_name(),
+            pipe.media_notice
+        );
         assert_eq!(pixels(&pipe), (size[0] * size[1] * 4) as usize);
         assert_eq!(
             pipe.preview_image
                 .as_ref()
-                .unwrap()
+                .expect("TAKE must produce a preview on its first tick")
                 .as_bytes(0)
                 .unwrap()
                 .len(),
