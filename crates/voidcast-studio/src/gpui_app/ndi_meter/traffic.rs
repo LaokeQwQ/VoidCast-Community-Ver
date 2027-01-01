@@ -336,7 +336,7 @@ fn snapshot(selected: Ipv4Addr) -> Snapshot {
 
 #[cfg(target_os = "macos")]
 fn snapshot(selected: Ipv4Addr) -> Snapshot {
-    use std::{collections::BTreeSet, mem::size_of, ptr};
+    use std::{collections::BTreeSet, ptr};
 
     struct Addresses(*mut libc::ifaddrs);
     impl Drop for Addresses {
@@ -346,8 +346,8 @@ fn snapshot(selected: Ipv4Addr) -> Snapshot {
         }
     }
 
-    let mut rows = Snapshot::new();
-    let mut eligible = BTreeSet::new();
+    let rows = Snapshot::new();
+    let mut eligible = BTreeMap::<u64, BTreeSet<Ipv4Addr>>::new();
     // SAFETY: iterate only the live OS list and check family before casting.
     unsafe {
         let mut list = ptr::null_mut();
@@ -366,10 +366,11 @@ fn snapshot(selected: Ipv4Addr) -> Snapshot {
                 continue;
             }
             let ipv4 = &*item.ifa_addr.cast::<libc::sockaddr_in>();
-            if matches_ip(selected, Ipv4Addr::from(ipv4.sin_addr.s_addr.to_ne_bytes())) {
+            let address = Ipv4Addr::from(ipv4.sin_addr.s_addr.to_ne_bytes());
+            if matches_ip(selected, address) {
                 let id = libc::if_nametoindex(item.ifa_name);
                 if id != 0 {
-                    eligible.insert(u64::from(id));
+                    eligible.entry(u64::from(id)).or_default().insert(address);
                 }
             }
         }
@@ -412,7 +413,18 @@ fn snapshot(selected: Ipv4Addr) -> Snapshot {
         }
     }
 
-    let mut rest = &bytes[..size];
+    mac_rows(&eligible, &bytes[..size])
+}
+
+#[cfg(target_os = "macos")]
+fn mac_rows(
+    eligible: &BTreeMap<u64, std::collections::BTreeSet<Ipv4Addr>>,
+    mut rest: &[u8],
+) -> Snapshot {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::mem::size_of;
+
+    let mut rows = Snapshot::new();
     while !rest.is_empty() {
         if rest.len() < 4 {
             return Snapshot::new();
@@ -433,14 +445,23 @@ fn snapshot(selected: Ipv4Addr) -> Snapshot {
         let info = unsafe { msg.as_ptr().cast::<libc::if_msghdr2>().read_unaligned() };
         let id = u64::from(info.ifm_index);
         let required = libc::IFF_UP | libc::IFF_RUNNING;
-        if !eligible.contains(&id) || info.ifm_flags & (required | libc::IFF_LOOPBACK) != required {
+        let Some(addresses) = eligible.get(&id) else {
+            continue;
+        };
+        if info.ifm_flags & (required | libc::IFF_LOOPBACK) != required {
             continue;
         }
         let data = info.ifm_data;
-        let change = data.ifi_lastchange;
-        let epoch = ((change.tv_sec as u32 as u128) << 32) | change.tv_usec as u32 as u128;
+        // ifi_lastchange can advance every second on a busy Mac even while
+        // link state, IPv4 assignments and 64-bit counters remain continuous.
+        // One volatile key would discard the whole automatic interface set.
+        // Track the OS index, link type and ordered set of matching addresses
+        // instead. Only the in-process comparison key survives this snapshot.
+        let mut key = DefaultHasher::new();
+        addresses.hash(&mut key);
+        let identity = (u128::from(data.ifi_type) << 64) | u128::from(key.finish());
         rows.insert(
-            (id, epoch),
+            (id, identity),
             Counters {
                 rx: data.ifi_ibytes,
                 tx: data.ifi_obytes,
@@ -529,6 +550,68 @@ mod tests {
                 speed_bps: Some(1_000_000_000),
             },
         )])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_link_activity_does_not_discard_valid_intervals_or_mask_rebinding() {
+        use std::collections::BTreeSet;
+        use std::mem::{offset_of, size_of};
+
+        // Two RTM_IFINFO2 records, with a moving change timestamp on only the
+        // second interface. Neither a real network nor an SDK is required.
+        fn row(id: u16, changed: i32, bytes: u64, running: bool) -> Vec<u8> {
+            type Header = libc::if_msghdr2;
+            type Data = libc::if_data64;
+            let length = size_of::<Header>();
+            let mut raw = vec![0; length];
+            raw[..2].copy_from_slice(&(length as u16).to_ne_bytes());
+            raw[3] = libc::RTM_IFINFO2 as u8;
+            let flags = libc::IFF_UP | if running { libc::IFF_RUNNING } else { 0 };
+            let index = offset_of!(Header, ifm_index);
+            let state = offset_of!(Header, ifm_flags);
+            raw[index..index + 2].copy_from_slice(&id.to_ne_bytes());
+            raw[state..state + 4].copy_from_slice(&flags.to_ne_bytes());
+            let data = &mut raw[offset_of!(Header, ifm_data)..];
+            data[offset_of!(Data, ifi_type)] = 6;
+            let input = offset_of!(Data, ifi_ibytes);
+            let stamp = offset_of!(Data, ifi_lastchange);
+            data[input..input + 8].copy_from_slice(&bytes.to_ne_bytes());
+            data[stamp..stamp + 4].copy_from_slice(&changed.to_ne_bytes());
+            raw
+        }
+
+        let addrs = |v| BTreeSet::from([Ipv4Addr::new(192, 0, 2, v)]);
+        let mut eligible = BTreeMap::from([(1, addrs(1)), (2, addrs(2))]);
+        let rows = |n: u64, up| {
+            let mut a = row(1, 0, n * 125_000, true);
+            a.extend(row(2, n as i32, n * 250_000, up));
+            a
+        };
+        let mut tracker = Tracker::default();
+        let start = Stamp::now();
+        let mut push = |n: u32, addresses: &_, up| {
+            tracker.push(
+                start.after(PERIOD * n),
+                mac_rows(addresses, &rows(n.into(), up)),
+            )
+        };
+        assert!(push(0, &eligible, true).is_none());
+        for n in 1..=12 {
+            let sample = push(n, &eligible, true).unwrap();
+            assert_eq!(sample.adapters, 2);
+            assert_eq!(sample.rx_mbps, 3.);
+        }
+        eligible.insert(2, addrs(3));
+        assert!(push(13, &eligible, true).is_none());
+        assert_eq!(push(14, &eligible, true).unwrap().rx_mbps, 3.);
+        assert!(push(15, &eligible, false).is_none());
+        assert_eq!(push(16, &eligible, false).unwrap().rx_mbps, 1.);
+        assert!(push(17, &eligible, true).is_none());
+        assert_eq!(push(18, &eligible, true).unwrap().rx_mbps, 3.);
+        let mut truncated = rows(19, true);
+        truncated.pop();
+        assert!(mac_rows(&eligible, &truncated).is_empty());
     }
 
     #[test]
