@@ -24,6 +24,8 @@ const (
 	// delaying a successful attach, or a populated source list.
 	discoveryLimit   = 2 * discoveryWindow
 	discoveryRecheck = 250 * time.Millisecond
+	// Leave time for another announcement inside the original five seconds.
+	rediscoverAfter = 1500 * time.Millisecond
 )
 
 // Source is the entire discovery result for a UI row. No address or locator
@@ -178,13 +180,33 @@ func inventory(all, remote []sdkSource, host string) []candidate {
 	return entries
 }
 
+var errSourceUnavailable = errors.New("selected NDI source is not available")
+
 func (api finderAPI) discover(ctx context.Context, id string, use func([]candidate) error) error {
-	if err := ctx.Err(); err != nil {
+	// A new receive process can get an empty SDK directory immediately
+	// after a successful listing. Reopen the idle finders once, without
+	// extending the startup budget or accepting another feed by name.
+	deadline := time.Now().Add(discoveryLimit)
+	restart, err := api.discoverUntil(ctx, id, use, deadline, id != "")
+	if !restart {
 		return err
+	}
+	_, err = api.discoverUntil(ctx, id, use, deadline, false)
+	return err
+}
+
+// Each attempt owns both finders until use returns. Restart is only true
+// before use; a selected stream, even one that fails, is never replayed.
+func (api finderAPI) discoverUntil(ctx context.Context, id string, use func([]candidate) error, deadline time.Time, restartIfIdle bool) (restart bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if id != "" && time.Until(deadline) <= 0 {
+		return false, errSourceUnavailable
 	}
 	finder := api.create(&findDescriptor{local: 1})
 	if finder == 0 {
-		return errors.New("could not create NDI finder")
+		return false, errors.New("could not create NDI finder")
 	}
 	defer api.destroy(finder)
 	remote := api.create(&findDescriptor{})
@@ -192,7 +214,6 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 		defer api.destroy(remote)
 	}
 	host, _ := os.Hostname()
-	deadline := time.Now().Add(discoveryLimit)
 	if id == "" {
 		// NDI finders refresh asynchronously; a change notification alone
 		// is not a complete inventory. Avoid polling while the list settles.
@@ -200,7 +221,7 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-timer.C:
 		}
 	}
@@ -211,7 +232,7 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 	// the full settling window; a selected feed can start as soon as found.
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		remaining := time.Until(deadline)
 		if (id != "" || !recheck.IsZero()) && remaining > 0 {
@@ -221,11 +242,11 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		sources, err := api.sources(finder)
 		if err != nil {
-			return err
+			return false, err
 		}
 		var peers []sdkSource
 		if remote != 0 {
@@ -235,16 +256,22 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 		expired := time.Until(deadline) <= 0
 		if id == "" {
 			if len(rows) > 0 || expired {
-				return use(rows)
+				return false, use(rows)
 			}
 		} else {
+			// Never reset a partial or ambiguous inventory: a remote Program
+			// may still be waiting for confirmation from the second finder.
+			restartIfIdle = restartIfIdle && len(sources) == 0 && len(peers) == 0
 			for _, row := range rows {
 				if row.ID == id {
-					return use([]candidate{row})
+					return false, use([]candidate{row})
 				}
 			}
 			if expired {
-				return errors.New("selected NDI source is not available")
+				return false, errSourceUnavailable
+			}
+			if restartIfIdle && time.Until(deadline) <= discoveryLimit-rediscoverAfter {
+				return true, nil
 			}
 		}
 		recheck = time.Now().Add(discoveryRecheck)
