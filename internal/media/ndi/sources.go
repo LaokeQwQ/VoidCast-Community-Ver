@@ -19,6 +19,11 @@ const (
 	maxSources       = 128
 	maxNativeSources = 4096
 	discoveryWindow  = 2500 * time.Millisecond
+	// A fresh finder can miss the first Bonjour announcement even for
+	// a source selected seconds ago. Leave room for the next one without
+	// delaying a successful attach, or a populated source list.
+	discoveryLimit   = 2 * discoveryWindow
+	discoveryRecheck = 250 * time.Millisecond
 )
 
 // Source is the entire discovery result for a UI row. No address or locator
@@ -187,6 +192,7 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 		defer api.destroy(remote)
 	}
 	host, _ := os.Hostname()
+	deadline := time.Now().Add(discoveryLimit)
 	if id == "" {
 		// NDI finders refresh asynchronously; a change notification alone
 		// is not a complete inventory. Avoid polling while the list settles.
@@ -198,7 +204,9 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 		case <-timer.C:
 		}
 	}
-	deadline := time.Now().Add(discoveryWindow)
+	// The remote-only finder is independent. It can confirm a Program
+	// source after the local finder has stopped signalling changes.
+	var recheck time.Time
 	// Discovery often reports a change on the first source. A list needs
 	// the full settling window; a selected feed can start as soon as found.
 	for {
@@ -206,9 +214,9 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 			return err
 		}
 		remaining := time.Until(deadline)
-		if id != "" && remaining > 0 {
+		if (id != "" || !recheck.IsZero()) && remaining > 0 {
 			changed := api.wait(finder, uint32(max(1, min(100, remaining.Milliseconds()))))
-			if !changed && time.Until(deadline) > 0 {
+			if !changed && time.Now().Before(recheck) && time.Until(deadline) > 0 {
 				continue
 			}
 		}
@@ -224,17 +232,22 @@ func (api finderAPI) discover(ctx context.Context, id string, use func([]candida
 			peers, _ = api.sources(remote)
 		}
 		rows := inventory(sources, peers, host)
+		expired := time.Until(deadline) <= 0
 		if id == "" {
-			return use(rows)
-		}
-		for _, row := range rows {
-			if row.ID == id {
-				return use([]candidate{row})
+			if len(rows) > 0 || expired {
+				return use(rows)
+			}
+		} else {
+			for _, row := range rows {
+				if row.ID == id {
+					return use([]candidate{row})
+				}
+			}
+			if expired {
+				return errors.New("selected NDI source is not available")
 			}
 		}
-		if time.Until(deadline) <= 0 {
-			return errors.New("selected NDI source is not available")
-		}
+		recheck = time.Now().Add(discoveryRecheck)
 	}
 }
 

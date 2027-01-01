@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unsafe"
 )
 
@@ -318,5 +320,100 @@ func TestEndpointChangeInvalidatesTheSelectedSource(t *testing.T) {
 	b.address = mockSource(strings.Repeat("a", maxNameBytes+1)).name
 	if len(inventory([]sdkSource{b}, nil, "FOH")) != 0 {
 		t.Fatal("bad locator silently downgraded to a name-only match")
+	}
+}
+
+func TestDiscoveryWaitsForNetworkConvergence(t *testing.T) {
+	for _, scenario := range []string{"quick", "late", "late-peer", "list", "list-late", "empty", "moved", "cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				feed := mockSource("Other-A92134 (VoidCast Program)")
+				feed.address = mockSource("camera-a").name
+				rows := []sdkSource{feed}
+				wanted := inventory(rows, rows, "desk")[0].ID
+				if scenario == "moved" {
+					rows[0].address = mockSource("camera-b").name
+				}
+				expected := wanted
+				if scenario == "list" || scenario == "list-late" || scenario == "empty" {
+					wanted = ""
+				}
+				active, reads := 0, 0
+				api := finderAPI{
+					create: func(*findDescriptor) uintptr {
+						active++
+						return uintptr(active)
+					},
+					destroy: func(uintptr) { active-- },
+					wait: func(_ uintptr, ms uint32) bool {
+						if ms == 0 || ms > 100 {
+							t.Fatalf("unbounded wait %d", ms)
+						}
+						time.Sleep(time.Duration(ms) * time.Millisecond)
+						if scenario == "cancel" {
+							cancel()
+						}
+						return scenario == "quick" || scenario == "cancel"
+					},
+					current: func(f uintptr, n *uint32) *sdkSource {
+						reads++
+						late := scenario == "late" || scenario == "list-late" || (scenario == "late-peer" && f == 2)
+						if scenario == "empty" || (late && time.Since(start) < 3500*time.Millisecond) {
+							return nil
+						}
+						*n = 1
+						return &rows[0]
+					},
+				}
+				called := false
+				err := api.discover(ctx, wanted, func(found []candidate) error {
+					if called || active != 2 {
+						t.Fatalf("bad finder lifetime")
+					}
+					called = true
+					if scenario == "empty" {
+						if len(found) != 0 {
+							t.Fatalf("expected no sources")
+						}
+					} else if len(found) != 1 || found[0].ID != expected {
+						t.Fatal("selected a different endpoint")
+					}
+					return nil
+				})
+				elapsed := time.Since(start)
+				if active != 0 || reads > 50 {
+					t.Fatalf("active=%d reads=%d", active, reads)
+				}
+				switch scenario {
+				case "cancel":
+					if !errors.Is(err, context.Canceled) || called || elapsed > 100*time.Millisecond {
+						t.Fatalf("cancel: %v %v", elapsed, err)
+					}
+				case "moved":
+					if err == nil || called || elapsed != discoveryLimit {
+						t.Fatalf("rebound changed address: %v %v", elapsed, err)
+					}
+				default:
+					if err != nil || !called || elapsed > discoveryLimit {
+						t.Fatalf("discovery: %v %v", elapsed, err)
+					}
+					if scenario == "empty" && elapsed != discoveryLimit {
+						t.Fatalf("early empty inventory %v", elapsed)
+					}
+					if scenario == "quick" && elapsed > 100*time.Millisecond {
+						t.Fatalf("late selection %v", elapsed)
+					}
+					if scenario == "list" && elapsed != discoveryWindow {
+						t.Fatalf("delayed listing %v", elapsed)
+					}
+					if (scenario == "late" || scenario == "late-peer" || scenario == "list-late") && (elapsed < 3500*time.Millisecond || elapsed > 3800*time.Millisecond) {
+						t.Fatalf("late announcement: %v", elapsed)
+					}
+				}
+			})
+		})
 	}
 }
