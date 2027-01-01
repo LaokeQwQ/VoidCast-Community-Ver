@@ -1,5 +1,14 @@
 # macOS · Community
 
+For the hosted build use **Actions -> Community macOS installers -> Run workflow**
+on the revision to ship. Each native runner verifies its own DMG, checksum and
+application before uploading a separate seven-day artifact. The workflow has no
+release permission. Check both `verification.json` files: `NO_METAL` and a Syphon
+loopback marked `not run` require testing on a GPU-equipped Mac. The bundled
+NDI installer is verified, never executed. Test network video separately.
+
+## Local build
+
 Build one DMG per architecture, in separate worktrees. Run from the repository
 root on a Mac with Xcode and its command-line tools, Rust, Go, CMake, pkg-config,
 Python 3.11+ with `dmgbuild==2.0.0`, and NASM for Intel. The deployment target

@@ -1,0 +1,121 @@
+name: Community macOS installers
+run-name: "Community DMG · ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+
+# Building a disk image does not require release or repository write access.
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    name: "Community DMG · ${{ matrix.arch }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 85
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_INCREMENTAL: "0"
+      GOTELEMETRY: "off"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check the native build environment
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          xcrun --sdk macosx --show-sdk-path
+          command -v pkg-config >/dev/null || brew install pkgconf
+          command -v cmake >/dev/null || brew install cmake
+          if [[ "$ARCH" == x86_64 ]]; then command -v nasm >/dev/null || brew install nasm; fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -V
+          if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+            brew install python@3.13
+            export PATH="$(brew --prefix python@3.13)/libexec/bin:$PATH"
+          fi
+          python3 -m venv "$RUNNER_TEMP/packaging"
+          echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
+
+      - name: Verify the original NDI redistributable without installing it
+        working-directory: deploy/macos
+        run: |
+          python3 -B test_package.py
+          pkg="$RUNNER_TEMP/libNDI_for_Mac.pkg"
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            --max-time 120 -o "$pkg" https://ndi.link/NDIRedistV6Apple
+          python3 -B -c 'from pathlib import Path; import sys; from package import check_ndi_package; check_ndi_package(Path(sys.argv[1]))' "$pkg"
+
+      - name: Build Community and its native helpers
+        run: |
+          go test -count=1 -mod=readonly ./internal/media/ndi ./cmd/voidcast-network
+          bash deploy/macos/build.sh --community
+
+      - name: Build media tools from checked source archives
+        run: bash deploy/macos/media.sh target/media
+
+      - name: Mount and test the packaged application
+        run: |
+          python3 -m pip install 'dmgbuild==2.0.0'
+          # Hosted VMs may have no GPU. Never report a hardware test in that case.
+          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "0" : "1")')
+          [[ "$metal" == 0 || "$metal" == 1 ]]
+          export VOIDCAST_SYPHON_LOOPBACK="$metal"
+          python3 -B deploy/macos/package.py --community --arch "$ARCH" \
+            --ndi-runtime "$RUNNER_TEMP/libNDI_for_Mac.pkg"
+          cd dist-community
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import json, os
+          report = json.loads(Path("verification.json").read_bytes())
+          arch = os.environ["ARCH"]
+          name = f"VoidCast-Community-{report['version']}-macOS-{arch}.dmg"
+          for key, expected in dict(image=name, edition="community", arch=arch,
+                                    slices=[arch], bundle_id="io.voidcast.studio.community").items():
+              if report[key] != expected:
+                  raise SystemExit(f"Unexpected {key}")
+          if report["ndi_runtime"]["launch"] != "manual":
+              raise SystemExit("Expected manual runtime installation")
+          loopback = report["syphon"]["loopback"]
+          if loopback != ("passed" if os.environ["VOIDCAST_SYPHON_LOOPBACK"] == "1" else "not run"):
+              raise SystemExit("Syphon verification mismatch")
+          if set(Path(".").glob("*.dmg")) != {Path(name)}:
+              raise SystemExit("Expected one disk image")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as f:
+              print(f"{name} · window: {report['native_window']} · Syphon loopback: {loopback}", file=f)
+          PY
+          shasum -a 256 -c ./*.dmg.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "VoidCast-Community-${{ matrix.arch }}-${{ github.run_attempt }}"
+          path: |
+            dist-community/*.dmg
+            dist-community/*.dmg.sha256
+            dist-community/verification.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
