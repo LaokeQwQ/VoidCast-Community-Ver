@@ -81,10 +81,20 @@ struct Surface {
 pub(super) struct FxTargets {
     surfaces: Vec<Surface>,
     composite: Option<(u8, wgpu::BindGroup)>,
+    cue_composite: Option<(u8, wgpu::BindGroup)>,
 }
 impl FxTargets {
     pub fn reset_inputs(&mut self) {
         self.composite = None;
+        self.discard_cue_inputs();
+    }
+
+    pub fn discard_cue_inputs(&mut self) {
+        self.cue_composite = None;
+    }
+
+    pub fn exchange_inputs(&mut self) {
+        std::mem::swap(&mut self.composite, &mut self.cue_composite);
     }
 }
 
@@ -399,7 +409,7 @@ pub(super) struct TakeTargets {
 pub(super) struct TakeDesk {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    staging: wgpu::Buffer,
+    staging: readback::Staging,
     inputs: wgpu::BindGroup,
     factor: u32,
 }
@@ -647,9 +657,9 @@ impl super::GpuState {
         });
         let submitted = self.queue.submit(core::iter::once(encoder.finish()))?;
         Some((
-            full.map(submitted.clone(), &self.pages),
-            small.map(|copy| copy.map(submitted.clone(), &self.pages)),
-            desk.map(|copy| copy.map(submitted, &self.pages)),
+            full.map(submitted.clone(), &mut self.pages),
+            small.map(|copy| copy.map(submitted.clone(), &mut self.pages)),
+            desk.map(|copy| copy.map(submitted, &mut self.pages)),
         ))
     }
 
@@ -700,7 +710,7 @@ impl super::GpuState {
             encoder,
             output,
             readback::Kind::Monitor,
-            &self.pages,
+            &mut self.pages,
         )
     }
 
@@ -746,10 +756,12 @@ impl super::GpuState {
         let active = &demand.active[..demand.count];
         let proxy = proxy_bytes(*monitor);
         let mut retained = proxy;
+        let mut growing = false;
         for &(key, count) in active {
             let slot = self.targets.get(&key);
             let previous = slot.map_or(0, |t| t.fx.surfaces.len());
             let extra = slot.is_some_and(|t| t.secondary_staging.is_some());
+            growing |= slot.is_none() || previous < count || (demand.secondary && !extra);
             retained += target_bytes(key, count.max(previous), demand.secondary || extra);
         }
         // A completed UHD TAKE can leave ~32 MiB of idle readback storage.
@@ -772,9 +784,10 @@ impl super::GpuState {
         if required > CACHE_BYTES {
             return false;
         }
-        // Pre-charge a new proxy: it is not part of the targets map, and may
-        // be submitted between two hits in the existing target cache.
-        if monitor.is_some() && self.monitor.is_none() {
+        // Reserve both active grids before growing either one. Otherwise a
+        // Program resize can evict the oldest cached Preview, only to rebuild
+        // it a few microseconds later. The proxy is outside the targets map.
+        if growing || (monitor.is_some() && self.monitor.is_none()) {
             self.trim_cache(active, retained, true);
         }
         true
@@ -874,7 +887,105 @@ impl super::GpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::StageCompositeParams;
+    use crate::renderer::{OffscreenStageRenderer, SliceWarpInput, StageCompositeParams};
+
+    #[test]
+    fn resizing_program_does_not_evict_this_ticks_preview() {
+        super::super::tests::with_renderer(|r| {
+            if !r.is_gpu_accelerated() {
+                return;
+            }
+            let gpu = r.gpu.as_mut().unwrap();
+            gpu.targets.clear();
+            // Preview was drawn before five temporary poster targets.
+            for i in 0..MAX_TARGETS {
+                let w = 64 + i as u32;
+                gpu.targets
+                    .insert((w, 36), TargetSlot::new(&gpu.device, w, 36, i as u64));
+            }
+            let preview = gpu.targets[&(64, 36)].texture.clone();
+            let scene = StageCompositeParams::default();
+            let (a, b) = r.try_render_realtime_pair(
+                &scene,
+                &scene,
+                &SliceWarpInput::default(),
+                [128, 72],
+                [64, 36],
+                None,
+            );
+            assert!(a.is_some() && b.is_some());
+            let gpu = r.gpu.as_mut().unwrap();
+            assert_eq!(gpu.targets[&(64, 36)].texture, preview);
+            assert!(!gpu.targets.contains_key(&(65, 36)));
+            assert_eq!(gpu.targets.len(), MAX_TARGETS);
+            gpu.targets.clear();
+        });
+    }
+
+    #[test]
+    fn cue_views_and_source_fx_are_reused_but_not_their_pixels() {
+        super::super::tests::with_renderer(|r| {
+            if !r.is_gpu_accelerated() {
+                return;
+            }
+            let mut scene = StageCompositeParams::default();
+            scene.layers[0].active = true;
+            scene.layers[0].fx.punch_zoom = 0.42;
+            let warp = SliceWarpInput::default();
+            let size = [68, 36];
+            let draw = |r: &mut OffscreenStageRenderer, layer| {
+                let (a, b) = r.try_render_realtime_pair(
+                    &scene,
+                    &scene,
+                    &warp,
+                    size,
+                    size,
+                    Some((layer, true)),
+                );
+                (a.unwrap(), b.unwrap())
+            };
+            let bindings = |r: &OffscreenStageRenderer| {
+                let gpu = r.gpu.as_ref().unwrap();
+                let fx = &gpu.targets[&(68, 36)].fx;
+                (
+                    gpu.bind_group.clone(),
+                    gpu.cue_binding.clone().unwrap(),
+                    fx.composite.clone().unwrap(),
+                    fx.cue_composite.clone().unwrap(),
+                )
+            };
+            assert!(r.try_upload_layer_texture(0, 1, 1, &[12, 26, 192, 255]));
+            assert!(r.upload_cue_texture(1, 1, &[220, 26, 11, 255]));
+            let (red, blue) = draw(r, 0);
+            let first = bindings(r);
+            assert!(r.upload_cue_texture(1, 1, &[12, 184, 11, 255]));
+            let (program, green) = draw(r, 0);
+            assert!(red == program && green != blue && green != red);
+            assert_eq!(first, bindings(r));
+
+            // Temporarily cueing an inactive row must not resample the
+            // previous cue texture in row zero, even after a failed draw.
+            assert!(r.with_cue::<()>(Some((1, true)), |_, _| None).is_none());
+            let (program, other) = draw(r, 1);
+            assert!(program == red && other == red);
+            let changed = bindings(r);
+            assert_eq!(first.0, changed.0);
+            assert_eq!(first.2, changed.2);
+            assert_ne!(first.1, changed.1);
+            assert_ne!(first.3, changed.3);
+
+            let pixels = [220, 26, 11, 255].repeat(4);
+            assert!(r.upload_cue_texture(2, 2, &pixels));
+            assert!(r.gpu.as_ref().unwrap().cue_binding.is_none());
+            let (program, incoming) = draw(r, 0);
+            assert!(program == red && incoming == blue);
+            assert!(r.try_promote_cue_texture(0, 2, 2, &pixels));
+            assert!(r.gpu.as_ref().unwrap().cue_binding.is_none());
+            assert!(r.try_render_realtime(&scene, &warp, size, None) == Some(blue));
+            r.clear_layer_texture(0);
+            r.release_target(size);
+        });
+    }
 
     #[test]
     fn gpu_take_budget_charges_three_displays_but_only_one_full_staging() {

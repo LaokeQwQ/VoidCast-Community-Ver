@@ -61,29 +61,35 @@
     },
     {
       "id": "spout-receive",
-      "name": "Spout 2 接收",
-      "backend": "Windows · voidcast-spout 辅助进程 · Spout 2 Runtime",
-      "detail": "已有发送端枚举与帧接收路径；需要 Windows、随包辅助程序及可用 Spout Runtime。",
+      "name": "@share2 接收",
+      "backend": {
+        "windows": "Windows · Spout 2 · Direct3D 11",
+        "macos": "macOS · Syphon · Metal"
+      },
+      "detail": "在「视频输入」刷新并选择本机来源。接收时暂时替换选中的素材层或叠加层。",
       "latency": "按最新帧轮询；当前没有可供预检使用的端到端延迟计数。"
     },
     {
       "id": "spout-output",
-      "name": "Spout 2 发送输出",
-      "backend": "Windows · voidcast-spout 辅助进程 · Spout 2 Runtime",
-      "detail": "共享节目画面的 BGRA 纹理。收到发送端名称后，预检才计入此输出。",
+      "name": "@share2 发送输出",
+      "backend": {
+        "windows": "Windows · Spout 2 · Direct3D 11",
+        "macos": "macOS · Syphon · Metal"
+      },
+      "detail": "共享主画面。发送端就绪后，在另一款应用中选择 VoidCast Program。",
       "latency": "一次只提交一帧，等待发送确认期间跳过新帧。"
     },
     {
       "id": "ndi-receive",
       "name": "NDI® 输入 · 机位",
       "backend": "局域网视频 · NDI Runtime",
-      "detail": "在 F8 刷新来源，先预监再接入素材层或叠加层。停止接收后恢复原画面。",
+      "detail": "在 F8 刷新来源，预监后接入图层。接收时请求最高画质，实际格式由发送端决定。",
       "latency": "优先取最新帧。输入帧率不代表端到端延迟。"
     },
     {
       "id": "ndi-output",
       "name": "NDI® 输出 · 主画面",
-      "backend": "局域网视频 · NDI Runtime",
+      "backend": "NDI® High Bandwidth (Full NDI) · NDI Runtime",
       "detail": "在 F8 点「发送主画面」，导播端选 VoidCast Program。可同时接收机位，不传声音。",
       "latency": "按本机提交帧计数。请在导播端核对画面。"
     },
@@ -99,7 +105,7 @@
       "name": "USB 摄像头 / UVC 采集卡",
       "backend": "Windows 图形版 · DirectShow · FFmpeg",
       "detail": "F8 → 查找采集卡，选择兼容模式或请求 720p30、1080p30/60。仅视频，需 FFmpeg。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "sdi-capture",
@@ -113,35 +119,35 @@
       "name": "桌面窗口捕获",
       "backend": "Windows 图形版 · Windows Graphics Capture",
       "detail": "F8 → 选择窗口 / 屏幕，核对预监后接入 L1–L4，不随工程保存。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "game-capture",
       "name": "游戏画面捕获",
       "backend": "Windows 图形版 · Windows Graphics Capture",
       "detail": "在 F8 选择无边框游戏窗口。独占全屏和受保护内容可能不可用。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "android-scrcpy",
       "name": "安卓手机 · scrcpy",
       "backend": "Windows 图形版 · Windows Graphics Capture",
       "detail": "先自行连接设备并启动 scrcpy，再在 F8 选择投屏窗口。Studio 不管理 ADB。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "browser",
       "name": "浏览器页面",
       "backend": "Windows 图形版 · Windows Graphics Capture",
       "detail": "通过 F8 选择外部浏览器窗口；不是按网址加载，也不采集声音。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "powerpoint",
       "name": "PowerPoint 演示文稿",
       "backend": "Windows 图形版 · Windows Graphics Capture",
       "detail": "通过 F8 选择幻灯片放映窗口，不要选演讲者视图。切页仍由 PowerPoint 控制。",
-      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 Spout 共用一路输入。"
+      "latency": "F8 显示距上一帧的时间，不是端到端延迟。与 @share 共用一路输入。"
     },
     {
       "id": "text",

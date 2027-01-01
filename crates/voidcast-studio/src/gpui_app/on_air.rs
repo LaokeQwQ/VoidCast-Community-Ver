@@ -341,9 +341,10 @@ impl OutputStatus {
 
     fn writer_warning(self, locale: Locale) -> Option<String> {
         let targets = match (self.stalled_ndi, self.stalled_spout) {
+            (true, true) if cfg!(target_os = "macos") => "NDI + Syphon",
             (true, true) => "NDI + Spout",
             (true, false) => "NDI",
-            (false, true) => "Spout",
+            (false, true) => spout::BRAND,
             (false, false) => return None,
         };
         Some(crate::msg::desk::LOCAL_SEND_STALLED!(locale == Locale::EnUs, targets = targets))
@@ -354,7 +355,7 @@ impl OutputStatus {
         for (name, requested, ready) in [
             ("Stage", self.requested.stage, self.ready.stage),
             ("NDI", self.requested.ndi, self.ready.ndi),
-            ("Spout", self.requested.spout, self.ready.spout),
+            (spout::BRAND, self.requested.spout, self.ready.spout),
         ] {
             if requested.is_some() {
                 names.push(if ready.is_some() {
@@ -1634,6 +1635,7 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn begin_on_air_preflight(&mut self, cx: &mut Context<Self>) {
+        self.network_panel.meter.cancel();
         self.cancel_safety_gesture();
         if super::beginner_blocks_external_output(self.beginner_practice) {
             self.flash(self.tr(crate::msg::desk::END_LOCAL_PRACTICE_BEFORE_PREFLIGHT_EMERGENCY));
@@ -2813,7 +2815,7 @@ mod tests {
         let spout = OutputStatus::new(sessions, sessions, None, true);
         assert_eq!(
             spout.writer_warning(Locale::EnUs).unwrap(),
-            "Spout local send stalled"
+            format!("{} local send stalled", crate::gpui_app::spout::BRAND)
         );
         let reopened = OutputStatus::new(sessions, Sessions::default(), None, false);
         assert!(reopened.writer_warning(Locale::ZhCn).is_none());
@@ -2846,7 +2848,7 @@ mod tests {
         ));
         assert!(both.checks.iter().any(|c| {
             c.level == CheckLevel::Recommendation
-                && c.title == "NDI + Spout 本机发送受阻"
+                && c.title == format!("NDI + {} 本机发送受阻", crate::gpui_app::spout::BRAND)
                 && c.detail.contains("上一帧")
         }));
     }

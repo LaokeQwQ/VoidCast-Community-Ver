@@ -401,8 +401,8 @@ struct TargetSlot {
     // Samples this exact view, not its current pixels or the proxy size.
     // Releasing the source target also retires its dependent binding.
     monitor_inputs: Option<wgpu::BindGroup>,
-    staging_buffer: wgpu::Buffer,
-    secondary_staging: Option<wgpu::Buffer>,
+    staging_buffer: readback::Staging,
+    secondary_staging: Option<readback::Staging>,
     take: Option<gpu::TakeTargets>,
 }
 
@@ -423,6 +423,7 @@ struct GpuState {
     cue_texture: Option<LayerTextureSlot>,
     layer_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
+    cue_binding: Option<(usize, wgpu::BindGroup)>,
     targets: HashMap<(u32, u32), TargetSlot>,
     monitor: Option<TargetSlot>,
     pages: pages::Pages,
@@ -628,6 +629,7 @@ impl OffscreenStageRenderer {
             cue_texture: None,
             layer_sampler,
             bind_group,
+            cue_binding: None,
             targets: HashMap::new(),
             monitor: None,
             pages: Default::default(),
@@ -778,13 +780,14 @@ impl OffscreenStageRenderer {
         };
         // A freshly triggered transport may refer to the exact warm still
         // already on this layer. Skip only the redundant queue write.
-        if self.layer_use_texture[layer_idx]
-            && src.resident(slot, width, height)
+        if src.resident(slot, width, height)
             && self.gpu.as_ref().is_none_or(|gpu| {
                 let bound = &gpu.layer_textures[layer_idx];
                 (bound.width, bound.height) == (width, height)
             })
         {
+            // Muting sampling did not release the texture or its CPU copy.
+            self.layer_use_texture[layer_idx] = true;
             return true;
         }
         let Some(pixels) = src.store(slot, width, height, limit) else {
@@ -805,13 +808,24 @@ impl OffscreenStageRenderer {
         true
     }
 
+    /// Submit queued texture writes without drawing, mapping or waiting.
+    /// Use only on upload-only ticks (e.g. a held Program with no Preview);
+    /// a normal draw already flushes the writes with its command buffer.
+    pub fn flush_texture_uploads(&self) {
+        if let Some(gpu) = &self.gpu {
+            let _ = gpu.queue.submit([]);
+        }
+    }
+
     /// Releases `layer_idx` (`0..4`) uploaded media and resets its GPU texture to 1×1 black.
     pub fn clear_layer_texture(&mut self, layer_idx: usize) {
         if layer_idx >= 4 {
             return;
         }
-        self.cpu_layer_textures[layer_idx] = None;
         self.layer_use_texture[layer_idx] = false;
+        if self.cpu_layer_textures[layer_idx].take().is_none() {
+            return;
+        }
 
         if let Some(gpu) = self.gpu.as_mut() {
             let default_px = [0u8, 0, 0, 255];
@@ -948,7 +962,7 @@ impl OffscreenStageRenderer {
         );
         let encoder = Self::encode_display(gpu, params, warp, sizes, [width, height], &plan, false)?;
         let slot = gpu.targets.get_mut(&(width, height))?;
-        readback::Pending::submit(&gpu.device, &gpu.queue, encoder, slot, kind, &gpu.pages)
+        readback::Pending::submit(&gpu.device, &gpu.queue, encoder, slot, kind, &mut gpu.pages)
     }
 
     // The caller reserves the entire draw before encoding. Submit before another scene's

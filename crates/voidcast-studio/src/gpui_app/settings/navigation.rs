@@ -91,7 +91,7 @@ impl Destination {
                 "屏幕输出 显示器 主屏 真实屏 虚拟屏 舞台输出 演出窗口 置顶 全屏 fullscreen top display monitor screen window stage output"
             }
             Self::Output(Channel::Ndi) => "网络视频 发送 ndi sender send out",
-            Self::Output(Channel::Spout) => "发送 spout sender send out",
+            Self::Output(Channel::Spout) => "发送 sender send out",
             Self::Row(row) => row.terms(),
             Self::Tab(Page::Account) => "本机 profile",
             Self::Audio => {
@@ -115,6 +115,7 @@ impl Destination {
             Self::Video if cfg!(windows) => {
                 "采集卡 摄像头 屏幕捕获 窗口捕获 camera capture screen window spout"
             }
+            Self::Video if cfg!(target_os = "macos") => "syphon metal 本机共享",
             Self::Audio if cfg!(windows) => "系统声音 回环 loopback wasapi",
             Self::Audio if cfg!(target_os = "macos") => "coreaudio",
             _ => "",
@@ -173,7 +174,7 @@ pub(super) fn results(query: &str, offline: bool) -> Vec<Destination> {
                     Channel::Ndi,
                     Channel::Spout,
                 ] {
-                    if ch == Channel::Spout && !cfg!(windows) {
+                    if ch == Channel::Spout && !crate::gpui_app::spout::SUPPORTED {
                         continue;
                     }
                     let to = Destination::Output(ch);

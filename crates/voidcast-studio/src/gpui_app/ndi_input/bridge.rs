@@ -1,11 +1,13 @@
 //! The operator thread only exchanges a latest-frame slot and a stop signal.
 //! The helper may wedge in a driver or midway through a frame; a supervisor
 //! outside GPUI closes stdin and, if necessary, kills and reaps the child.
+use super::super::ndi_rate::Counter;
 use super::wire::{Directory, Frame, Issue, Source};
 use std::{
     net::Ipv4Addr,
     process::{Child, Command, Stdio},
     sync::{
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
         Arc, Mutex, Weak,
     },
@@ -20,7 +22,7 @@ type Finished = Result<Directory, Issue>;
 #[derive(Default)]
 struct Latest {
     frame: Option<Frame>,
-    arrived: Option<Instant>,
+    rate: Counter<[u32; 2]>,
     longest_gap: Duration,
 }
 
@@ -28,7 +30,6 @@ struct Latest {
 pub(super) struct Mailbox {
     #[cfg(target_os = "macos")]
     waiting_for_network: std::sync::atomic::AtomicBool,
-    rate: super::super::ndi_rate::Meter,
     next: Mutex<Latest>,
     spare: Mutex<Option<Vec<u8>>>,
 }
@@ -36,14 +37,14 @@ impl Mailbox {
     fn publish(&self, frame: Frame) -> Result<(), Issue> {
         let old = {
             let mut slot = self.next.lock().map_err(|_| Issue::Lost)?;
-            if let Some(then) = slot.arrived.replace(frame.arrived) {
-                slot.longest_gap = slot
-                    .longest_gap
-                    .max(frame.arrived.saturating_duration_since(then));
-            }
+            // Count every completed pipe read before it can displace another
+            // frame. Never infer input fps from the UI or retained picture.
+            let gap = slot
+                .rate
+                .record(frame.arrived, frame.size, super::FRESH, 0.25);
+            slot.longest_gap = slot.longest_gap.max(gap);
             slot.frame.replace(frame)
         };
-        self.rate.frame();
         if let Some(frame) = old {
             self.recycle(frame);
         }
@@ -158,6 +159,7 @@ fn run(
 
 pub(super) struct Worker {
     pub receive: bool,
+    pub epoch: u64,
     pub started: Instant,
     feed: Arc<Mailbox>,
     finished: Receiver<Finished>,
@@ -165,6 +167,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    // A local instance token only: never expose the sender name or address.
+    fn next_epoch() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn start(ip: Ipv4Addr, source: Option<&Source>) -> Result<Self, Issue> {
         let id = source.map(|s| s.id.clone());
         Self::spawn(ip, id.is_some(), move |ip| {
@@ -221,6 +229,7 @@ impl Worker {
             .map_err(|_| Issue::Start)?;
         Ok(Self {
             receive,
+            epoch: Self::next_epoch(),
             started: Instant::now(),
             feed,
             finished,
@@ -240,8 +249,9 @@ impl Worker {
             Err(TryRecvError::Disconnected) => Some(Err(Issue::Lost)),
         }
     }
-    pub fn fps(&self) -> Option<f32> {
-        self.feed.rate.fps()
+    pub fn measured_input(&self) -> Option<([u32; 2], f64)> {
+        let slot = self.feed.next.try_lock().ok()?;
+        slot.rate.read(Instant::now(), super::FRESH)
     }
     pub fn take(&self) -> Option<Frame> {
         self.feed.take().map(|(frame, _)| frame)
@@ -260,6 +270,7 @@ impl Worker {
         (
             Self {
                 receive,
+                epoch: Self::next_epoch(),
                 started: Instant::now(),
                 feed: Arc::default(),
                 finished,
@@ -329,6 +340,7 @@ mod tests {
         assert_eq!(retained.pixels[0], 2);
         let held = worker.feed.next.lock().unwrap();
         assert!(worker.take().is_none());
+        assert!(worker.measured_input().is_none());
         drop(held);
         assert_eq!(worker.retire().strong_count(), 0);
     }

@@ -40,6 +40,7 @@ Want to follow along on screen? Press **F1** and choose **Practice with me**. En
 - **Keep a favorite mix.** Use **Reprise** to review a recent combination, even across Decks. Check it before switching back. Reprise uses your current faders and effects.
 - **Try an offline Look.** With outputs off and practice closed, open **F7 → Plugins → Marketplace**, select **Blue Hour** and click **Add to Looks**. This saves a local copy without changing Program. See the [plugin guide](./docs/PLUGINS.md) to share a `.voidpkg` or submit a Look.
 - **Connect the booth.** **F8** opens audio analysis, video inputs and network settings. Test the screen or NDI® receiver with a local backup picture before the audience sees it. The On-Air lock protects edits; it does not start or stop outputs.
+- **Share video with other apps.** Use Syphon on Mac, Spout 2 on Windows or Full NDI over the LAN. **F8** shows adapter traffic and offers separate tests for local processing and live network load.
 
 ## Guides and source
 

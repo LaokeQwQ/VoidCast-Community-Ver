@@ -74,6 +74,12 @@ func (r *Runtime) Receive(ctx context.Context, id string, out io.Writer, deliver
 }
 
 func (api receiverAPI) stream(ctx context.Context, source sdkSource, out io.Writer, delivered func()) error {
+	return api.streamWithStartup(ctx, source, out, delivered, frameTimeout)
+}
+
+// Only the private loopback test uses a longer initial connection budget.
+// Once any video arrives, a stall has the same deadline as normal capture.
+func (api receiverAPI) streamWithStartup(ctx context.Context, source sdkSource, out io.Writer, delivered func(), startup time.Duration) error {
 	desc := receiveDescriptor{source: source, color: colorBGRXBGRA, bandwidth: highestBandwidth}
 	recv := api.create(&desc)
 	if recv == 0 {
@@ -82,7 +88,7 @@ func (api receiverAPI) stream(ctx context.Context, source sdkSource, out io.Writ
 	defer api.destroy(recv)
 	var frame videoFrame
 	var pipe framePipe
-	deadline := time.Now().Add(frameTimeout)
+	deadline := time.Now().Add(startup)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

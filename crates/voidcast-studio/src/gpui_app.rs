@@ -68,6 +68,7 @@ mod hardware_meter;
 mod deck_tabs;
 mod monitors;
 mod ndi_rate;
+mod ndi_meter;
 mod ndi_output;
 mod ndi_input;
 #[cfg(target_os = "macos")]
@@ -1682,6 +1683,7 @@ impl VoidCastStudioView {
                             let beat = view.step_metronome(cx);
                             view.poll_quantized_changes(beat, Instant::now());
                             view.pump_external_outputs(elapsed, beat);
+                            view.tick_ndi_meter(cx);
                             view.stage_output.notify_pending(cx);
                             view.step_domo(elapsed, cx);
                             if view.has_outputs() {
@@ -3117,6 +3119,7 @@ impl VoidCastStudioView {
             self.flash(self.tr(crate::msg::desk::UNLOCK_AIR_RESET_CUT_BEFORE_STARTING));
             return;
         }
+        self.network_panel.meter.stop_local_test();
         let result = match display {
             Some(target) => self.stage_output.open_window_on(target, true, cx),
             None => self.stage_output.open_window(None, false, cx),

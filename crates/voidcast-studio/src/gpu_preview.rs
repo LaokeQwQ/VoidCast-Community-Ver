@@ -17,6 +17,7 @@ pub(crate) use program::reaction_strength;
 pub(crate) use program::visual_signal;
 mod program_resize;
 mod quality;
+mod reuse;
 mod scene_gate;
 mod storyboard;
 pub(crate) use storyboard::SketchError;
@@ -270,6 +271,8 @@ fn exact_frame(frame: RenderedFrame, size: [u32; 2]) -> Option<RenderedFrame> {
 pub struct GpuPreviewPipeline {
     renderer: OffscreenStageRenderer,
     pub program_image: Option<Arc<RenderImage>>,
+    program_reuse: reuse::Program,
+    texture_upload_pending: bool,
     held_under_blackout: Option<Arc<RenderImage>>,
     program_black: bool,
     program_size: [u32; 2],
@@ -327,6 +330,8 @@ impl GpuPreviewPipeline {
         Self {
             renderer: OffscreenStageRenderer::new(),
             program_image: None,
+            program_reuse: Default::default(),
+            texture_upload_pending: false,
             held_under_blackout: None,
             program_black: false,
             program_size: HERO_SIZE,
@@ -498,6 +503,7 @@ impl GpuPreviewPipeline {
             self.renderer.clear_cue_texture();
         }
         if let Some(i) = self.active_tex_slots.iter().position(|k| *k == Some(key)) {
+            self.program_reuse.invalidate();
             self.renderer.clear_layer_texture(i);
             self.active_tex_slots[i] = None;
         }
@@ -528,6 +534,7 @@ impl GpuPreviewPipeline {
         // the old one, even when its media uses the same slot numbers.
         self.retire_preview();
         self.pending_drops.extend(self.program_image.take());
+        self.program_reuse.invalidate();
         self.pending_drops.extend(self.held_under_blackout.take());
         self.program_black = false;
         self.program_retry = None;
@@ -637,6 +644,8 @@ impl GpuPreviewPipeline {
                 self.lyric_textures.forget_layer(i);
                 let key = (layer, u16::MAX);
                 if self.live_input_dirty || self.active_tex_slots[i] != Some(key) {
+                    self.program_reuse.invalidate();
+                    self.texture_upload_pending = true;
                     self.active_tex_slots[i] = self
                         .renderer
                         .try_upload_layer_texture(i, *w, *h, frame)
@@ -669,6 +678,7 @@ impl GpuPreviewPipeline {
                 active.and_then(|key| self.playback.frame(key).map(|v| (key, v)))
             {
                 if self.active_tex_slots[i] != Some(key) || updates.frames.contains(&key) {
+                    self.program_reuse.invalidate();
                     let promoted = self.media_preview == Some(key)
                         && ws
                             .clip_transport(key)
@@ -677,6 +687,7 @@ impl GpuPreviewPipeline {
                     if promoted {
                         self.media_preview = None;
                     }
+                    self.texture_upload_pending |= !promoted;
                     self.active_tex_slots[i] = (promoted
                         || self.renderer
                             .try_upload_decoded_layer_texture(i, *w, *h, frame))
@@ -698,12 +709,13 @@ impl GpuPreviewPipeline {
                 self.active_tex_slots[i] = None;
             }
         }
-        // Disabling sampling alone retains a full decoded image. Release it
-        // once on unbind, not on same-pad seeks or direct frame replacement.
+        // Disabling sampling alone pins both CPU and GPU copies, including
+        // a disconnected capture. Release them on unbind, not during seeks.
+        if previous_slots != self.active_tex_slots {
+            self.program_reuse.invalidate();
+        }
         for (i, previous) in previous_slots.into_iter().enumerate() {
-            if previous.is_some_and(|(_, col)| col != u16::MAX)
-                && self.active_tex_slots[i].is_none()
-            {
+            if previous.is_some() && self.active_tex_slots[i].is_none() {
                 self.renderer.clear_layer_texture(i);
             }
         }
@@ -729,6 +741,8 @@ impl GpuPreviewPipeline {
                     self.renderer.clear_cue_texture();
                 }
             } else if self.media_preview != Some(key) || updates.frames.contains(&key) {
+                // The independent preview texture does not affect Program.
+                self.texture_upload_pending = true;
                 self.media_preview = self.playback.frame(key).and_then(|(w, h, frame)| {
                     self.renderer
                         .upload_decoded_cue_texture(*w, *h, frame)
@@ -1103,15 +1117,12 @@ impl GpuPreviewPipeline {
     fn draw_monitors(
         &mut self,
         program: Option<&StageCompositeParams>,
-        mut preview: Option<PreviewPlan>,
+        preview: Option<PreviewPlan>,
         warp: &SliceWarpInput,
         monitor: Option<[u32; 2]>,
     ) -> (Option<RenderedFrame>, Option<RenderedFrame>, Option<RenderedFrame>) {
         let size = self.program_size;
         let (main, mut frame, proxy) = if let Some(scene) = program.filter(|_| size != HERO_SIZE) {
-            if let Some(next) = preview.as_mut() {
-                next.fit_cache(scene, size, warp, monitor);
-            }
             let plan = preview.as_ref().map(|p| (&p.scene, p.size, p.cue));
             let (main, candidate, reduced) = self.renderer.try_render_realtime_monitored(
                 scene, warp, size, plan, monitor,
@@ -1182,6 +1193,38 @@ impl GpuPreviewPipeline {
         (smoothstep(0., 1., progress) * 256.).round() as u16
     }
 
+    // Weights sum to 256, so even two white pixels top out at 65408.
+    // Keep the same rounding in the in-place and immutable-source paths.
+    #[inline]
+    fn mix_channel(a: u8, b: u8, mix: u16) -> u8 {
+        ((u16::from(a) * (256 - mix) + u16::from(b) * mix + 128) >> 8) as u8
+    }
+
+    // The held rescue image can still be referenced in the output delay.
+    // Write the result once rather than cloning 32 MiB and then mixing it.
+    fn rescue_dissolve(
+        base: &[u8],
+        cue: &RenderedFrame,
+        size: [u32; 2],
+        progress: f32,
+    ) -> Option<RenderedFrame> {
+        if [cue.width, cue.height] != size
+            || cue.bgra.len() != base.len()
+            || base.len() != size[0] as usize * size[1] as usize * 4
+        {
+            return None;
+        }
+        let mix = Self::mix_weight(progress);
+        let bgra = match mix {
+            0 => base.to_vec(),
+            256 => cue.bgra.clone(),
+            _ => base.iter().zip(&cue.bgra)
+                .map(|(&a, &b)| Self::mix_channel(a, b, mix))
+                .collect(),
+        };
+        Some(RenderedFrame { width: size[0], height: size[1], bgra })
+    }
+
     /// Crossfade the two *final* frames. The preview contains the entire
     /// candidate scene, not a bare shader that replaces unrelated layers.
     fn dissolve(out: &mut RenderedFrame, cue: &RenderedFrame, progress: f32) {
@@ -1194,11 +1237,8 @@ impl GpuPreviewPipeline {
             256 => return out.bgra.copy_from_slice(&cue.bgra),
             _ => {}
         }
-        // Weights sum to 256, so even two white pixels top out at
-        // 255 * 256 + 128 = 65408. The 16-bit lanes vectorize on SSE2
-        // without widening every channel to a 32-bit product.
         for (dst, &src) in out.bgra.iter_mut().zip(&cue.bgra) {
-            *dst = ((u16::from(*dst) * (256 - mix) + u16::from(src) * mix + 128) >> 8) as u8;
+            *dst = Self::mix_channel(*dst, src, mix);
         }
     }
 
@@ -1395,6 +1435,23 @@ impl GpuPreviewPipeline {
             && plan
                 .as_ref()
                 .is_some_and(|p| self.mirrors_program(ws, &params, p, monitor));
+        // Keep the ordinary delivery clock, but don't draw, map and upload
+        // another UHD image for a repeated texture. B is still independent.
+        let reusable = draw_program
+            && !freeze_program
+            && !loading
+            && !ws.arena.take_active
+            && !ws.arena.show_test_card
+            && ws.arena.audition.draft.is_none()
+            && !isolated
+            && self.preview_retry.is_none()
+            && self.texture_scene(&params);
+        let reused = self.program_reuse.prepare(
+            self.program_image.as_deref(),
+            reusable.then_some(&params),
+            warp,
+            monitor,
+        );
         let take = if draw_program
             && ws.arena.take_active
             && !freeze_program
@@ -1411,15 +1468,25 @@ impl GpuPreviewPipeline {
             Some((frame, cue, desk, mixed)) => (Some(frame), cue, desk, mixed),
             None => {
                 if ws.arena.take_active { monitor = None; }
-                let (a, b, proxy) = self.draw_monitors(
+                let mut preview = plan.filter(|_| !mirror);
+                let draw = reuse::Program::schedule(
                     draw_program.then_some(&params),
-                    plan.filter(|_| !mirror),
+                    reused,
+                    preview.as_mut(),
+                    size,
                     &warp,
                     monitor,
                 );
+                let (a, b, proxy) = self.draw_monitors(draw, preview, &warp, monitor);
                 (a, b, proxy, false)
             }
         };
+        // Media or a preview can keep uploading behind a frozen/cached
+        // Program, including while minimized. Flush the pending GPU writes
+        // if neither render submitted them; no readback or device wait.
+        if std::mem::take(&mut self.texture_upload_pending) && program.is_none() && preview.is_none() {
+            self.renderer.flush_texture_uploads();
+        }
         // Only an ordinary Preview may be consumed by rescue, TAKE or
         // quality feedback below. Route private frames directly to the desk.
         let (preview, phrase_frame) = if isolated {
@@ -1430,8 +1497,8 @@ impl GpuPreviewPipeline {
         } else {
             (preview, None)
         };
-        let share_program = (compare || mirror) && program.is_some();
-        let missed = draw_program && program.is_none();
+        let share_program = (compare || mirror) && (program.is_some() || reused);
+        let missed = draw_program && !reused && program.is_none();
         if missed {
             self.program_retry = Some(Instant::now() + GPU_RETRY);
         }
@@ -1446,39 +1513,33 @@ impl GpuPreviewPipeline {
                 size[0], size[1]
             ));
         }
-        let rescuing = loading && ws.arena.take_active && !freeze_program
+        let rescuing = loading && ws.arena.take_active && !freeze_program && !params.blackout
             && ws.arena.audition.draft.is_none() && preview.is_some();
         if rescuing {
             // Dissolve from the *same* held pixels at every step, never a
             // black render of the failed file or the previous mixed frame.
-            if let Some(base) = &self.program_image {
+            if let (Some(base), Some(cue)) = (&self.program_image, &preview) {
                 let source = self.scene_gate.rescue_from.get_or_insert_with(|| base.clone());
-                program = source.as_bytes(0).map(|pixels| RenderedFrame {
-                    width: size[0],
-                    height: size[1],
-                    bgra: pixels.to_vec(),
+                program = source.as_bytes(0).and_then(|pixels| {
+                    Self::rescue_dissolve(pixels, cue, size, ws.arena.take_mix)
                 });
             }
         }
+        let published = program.is_some() || reused;
         if let Some(mut frame) = program {
             if let Some(candidate) = preview.as_ref().filter(|_| {
-                !gpu_mixed && ws.arena.take_active && !freeze_program
+                !rescuing && !gpu_mixed && ws.arena.take_active && !freeze_program
                     && ws.arena.audition.draft.is_none()
             }) {
                 Self::dissolve(&mut frame, candidate, ws.arena.take_mix);
             }
             self.program_black = false;
-            if !rescuing {
-                self.lyric_textures.record_frame(&params);
-                let live = self.live_stage_layer(ws);
-                self.scene_gate.record_program(&params, ws.arena.show_test_card, live);
-            }
             self.pending_drops.extend(std::mem::replace(
                 &mut self.program_image,
                 bgra_frame_to_render_image(frame),
             ));
-            if !loading && !rescuing && !freeze_program {
-                self.record_composition(ws, &params);
+            if reusable {
+                self.program_reuse.publish(self.program_image.as_deref());
             }
             self.monitors.stage(
                 self.program_image.as_ref(),
@@ -1496,10 +1557,19 @@ impl GpuPreviewPipeline {
             ));
             self.program_black = true;
         }
+        if published && !rescuing {
+            self.lyric_textures.record_frame(&params);
+            let live = self.live_stage_layer(ws);
+            self.scene_gate.record_program(&params, ws.arena.show_test_card, live);
+            if !loading && !freeze_program {
+                self.record_composition(ws, &params);
+            }
+        }
         // Compare can borrow Program too, but only a fresh exact mirror
         // represents the selected pad. A missing draw never inherits a stamp.
         let candidate_drawn = preview.is_some() || (mirror && share_program);
         if candidate_drawn
+            && !(mirror && reused)
             && !ws.arena.take_active
             && ws.arena.audition.draft.is_none()
         {
@@ -2155,6 +2225,9 @@ mod tests {
                 let mix = (smoothstep(0., 1., t) * 256.).round() as u32;
                 let mut actual = from.clone();
                 GpuPreviewPipeline::dissolve(&mut actual, &cue, t);
+                let rescue = GpuPreviewPipeline::rescue_dissolve(&from.bgra, &cue, [64, 1], t)
+                    .expect("matching held image");
+                assert_eq!(rescue.bgra, actual.bgra);
                 for (&value, (&a, &b)) in actual.bgra.iter().zip(from.bgra.iter().zip(&cue.bgra)) {
                     let sum = u32::from(a) * (256 - mix) + u32::from(b) * mix;
                     assert_eq!(u32::from(value), (sum + 128) >> 8);
@@ -2184,6 +2257,7 @@ mod tests {
         ] {
             GpuPreviewPipeline::dissolve(&mut out, &cue, 0.5);
             assert_eq!(out.bgra, [11; 8]);
+            assert!(GpuPreviewPipeline::rescue_dissolve(&out.bgra, &cue, [2, 1], 0.5).is_none());
         }
     }
 
@@ -2193,14 +2267,14 @@ mod tests {
         let mut ws = StudioWorkspace::new();
         ws.arena.show_test_card = true;
         let pixels = Arc::new(vec![42, 12, 121, 255]);
-        for step in 0..3 {
+        for step in 0..4 {
             assert!(pipe.renderer.try_upload_decoded_layer_texture(0, 1, 1, &pixels));
-            pipe.active_tex_slots[0] = Some((0, 1));
+            pipe.active_tex_slots[0] = Some((0, if step == 3 { u16::MAX } else { 1 }));
             assert!(pipe.renderer.upload_decoded_cue_texture(1, 1, &pixels));
             pipe.media_preview = Some((0, 2));
             assert_eq!(Arc::strong_count(&pixels), 3);
             match step {
-                0 => pipe.sync_workspace_media(&ws),
+                0 | 3 => pipe.sync_workspace_media(&ws),
                 1 => {
                     pipe.clear_slot_media(0, 1);
                     assert_eq!(Arc::strong_count(&pixels), 2);

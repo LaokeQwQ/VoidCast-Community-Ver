@@ -143,7 +143,7 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "No system libraries"):
                 package.check_binary(tool, target)
             self.run_check.side_effect = [target, "tool:\n  /opt/local/lib/bad.dylib"]
-            with self.assertRaisesRegex(RuntimeError, "non-system"):
+            with self.assertRaisesRegex(RuntimeError, "unexpected dependencies"):
                 package.check_binary(tool, target)
             self.run_check.side_effect = [target, "tool:\n  /usr/lib/libSystem.B.dylib"]
             package.check_binary(tool, target)
@@ -202,6 +202,8 @@ class PackageTests(unittest.TestCase):
                           "NSLocalNetworkUsageDescription"})
 
     def prepare_copy(self):
+        self.bridge = self.enterContext(patch.object(package, "verify_syphon",
+                                                     return_value={"version": package.syphon.VERSION}))
         version = "1.2.3"
         bins = self.contents / "MacOS"
         bins.mkdir()
@@ -275,6 +277,8 @@ class PackageTests(unittest.TestCase):
         self.run_check.side_effect = [None, None, None, "community", None,
                                       "coreaudio,system-output,app-output", lesson, lesson]
         report = verify()
+        self.bridge.assert_called_once_with(self.contents, self.base, self.run_check.call_args.kwargs["env"], "x86_64")
+        self.assertEqual(report["syphon"]["version"], package.syphon.VERSION)
         self.assertEqual(report["packager_arch"], "arm64")
         self.assertEqual(report["smoke_test"], "arch -x86_64")
         self.assertEqual(checks.call_args_list, [call(bins / name, "x86_64") for name in package.TOOLS])
@@ -334,6 +338,149 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 package.verify_ndi(self.contents, True)
             path.unlink()
+
+
+class SyphonTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sdk = package.syphon
+
+    def test_offline_archive_never_falls_back_to_network(self):
+        archive = self.base / "Syphon Framework.tar.gz"
+        data = b"source fixture"
+        source = self.sdk
+        with (patch.dict(os.environ, VOIDCAST_SYPHON_ARCHIVE=str(archive)),
+              patch.object(source, "SIZE", len(data)),
+              patch.object(source, "SHA256", hashlib.sha256(data).hexdigest()),
+              patch.object(source.urllib.request, "urlopen") as download):
+            with self.assertRaises(FileNotFoundError):
+                source.archive()
+            for damaged in (data[:-1], data + b"x", b"X" + data[1:]):
+                archive.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    source.archive()
+            archive.write_bytes(data)
+            self.assertEqual(source.archive(), data)
+            download.assert_not_called()
+
+    def test_download_only_caches_verified_data(self):
+        data = b"archive fixture"
+        sdk = self.sdk
+        with (patch.dict(os.environ, VOIDCAST_SYPHON_ARCHIVE=""),
+              patch.object(sdk, "ROOT", self.base), patch.object(sdk, "SIZE", len(data)),
+              patch.object(sdk, "SHA256", hashlib.sha256(data).hexdigest()),
+              patch.object(sdk.urllib.request, "urlopen", side_effect=[
+                  io.BytesIO(data[:-1]), io.BytesIO(data)]) as download):
+            with self.assertRaises(ValueError):
+                sdk.archive()
+            self.assertFalse((self.base / "target").exists())
+            self.assertEqual(sdk.archive(), data)
+            self.assertEqual(sdk.archive(), data)
+            self.assertEqual(download.call_count, 2)
+            self.assertEqual(download.call_args.args[0], sdk.URL)
+
+    @unittest.skipUnless(os.getenv("VOIDCAST_SYPHON_ARCHIVE"), "optional pinned archive test")
+    def test_exact_upstream_runtime_shader(self):
+        src = self.base / "Syphon"
+        self.sdk.prepare_sources(self.sdk.archive(), src)
+        self.assertEqual(len(list(src.glob("Syphon*.[mc]"))), 34)
+        code = (src / "SyphonServerRendererMetal.m").read_text(encoding="utf-8")
+        self.assertEqual(code.count("newLibraryWithSource:"), 1)
+        self.assertNotIn("newDefaultLibraryWithBundle:", code)
+        shader = code.split("newLibraryWithSource:", 1)[1].split("options:nil", 1)[0]
+        self.assertNotIn("simd/simd.h", shader)
+        self.assertIn("metal::float2 position", code)
+        self.assertIn("metal::uint2 *viewportSizePointer", code)
+        self.assertEqual(hashlib.sha256((src / "License.txt").read_bytes()).hexdigest(),
+                         self.sdk.LICENSE_SHA256)
+
+    def test_only_bridge_and_framework_allow_syphon_and_only_at_bundle_rpath(self):
+        sdk = self.sdk
+        dep = f"{sdk.INSTALL_NAME} (compatibility version 1.0.0, current version 1.0.0)"
+        helper = self.base / sdk.HELPER
+        dylib = self.base / sdk.DYLIB
+        dylib.parent.mkdir(parents=True)
+        for binary in (helper, dylib, self.base / "voidcast-studio"):
+            binary.touch()
+        system = "/usr/lib/libobjc.A.dylib"
+        path = f"          path {sdk.RPATH} (offset 12)"
+        values = {"lipo": "arm64", "-l": path, "-D": "file:\n" + sdk.INSTALL_NAME,
+                  "-L": f"file:\n {dep}\n {system}"}
+
+        def otool(*args, **_):
+            return values["lipo" if args[1] == "lipo" else args[4]]
+
+        with patch.object(package, "run", otool):
+            package.check_binary(helper, "arm64")
+            package.check_binary(dylib, "arm64")
+            with self.assertRaises(RuntimeError):
+                package.check_binary(self.base / "voidcast-studio", "arm64")
+            for command, error, file in (
+                    ("lipo", "arm64 x86_64", helper),
+                    ("-L", "file:\n " + system, helper),
+                    ("-L", values["-L"] + "\n /opt/local/libSyphon.dylib", helper),
+                    ("-l", path + "\n path /Library/Frameworks (offset 12)", helper),
+                    ("-D", "file:\n/usr/local/Syphon", dylib)):
+                with patch.dict(values, {command: error}), self.assertRaises(RuntimeError):
+                    package.check_binary(file, "arm64")
+
+    def test_syphon_probe_checks_copied_slice_version_and_optional_loopback(self):
+        sdk = self.sdk
+        contents = self.base / "Contents"
+        env = {"TEST": "1"}
+        with patch.object(package, "check_syphon_files") as files, \
+                patch.object(package, "check_binary") as binary, \
+                patch.object(package, "run", side_effect=[None, sdk.VERSION, None]) as run, \
+                patch.dict(os.environ, {"VOIDCAST_SYPHON_LOOPBACK": "1"}):
+            report = package.verify_syphon(contents, self.base, env, "arm64")
+            files.assert_called_once_with(contents)
+            binary.assert_called_once_with(contents / sdk.DYLIB, "arm64")
+            self.assertEqual(report["loopback"], "passed")
+            self.assertEqual(report["source_sha256"], sdk.SHA256)
+            self.assertEqual(run.call_args.args[2], contents / "MacOS" / sdk.HELPER)
+            run.side_effect = [None, "wrong version"]
+            with self.assertRaisesRegex(RuntimeError, "Unexpected Syphon bridge"):
+                package.verify_syphon(contents, self.base, env, "arm64")
+
+    def test_missing_or_changed_material_fails_copy_verification(self):
+        sdk = self.sdk
+        bundle = self.base / "Contents"
+        license_bytes = b"original license fixture"
+        (self.base / "License.txt").write_bytes(license_bytes)
+        (self.base / "Info.plist").write_bytes(plistlib.dumps({"CFBundlePackageType": "FMWK"}))
+        try:
+            sdk.make_bundle(bundle, self.base, package.MIN_OS)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Creating symlinks needs developer mode on this Windows host")
+            raise
+        (bundle / sdk.DYLIB).touch()
+        (bundle / "MacOS").mkdir()
+        helper = bundle / "MacOS" / sdk.HELPER
+        helper.touch()
+        with patch.object(sdk, "LICENSE_SHA256", hashlib.sha256(license_bytes).hexdigest()):
+            package.check_syphon_files(bundle)
+            staged = self.base / "App Staging" / "Contents"
+            stale = sdk.FRAMEWORK / "Versions/A/Resources/unrelated.dylib"
+            (bundle / stale).touch()
+            with (patch.object(sdk, "NATIVE", bundle), patch.object(package, "run"),
+                  patch.object(package, "check_binary") as check, patch.object(package, "sign") as sign):
+                package.bundle_syphon(staged, "arm64")
+                check.assert_called_once_with(staged / sdk.DYLIB, "arm64")
+                sign.assert_called_once_with(staged / sdk.FRAMEWORK)
+            self.assertFalse((staged / stale).exists())
+            (staged / "MacOS").mkdir()
+            (staged / "MacOS" / sdk.HELPER).touch()
+            package.check_syphon_files(staged)
+            with patch.object(sdk, "NOTICE", "different source"):
+                with self.assertRaisesRegex(RuntimeError, "revision"):
+                    package.check_syphon_files(bundle)
+            helper.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing"):
+                package.check_syphon_files(bundle)
+        helper.touch()
+        with self.assertRaisesRegex(RuntimeError, "license"):
+            package.check_syphon_files(bundle)
 
 
 if __name__ == "__main__":

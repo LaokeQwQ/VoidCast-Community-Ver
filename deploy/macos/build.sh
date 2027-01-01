@@ -18,6 +18,7 @@ export SDKROOT
 clang_lib=$(dirname "$(xcrun --find clang)")/../lib
 if [[ -f "$clang_lib/libclang.dylib" ]]; then export LIBCLANG_PATH="$clang_lib"; fi
 mkdir -p target/native
+python3 -B deploy/macos/syphon.py --arch "$(uname -m)"
 for name in voidcast-network voidcast-transfer; do
     CGO_ENABLED=0 go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w" \
         -o "target/native/$name" "./cmd/$name"

@@ -82,6 +82,7 @@ pub(super) struct NetworkPanel {
     pub(super) link_arm: super::link::LinkArm,
     pub(super) section: Section,
     pub(super) ndi_input: ndi_input::Panel,
+    pub(super) meter: ndi_meter::Meter,
     confirm_send: Option<(NdiIntent, Instant)>,
     pub(super) draft: NetworkSettings,
     pub(super) spout: spout::Panel,
@@ -110,6 +111,7 @@ impl NetworkPanel {
             link_arm: Default::default(),
             section: Section::All,
             ndi_input: ndi_input::Panel::default(),
+            meter: Default::default(),
             confirm_send: None,
             spout: spout::Panel::default(),
             #[cfg(windows)]
@@ -189,6 +191,7 @@ impl NetworkPanel {
     }
 
     pub(super) fn cancel_ndi_actions(&mut self) {
+        self.meter.cancel();
         self.confirm_send = None;
         self.ndi_input.cancel_take();
     }
@@ -208,6 +211,7 @@ impl NetworkPanel {
     }
 
     pub(super) fn emergency_stop_outputs(&mut self) {
+        self.meter.cancel();
         if let Some(mut sender) = self.sender.take() {
             sender.emergency_cut();
         }
@@ -321,6 +325,7 @@ impl VoidCastStudioView {
             self.flash(self.tr(crate::msg::routing::REFRESH_VERIFY_SELECTED_ADAPTER_NDI_RUNTIME));
             return;
         }
+        self.network_panel.meter.cancel();
         match ndi_output::Sender::start(self.prefs.network.ndi, self.workspace.arena.program_size())
         {
             Ok(s) => {
@@ -984,6 +989,15 @@ impl VoidCastStudioView {
         }
     }
 
+    // Keep the paired port labels aligned at all text densities, both
+    // in Settings and in F8. A longer translation can ask for extra room.
+    pub(super) fn ndi_port_label(&self, text: &'static str) -> Div {
+        self.heading(text)
+            .min_w(crate::theme::ui_px(14.) * 7.1)
+            .whitespace_nowrap()
+            .flex_shrink_0()
+    }
+
     fn ndi_output_card(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.network_panel;
         let title = if state.ndi_scanning() {
@@ -1045,9 +1059,7 @@ impl VoidCastStudioView {
             card = card.child(self.ndi_input_controls(cx)).child(
                 network_row()
                     .child(
-                        self.heading(self.tr(crate::msg::routing::VIDEO_OUTPUT))
-                            .w(px(86.))
-                            .flex_shrink_0(),
+                        self.ndi_port_label(self.tr(crate::msg::routing::VIDEO_OUTPUT)),
                     )
                     .child(
                         self.body_text(format!("{label}  ·  {format}"))
@@ -1088,7 +1100,8 @@ impl VoidCastStudioView {
         if let Some(note) = &state.ndi {
             card = card.child(self.body_text(note.clone()));
         }
-        card.child(self.body_text("NDI® is a registered trademark of Vizrt NDI AB."))
+        card.child(self.ndi_measurements(cx))
+            .child(self.body_text("NDI® is a registered trademark of Vizrt NDI AB."))
     }
 
     fn transfer_card(&self, cx: &mut Context<Self>) -> Div {
@@ -1261,7 +1274,7 @@ impl VoidCastStudioView {
         }
         let mut row = h_flex().w_full().items_center().gap(px(6.))
             .px(px(GUTTER)).pt(px(12.)).flex_shrink_0();
-        let video = if cfg!(windows) { self.tr(crate::msg::routing::VIDEO_NDI_SPOUT) }
+        let video = if spout::SUPPORTED { self.tr(crate::msg::routing::VIDEO_NDI_SPOUT) }
             else { self.tr(crate::msg::routing::VIDEO_NDI) };
         for (tab, label) in [
             (All, self.tr(crate::msg::shared::ALL)),
@@ -1273,7 +1286,8 @@ impl VoidCastStudioView {
             let selected = tab == self.network_panel.section;
             let active = tab == Video && (self.network_panel.ndi_live()
                 || self.network_panel.ndi_input.routed_layer().is_some()
-                || self.network_panel.spout.output_live());
+                || self.network_panel.spout.output_live()
+                || self.network_panel.spout.reserved_layer().is_some());
             let label = if active { format!("●  {label}") } else { label.to_owned() };
             row = row.child(
                 self.keycap(format!("f8-section-{tab:?}"), label, selected)

@@ -22,6 +22,7 @@ jobs:
           python3 -B tools/check-catalog.py --report
           python3 -B examples/plugin/look_pack.py check
           python3 -B examples/plugin/look_pack.py test
+          python3 -B deploy/macos/test_package.py
 
       - name: R4 - Forbid import "C" in Go source
         run: |
@@ -129,6 +130,13 @@ jobs:
       - name: Run desktop tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --locked -p voidcast-studio --features gpui-ui -- --test-threads=2
+
+      - name: Build and verify the pinned Syphon Metal bridge (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python3 -B deploy/macos/syphon.py
+          codesign --verify --strict target/native/syphon/MacOS/voidcast-syphon
+          codesign --verify --strict target/native/syphon/Frameworks/Syphon.framework
 
       - name: Run desktop tests (macOS)
         if: runner.os == 'macOS'

@@ -117,6 +117,16 @@ cmake --build target/spout-dev --target voidcast-spout
 cmake --install target/spout-dev --prefix "$PWD/target/debug"
 ```
 
+**Syphon (macOS only):** The DMG build includes the Metal bridge, framework and licenses. To test locally on a Mac with a Metal desktop, build from the repository root. Set `VOIDCAST_SYPHON_ARCHIVE` to the pinned source tarball for an offline build. The size, SHA-256 and license must match `deploy/macos/syphon.py`.
+
+**Syphon（仅 macOS）**：DMG 自带 Metal 桥接程序、框架和许可。用带图形桌面的 Mac 在仓库根目录运行下列命令，可检查同名来源选择、尺寸切换、断线和像素一致性。离线构建时，把 `VOIDCAST_SYPHON_ARCHIVE` 指向固定版本的源码压缩包。打包测试会核对文件大小、摘要和许可。
+
+```sh
+python3 -B deploy/macos/syphon.py
+python3 -B tools/syphon/check.py target/native/syphon/MacOS/voidcast-syphon
+python3 -B deploy/macos/test_package.py
+```
+
 ### Live changes / 演出操作回归
 
 1. Start with a bundled loop and a still. Check the preview and program output separately. / 用内置循环片段和静帧分别检查预监与主输出。

@@ -70,7 +70,7 @@ impl VoidCastStudioView {
             matched_capability = true;
             video_link |= match source.id {
                 "ndi-receive" | "ndi-output" => source.maturity != SourceMaturity::NotIntegrated,
-                "spout-receive" | "spout-output" => cfg!(windows),
+                "spout-receive" | "spout-output" => spout::SUPPORTED,
                 _ => false,
             };
             let tone = source_status_color(source, p);
@@ -237,14 +237,15 @@ impl VoidCastStudioView {
         // Only navigate: the operator still picks the source, previews it
         // and confirms a take in F8. Never start I/O from a search result.
         if video_link && !self.beginner_practice && self.workspace.mode == StudioMode::Authoring {
-            let name = if cfg!(windows) {
+            let name = if spout::SUPPORTED {
                 self.tr(crate::msg::inputs::VIDEO_I_O_NDI_SPOUT)
             } else {
                 self.tr(crate::msg::inputs::VIDEO_I_O_NDI)
             };
             let active = self.network_panel.ndi_live()
                 || self.network_panel.ndi_input.routed_layer().is_some()
-                || self.network_panel.spout.output_live();
+                || self.network_panel.spout.output_live()
+                || self.network_panel.spout.reserved_layer().is_some();
             body = body.child(
                 self.keycap("source-video-settings", name, active)
                     .w_full()

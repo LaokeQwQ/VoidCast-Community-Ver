@@ -101,6 +101,8 @@ enum Backend {
     Desktop { windows: String, macos: String },
 }
 
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/video_label.rs"));
+
 fn text(s: &str) -> bool {
     !s.is_empty()
         && s.trim() == s
@@ -162,12 +164,13 @@ impl Declaration {
                 Group::Capture | Group::Desktop | Group::Mobile | Group::Document,
                 WindowsInput,
             ) => common,
+            (direction, Group::Network, Experimental) if self.platform == Platform::Desktop => {
+                matches!((id, direction), ("spout-receive", Input) | ("spout-output", Output))
+            }
             (direction, Group::Network, policy) if common => matches!(
                 (self.id.as_str(), direction, policy),
                 ("ndi-receive", Input, Ndi)
                     | ("ndi-output", Output, Ndi)
-                    | ("spout-receive", Input, Experimental)
-                    | ("spout-output", Output, Experimental)
                     | ("ip-stream", Input, Unavailable)
             ),
             _ => false,
@@ -326,10 +329,10 @@ fn compile(sources: &Inventory, zh: &Translation, en: &Translation) -> Result<St
         for (locale, key) in [(zh, "zh"), (en, "en")] {
             let t = &locale.rows[i];
             let label = backend(t, row, &locale.locale)?;
-            writeln!(code, "        name_{key}: {:?},", t.name).unwrap();
+            writeln!(code, "        name_{key}: {},", video_label(&t.name)).unwrap();
             writeln!(code, "        backend_{key}: {label},").unwrap();
             writeln!(code, "        detail_{key}: {:?},", t.detail).unwrap();
-            writeln!(code, "        latency_{key}: {:?},", t.latency).unwrap();
+            writeln!(code, "        latency_{key}: {},", video_label(&t.latency)).unwrap();
         }
         writeln!(code, "    }},").unwrap();
     }
@@ -354,6 +357,7 @@ fn compile(sources: &Inventory, zh: &Translation, en: &Translation) -> Result<St
 
 pub fn generate(manifest: &Path, out: &Path) {
     println!("cargo:rerun-if-changed=catalog/sources_build.rs");
+    println!("cargo:rerun-if-changed=catalog/video_label.rs");
     fn read<T: serde::de::DeserializeOwned>(root: &Path, path: &str) -> T {
         println!("cargo:rerun-if-changed={path}");
         let bytes = fs::read(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));

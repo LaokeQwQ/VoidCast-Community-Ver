@@ -404,7 +404,7 @@ impl VoidCastStudioView {
                 ))
             })
             .when(
-                cfg!(windows) && valid && !valid_spout_size(edit.draft),
+                spout::SUPPORTED && valid && !valid_spout_size(edit.draft),
                 |card| {
                     card.child(self.output_note(
                         self.tr(crate::msg::output_settings::SPOUT_SUPPORTS_UP_4096_PX_PER),

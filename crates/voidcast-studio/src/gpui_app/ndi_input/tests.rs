@@ -9,6 +9,73 @@ fn frame(size: [u32; 2], value: u8) -> Frame {
 }
 
 #[test]
+fn input_accounting_follows_complete_reads_not_draws_or_discovery() {
+    let mut panel = Panel::default();
+    let (scan, _scanning) = Worker::fixture(false);
+    panel.active = Some(scan);
+    assert_eq!(panel.input_epoch(), None);
+    assert_eq!(panel.measured_input(), None);
+
+    let (run, _running) = Worker::fixture(true);
+    let mut sample = frame([64, 64], 12);
+    let start = Instant::now() - Duration::from_millis(800);
+    for n in 0..=20 {
+        sample.arrived = start + Duration::from_millis(n * 40);
+        run.publish(sample.clone());
+    }
+    panel.active = Some(run);
+    let epoch = panel.input_epoch().unwrap();
+    // Twenty frames were displaced by the producer without any UI polls.
+    assert_eq!(panel.measured_input(), Some(([64, 64], 25.)));
+    assert!(panel.active.as_ref().unwrap().take().is_some());
+    assert!(panel.active.as_ref().unwrap().take().is_none());
+    assert_eq!(panel.measured_input(), Some(([64, 64], 25.)));
+
+    panel.terminal_loss = true;
+    assert_eq!(panel.measured_input(), None);
+    assert_eq!(panel.input_epoch(), None);
+    panel.terminal_loss = false;
+    panel.active.as_ref().unwrap().publish(frame([128, 64], 4));
+    assert_eq!(panel.input_epoch(), Some(epoch));
+    assert_eq!(panel.measured_input(), None);
+
+    let (restart, _restarted) = Worker::fixture(true);
+    panel.active = Some(restart);
+    assert_ne!(panel.input_epoch().unwrap(), epoch);
+    assert_eq!(panel.measured_input(), None);
+}
+
+#[test]
+fn measuring_requires_progress_but_not_a_visible_thumbnail() {
+    let mut gpu = GpuPreviewPipeline::new();
+    let mut panel = Panel::default();
+    let (run, _status) = Worker::fixture(true);
+    panel.active = Some(run);
+    let epoch = panel.input_epoch().unwrap();
+    assert_eq!(panel.signal_since(), None); // waiting for first frame
+    let start = Instant::now() - MIN_PREVIEW - Duration::from_millis(10);
+    let mut first = frame([64, 64], 1);
+    first.arrived = start;
+    panel.active.as_ref().unwrap().publish(first);
+    assert_eq!(panel.poll(&mut gpu, true), None);
+    assert_eq!(panel.signal_since(), None); // one frozen frame
+    panel.active.as_ref().unwrap().publish(frame([64, 64], 2));
+    assert_eq!(panel.poll(&mut gpu, true), None);
+    assert!(panel.ready() && panel.route(&mut gpu, Default::default()));
+    assert_eq!(panel.poll(&mut gpu, false), None);
+    assert_eq!(panel.signal_since(), Some(start));
+    assert!(!panel.ready() && panel.last_thumb.is_none());
+    panel.active.as_ref().unwrap().publish(frame([128, 64], 3));
+    assert_eq!(panel.poll(&mut gpu, false), None);
+    assert_eq!(panel.input_epoch(), Some(epoch));
+    assert_eq!(panel.signal_since(), None); // re-lock after resize
+    assert!(panel.attached);
+    panel.last.as_mut().unwrap().arrived = Instant::now() - FRESH;
+    panel.stable_since = Some(Instant::now() - FRESH - MIN_PREVIEW - Duration::from_secs(1));
+    assert_eq!(panel.signal_since(), None); // last picture held, no live input
+}
+
+#[test]
 fn a_preview_is_not_a_take_and_live_confirmation_is_bound_to_the_outputs() {
     let mut gpu = GpuPreviewPipeline::new();
     let mut panel = Panel::default();

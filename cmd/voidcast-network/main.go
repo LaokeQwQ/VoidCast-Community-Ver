@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,6 +45,7 @@ func runWithServices(args []string, in io.Reader, out io.Writer, adapters func()
 	send := fs.Bool("send-ndi", false, "send fixed-size BGRA program frames from stdin")
 	sources := fs.Bool("list-ndi", false, "list selectable NDI video sources")
 	receive := fs.Bool("receive-ndi", false, "receive straight-alpha BGRA video until stdin closes")
+	speed := fs.Bool("test-ndi", false, "measure private NDI High Bandwidth loopback at the specified dimensions")
 	source := fs.String("source-id", "", "opaque id returned by --list-ndi")
 	width := fs.Int("width", ndi.Width, "NDI Program width; supply together with --height")
 	height := fs.Int("height", ndi.Height, "NDI Program height; supply together with --width")
@@ -51,7 +53,7 @@ func runWithServices(args []string, in io.Reader, out io.Writer, adapters func()
 		return err
 	}
 	ops := 0
-	for _, on := range []bool{*list, *probe, *send, *sources, *receive} {
+	for _, on := range []bool{*list, *probe, *send, *sources, *receive, *speed} {
 		if on {
 			ops++
 		}
@@ -60,9 +62,12 @@ func runWithServices(args []string, in io.Reader, out io.Writer, adapters func()
 		return errors.New("choose one network operation")
 	}
 	// Validate before touching adapters, profiles or the SDK.
-	sourceFlag := false
+	sourceFlag, speedFlag := false, false
 	dimensions := 0
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "test-ndi" {
+			speedFlag = true
+		}
 		if f.Name == "source-id" {
 			sourceFlag = true
 		}
@@ -73,12 +78,32 @@ func runWithServices(args []string, in io.Reader, out io.Writer, adapters func()
 	if sourceFlag != *receive || (*receive && !ndi.ValidSourceID(*source)) {
 		return errors.New("supply one valid --source-id with --receive-ndi")
 	}
-	if dimensions != 0 && (!*send || dimensions != 2) {
-		return errors.New("supply --width and --height together with --send-ndi")
+	if dimensions != 0 && (!*send && !*speed || dimensions != 2) {
+		return errors.New("supply --width and --height together with --send-ndi or --test-ndi")
 	}
 	size := ndi.ProgramSize{Width: *width, Height: *height}
 	if err := size.Validate(); err != nil {
 		return err
+	}
+	if speedFlag {
+		// A test owns its isolated profile. Even an explicitly supplied
+		// default adapter, disabled operation or repeated flag is invalid.
+		flags := 0
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-") {
+				flags++
+			}
+		}
+		if !*speed || flags != 3 || fs.NFlag() != 3 || dimensions != 2 {
+			return errors.New("use only --test-ndi --width W --height H")
+		}
+		return testNDI(in, out, func(ctx context.Context, dir string) (ndi.RateResult, error) {
+			info, err := discover()
+			if err != nil {
+				return ndi.RateResult{}, err
+			}
+			return ndi.MeasureLoopback(ctx, info, size, dir)
+		})
 	}
 	inventory, err := adapters()
 	if err != nil {
@@ -126,6 +151,47 @@ func runWithServices(args []string, in io.Reader, out io.Writer, adapters func()
 		return receiveInput(in, out, sdk, *source, func() { timeout.Reset(8 * time.Second) })
 	}
 	return sendProgram(in, out, sdk, size, func() { timeout.Stop() })
+}
+
+// testNDI runs only in the disposable helper. Never copy or edit the user's
+// NDI profile. A native call can stall beyond a context deadline, so keep
+// the process watchdog active through SDK teardown and the final pipe write.
+func testNDI(in io.Reader, out io.Writer, measure func(context.Context, string) (ndi.RateResult, error)) error {
+	if in == nil {
+		return errors.New("NDI loopback requires an open control pipe")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 21*time.Second)
+	defer cancel()
+	go func() {
+		var stop [1]byte
+		_, _ = io.ReadFull(in, stop[:])
+		cancel()
+	}()
+	dir, err := os.MkdirTemp("", "voidcast-ndi-loopback-")
+	if err != nil {
+		return err
+	}
+	watchdog := time.AfterFunc(23*time.Second, func() {
+		_ = os.RemoveAll(dir)
+		fmt.Fprintln(os.Stderr, "NDI loopback timed out")
+		os.Exit(1)
+	})
+	defer watchdog.Stop()
+	result, err := measure(ctx, dir)
+	cleanup := os.RemoveAll(dir)
+	if ctx.Err() == context.Canceled {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		return cleanup
+	}
+	return json.NewEncoder(out).Encode(result)
 }
 
 // The parent keeps stdin open as a lifetime token. Closing that pipe stops

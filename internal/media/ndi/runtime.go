@@ -209,6 +209,27 @@ func (s ProgramSize) streamDouble(input io.Reader, send func(*videoFrame)) error
 	return readErr
 }
 
+// Both Program and the local benchmark submit full-resolution progressive
+// BGRA to the standard SDK's NDI High Bandwidth encoder. No HX bitstream,
+// preview downsampling, or SDK frame clock: the application paces video.
+type senderAPI struct {
+	create  func(*sendDescriptor) uintptr
+	send    func(uintptr, *videoFrame)
+	destroy func(uintptr)
+}
+
+func (r *Runtime) sender() (senderAPI, error) {
+	var api senderAPI
+	for name, fn := range map[string]any{
+		"NDIlib_send_create": &api.create, "NDIlib_send_send_video_v2": &api.send, "NDIlib_send_destroy": &api.destroy,
+	} {
+		if err := r.bind(name, fn); err != nil {
+			return senderAPI{}, err
+		}
+	}
+	return api, nil
+}
+
 // Send dispatches complete BGRA frames. GPUI clocks playback and can drop
 // frames before they reach this pipe. A disconnect tears down the sender.
 func (r *Runtime) Send(input io.Reader, ready func() error) error {
@@ -227,30 +248,24 @@ func (r *Runtime) SendSizedWithStatus(input io.Reader, size ProgramSize, ready f
 	if err := size.Validate(); err != nil {
 		return err
 	}
-	var create func(*sendDescriptor) uintptr
-	var send func(uintptr, *videoFrame)
-	var destroy func(uintptr)
-	for name, fn := range map[string]any{
-		"NDIlib_send_create": &create, "NDIlib_send_send_video_v2": &send, "NDIlib_send_destroy": &destroy,
-	} {
-		if err := r.bind(name, fn); err != nil {
-			return err
-		}
+	tx, err := r.sender()
+	if err != nil {
+		return err
 	}
 	name := []byte("VoidCast Program\x00")
 	desc := sendDescriptor{name: &name[0]}
-	sender := create(&desc)
+	sender := tx.create(&desc)
 	if sender == 0 {
 		return errors.New("NDI sender creation failed")
 	}
 	defer runtime.KeepAlive(name)
-	defer destroy(sender)
+	defer tx.destroy(sender)
 	var connections func(uintptr, uint32) int32
 	report := counts != nil && r.bind("NDIlib_send_get_no_connections", &connections) == nil
 	if err := ready(report); err != nil {
 		return err
 	}
-	submit := func(frame *videoFrame) { send(sender, frame) }
+	submit := func(frame *videoFrame) { tx.send(sender, frame) }
 	if !report {
 		return size.stream(input, submit)
 	}

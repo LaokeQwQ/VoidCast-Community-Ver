@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import importlib.util
 import plistlib
 import shutil
 import subprocess
@@ -18,6 +19,10 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# Load our build manifest even when package.py is imported by path for tests.
+_spec = importlib.util.spec_from_file_location("mac_syphon", HERE / "syphon.py")
+syphon = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(syphon)
 ART = HERE / "art"
 CPU = platform.machine()
 NDI_NAME = "libNDI_for_Mac.pkg"
@@ -48,6 +53,7 @@ MIN_OS = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "12.0")
 ID = "io.voidcast.studio.community"
 TOOLS = {
     "voidcast-studio": f"{STUDIO_TARGET}/release/voidcast-studio",
+    syphon.HELPER: syphon.NATIVE / "MacOS" / syphon.HELPER,
     "voidcast-network": "target/native/voidcast-network",
     "voidcast-transfer": "target/native/voidcast-transfer",
     "ffmpeg": "target/media/ffmpeg",
@@ -176,9 +182,77 @@ def check_binary(file, target):
     require(arch == target, f"Wrong architecture: {file} ({arch}); expected only {target}")
     deps = run("xcrun", "otool", "-arch", target, "-L", file, quiet=True).splitlines()[1:]
     require(deps, f"No system libraries reported for {file}")
-    for dep in deps:
-        require(dep.strip().startswith(("/usr/lib/", "/System/Library/")),
-                f"{file.name} needs a non-system library: {dep}")
+    external = [dep.strip().split(" (", 1)[0] for dep in deps
+                if not dep.strip().startswith(("/usr/lib/", "/System/Library/"))]
+    uses_syphon = file.name in (syphon.HELPER, syphon.DYLIB.name)
+    require(external == ([syphon.INSTALL_NAME] if uses_syphon else []),
+            f"{file.name} has unexpected dependencies: {external}")
+    if file.name == syphon.HELPER:
+        commands = run("xcrun", "otool", "-arch", target, "-l", file, quiet=True)
+        paths = [line.strip()[5:].split(" (offset ", 1)[0] for line in commands.splitlines()
+                 if line.strip().startswith("path ")]
+        require(paths == [syphon.RPATH], f"Unexpected Syphon search paths: {paths}")
+    elif file.name == syphon.DYLIB.name:
+        identity = run("xcrun", "otool", "-arch", target, "-D", file, quiet=True)
+        require([line.strip() for line in identity.splitlines()[1:]] == [syphon.INSTALL_NAME],
+                "Wrong Syphon install name")
+
+
+def check_syphon_files(contents):
+    framework = contents / syphon.FRAMEWORK
+    licenses = contents / syphon.LICENSES
+    for link, expected in (("Versions/Current", "A"), ("Syphon", "Versions/Current/Syphon"),
+                           ("Resources", "Versions/Current/Resources")):
+        path = framework / link
+        require(path.is_symlink() and os.readlink(path) == os.fspath(Path(expected)), f"Broken Syphon link: {link}")
+    for name in (syphon.DYLIB, Path("MacOS") / syphon.HELPER,
+                 syphon.FRAMEWORK / "Versions/A/Resources/Info.plist",
+                 syphon.LICENSES / "License.txt", syphon.LICENSES / "NOTICE.txt"):
+        path = contents / name
+        require(path.is_file() and path.resolve() == contents.resolve() / name,
+                f"Missing or redirected Syphon file: {name}")
+    info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
+    require(info.get("CFBundleIdentifier") == "info.v002.Syphon"
+            and info.get("CFBundleExecutable") == "Syphon"
+            and info.get("CFBundlePackageType") == "FMWK"
+            and info.get("LSMinimumSystemVersion") == MIN_OS,
+            "Unexpected Syphon framework metadata")
+    require(hashlib.sha256((licenses / "License.txt").read_bytes()).hexdigest()
+            == syphon.LICENSE_SHA256 and (licenses / "NOTICE.txt").read_bytes()
+            == syphon.NOTICE.encode("utf-8"), "Wrong Syphon license or source revision")
+
+
+def bundle_syphon(contents, target):
+    source = syphon.NATIVE
+    check_syphon_files(source)
+    run("codesign", "--verify", "--strict", source / syphon.FRAMEWORK)
+    run("codesign", "--verify", "--strict", source / "MacOS" / syphon.HELPER)
+    framework = contents / syphon.FRAMEWORK
+    binary = contents / syphon.DYLIB
+    # Recreate a minimal versioned framework. Never carry over stale signatures,
+    # build products, headers or other binaries from an earlier stage.
+    syphon.make_bundle(contents, source / syphon.FRAMEWORK / "Resources", MIN_OS,
+                       license_file=source / syphon.LICENSES / "License.txt")
+    shutil.copyfile(source / syphon.DYLIB, binary)
+    binary.chmod(0o755)
+    check_binary(binary, target)
+    sign(framework)
+
+
+def verify_syphon(contents, tmp, env, target):
+    check_syphon_files(contents)
+    check_binary(contents / syphon.DYLIB, target)
+    run("codesign", "--verify", "--strict", contents / syphon.FRAMEWORK)
+    helper = contents / "MacOS" / syphon.HELPER
+    version = run(helper, "--version", quiet=True, cwd=tmp, env=env)
+    require(version == syphon.VERSION, f"Unexpected Syphon bridge: {version}")
+    # CI runners may have no physical Metal GPU or logged-in desktop.
+    loopback = os.environ.get("VOIDCAST_SYPHON_LOOPBACK") == "1"
+    if loopback:
+        run(sys.executable, ROOT / "tools/syphon/check.py", helper, cwd=tmp, env=env)
+    print("Syphon:", version)
+    return {"version": version, "commit": syphon.COMMIT, "source_sha256": syphon.SHA256,
+            "install_name": syphon.INSTALL_NAME, "loopback": "passed" if loopback else "not run"}
 
 
 def assemble(tmp, version, ndi_runtime, target):
@@ -199,6 +273,7 @@ def assemble(tmp, version, ndi_runtime, target):
     shutil.copytree(ROOT / "assets/community", res / "assets/community")
     shutil.copytree(HERE / "Lessons", res / "Lessons")
     bundle_ndi(res, ndi_runtime)
+    bundle_syphon(root, target)
     for name, src in TOOLS.items():
         tool = bins / name
         shutil.copyfile(ROOT / src, tool)
@@ -265,6 +340,7 @@ def test_copy(root, tmp, version, includes_ndi, target):
     require({item.name for item in bins.iterdir()} == set(TOOLS), "Unexpected executable set")
     for name in TOOLS:
         check_binary(bins / name, target)
+    syphon_report = verify_syphon(root / "Contents", tmp, env, target)
     launcher = ("/usr/bin/arch", "-x86_64") if target != CPU else ()
 
     def probe(*args, quiet=True):
@@ -291,6 +367,7 @@ def test_copy(root, tmp, version, includes_ndi, target):
         gui = run("xcrun", "swift", HERE / "window.swift", root, tmp / "gui-settings", quiet=True)
         require(gui in ("NO_METAL", "WINDOW_OPEN"), f"Unexpected launch result: {gui}")
     return {"audio": backends, "clips": clips, "native_window": gui, "ndi_runtime": ndi_runtime,
+            "syphon": syphon_report,
             "packager_arch": CPU, "smoke_test": "arch -x86_64" if launcher else "direct",
             "edition": edition, "application": APP, "bundle_id": ID,
             "practice_windows": sorted(clips) if gui == "WINDOW_OPEN" else []}

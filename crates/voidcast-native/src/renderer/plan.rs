@@ -125,6 +125,20 @@ impl FxRack {
         self.len == 0
     }
 
+    /// Whether this rack can change with elapsed time or beat phase alone.
+    /// Keep this exhaustive alongside ordered_fx.wgsl and the CPU evaluator:
+    /// a new animated operation must never be mistaken for a static frame.
+    pub fn uses_clock(&self) -> bool {
+        use FxKind::*;
+        self.as_slice().iter().any(|op| match op.kind {
+            Strobe | Tear | Refraction | Flow | Edge | Blinds | Ink | Twist | LightSweep
+            | ScanLines | HeatMap => true,
+            Chroma | Shift | Vignette | Bloom | Kaleido | Mirror | Radial | Pixelate
+            | Posterize | Hue | Negative | Tile | Zoom | Duotone | Lens | SilverPrint
+            | Halftone | ToneMap => false,
+        })
+    }
+
     /// Convert the stable on-disk Studio id and knob value to shader units.
     /// Modulation changes mix instead of bending phase or rounding through
     /// different segment counts as the operator moves the fader.
@@ -366,6 +380,21 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_dependency_distinguishes_animated_and_static_racks() {
+        let mut rack = FxRack::default();
+        assert!(!rack.uses_clock());
+        for id in [1, 4, 5, 11, 12, 14, 20, 23, 25, 27] {
+            assert!(rack.push(id, 1., 1., 0., BlendModeGpu::Alpha));
+        }
+        assert!(!rack.uses_clock());
+        for id in [3, 7, 8, 9, 10, 16, 17, 19, 21, 24, 26] {
+            let mut mixed = rack;
+            assert!(mixed.push(id, 1., 1., 0., BlendModeGpu::Alpha));
+            assert!(mixed.uses_clock(), "animated rack operation {id}");
+        }
+    }
 
     #[test]
     fn live_zoom_uses_no_rack_slot_and_disappears_when_released() {

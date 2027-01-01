@@ -61,29 +61,35 @@
     },
     {
       "id": "spout-receive",
-      "name": "Spout 2 receive",
-      "backend": "Windows · voidcast-spout helper · Spout 2 runtime",
-      "detail": "Sender discovery and frame receive are implemented; needs Windows, the bundled helper and a working Spout runtime.",
+      "name": "@share2 receive",
+      "backend": {
+        "windows": "Windows · Spout 2 · Direct3D 11",
+        "macos": "macOS · Syphon · Metal"
+      },
+      "detail": "Refresh Video Input and choose a local sender. The feed temporarily replaces a material or overlay layer.",
       "latency": "Polls the latest frame; no end-to-end latency counter is available to preflight yet."
     },
     {
       "id": "spout-output",
-      "name": "Spout 2 send output",
-      "backend": "Windows · voidcast-spout helper · Spout 2 runtime",
-      "detail": "Shares the Program BGRA texture. Preflight counts it only when the helper confirms the sender name.",
+      "name": "@share2 send output",
+      "backend": {
+        "windows": "Windows · Spout 2 · Direct3D 11",
+        "macos": "macOS · Syphon · Metal"
+      },
+      "detail": "Share Program locally. Once ready, select VoidCast Program in the receiving app.",
       "latency": "One frame in flight; skips new frames while waiting for confirmation."
     },
     {
       "id": "ndi-receive",
       "name": "NDI® input · Camera",
       "backend": "LAN video · NDI Runtime",
-      "detail": "Refresh sources in F8. Preview, then take a feed to a material or overlay layer. Stop to restore the layer.",
+      "detail": "Refresh sources in F8, preview and take to a layer. Requests the highest quality. The sender determines the format.",
       "latency": "Latest frame first. Input fps does not measure end-to-end latency."
     },
     {
       "id": "ndi-output",
       "name": "NDI® output · Program",
-      "backend": "LAN video · NDI Runtime",
+      "backend": "NDI® High Bandwidth (Full NDI) · NDI Runtime",
       "detail": "Send Program in F8. Select VoidCast Program at the switcher. Camera input can stay live. Video only.",
       "latency": "Counts locally submitted frames. Check the picture at the switcher."
     },
@@ -99,7 +105,7 @@
       "name": "USB camera / UVC capture",
       "backend": "Windows GUI · DirectShow · FFmpeg",
       "detail": "F8 → List video devices. Auto or request 720p30/1080p30/60. Video only; needs FFmpeg.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "sdi-capture",
@@ -113,35 +119,35 @@
       "name": "Window capture",
       "backend": "Windows GUI · Windows Graphics Capture",
       "detail": "F8 → Window / screen. Preview, then route to L1–L4. Not saved.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "game-capture",
       "name": "Game capture",
       "backend": "Windows GUI · Windows Graphics Capture",
       "detail": "Select a borderless window in F8. Protected or exclusive fullscreen content may be unavailable.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "android-scrcpy",
       "name": "Android · scrcpy",
       "backend": "Windows GUI · Windows Graphics Capture",
       "detail": "Start scrcpy separately, then select its window in F8. No ADB management.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "browser",
       "name": "Browser page",
       "backend": "Windows GUI · Windows Graphics Capture",
       "detail": "Select an external browser window in F8. No embedded browser, URL loading or audio.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "powerpoint",
       "name": "PowerPoint presentation",
       "backend": "Windows GUI · Windows Graphics Capture",
       "detail": "Choose the slide show window in F8, not Presenter View. Change slides in PowerPoint.",
-      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with Spout."
+      "latency": "F8 shows frame age, not end-to-end latency. Shares one input with @share."
     },
     {
       "id": "text",

@@ -20,9 +20,9 @@ impl Helper {
             .parent()
             .ok_or_else(|| io::Error::other("Missing Studio directory"))?;
 
-        // Integration tests stage the Spout bridge separately or beside Cargo's deps/.
+        // Integration tests stage the video helpers separately or beside Cargo's deps/.
         #[cfg(test)]
-        if matches!(self, Self::Spout) {
+        if matches!(self, Self::Spout | Self::Network) {
             if let Some(staged) = env::var_os("VOIDCAST_TEST_BIN_DIR") {
                 return self.in_dir(Path::new(&staged));
             }
@@ -46,6 +46,8 @@ impl Helper {
         let stem = match self {
             Self::Network => "voidcast-network",
             Self::Transfer => "voidcast-transfer",
+            #[cfg(any(test, feature = "gpui-ui"))]
+            Self::Spout if cfg!(target_os = "macos") => "voidcast-syphon",
             #[cfg(any(test, feature = "gpui-ui"))]
             Self::Spout => "voidcast-spout",
         };
@@ -94,6 +96,9 @@ mod tests {
         for (tool, stem) in [
             (Helper::Network, "voidcast-network"),
             (Helper::Transfer, "voidcast-transfer"),
+            #[cfg(target_os = "macos")]
+            (Helper::Spout, "voidcast-syphon"),
+            #[cfg(not(target_os = "macos"))]
             (Helper::Spout, "voidcast-spout"),
         ] {
             let name = format!("{stem}{}", env::consts::EXE_SUFFIX);

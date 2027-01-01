@@ -292,7 +292,7 @@ impl OffscreenStageRenderer {
                         encoder,
                         slot,
                         Kind::Primary,
-                        &gpu.pages,
+                        &mut gpu.pages,
                     )
                 });
                 if let Some(dry) = dry {
@@ -357,7 +357,13 @@ impl OffscreenStageRenderer {
             block_on(internal.pop()),
             block_on(memory.pop()),
         ];
-        frame.filter(|_| errors.iter().all(Option::is_none))
+        if errors.iter().any(Option::is_some) {
+            // A failed Preview allocation must not keep a bad alternate
+            // binding alive on subsequent ticks. Program is already restored.
+            self.gpu.as_mut()?.discard_cue_binding();
+            return None;
+        }
+        frame
     }
 }
 
@@ -385,6 +391,41 @@ fn staging(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
     })
 }
 
+/// A second staging allocation can overlap the first host copy with GPU
+/// transfer of the remaining rows. It replaces those rows in the first
+/// allocation: the combined charge is still exactly pitch * height.
+#[derive(Clone)]
+pub(super) struct Staging {
+    head: wgpu::Buffer,
+    tail: Option<(u32, wgpu::Buffer)>,
+}
+
+impl Staging {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let split =
+            if cfg!(target_os = "windows") && u64::from(width) * u64::from(height) >= 1280 * 720 {
+                let info = device.adapter_info();
+                info.device_type == wgpu::DeviceType::DiscreteGpu
+                    && info.backend == wgpu::Backend::Vulkan
+            } else {
+                false
+            };
+        // Pre-faulted destinations copy faster: leave about one third of
+        // the rows on the GPU. Without page prep use two equal transfers.
+        let first = if !split || height < 2 {
+            height
+        } else if super::pages::can_prepare(width, height) {
+            height * 2 / 3
+        } else {
+            height / 2
+        };
+        Self {
+            head: staging(device, width, first),
+            tail: (first < height).then(|| (first, staging(device, width, height - first))),
+        }
+    }
+}
+
 impl TargetSlot {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32, serial: u64) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -410,57 +451,133 @@ impl TargetSlot {
             view: texture.create_view(&Default::default()),
             texture,
             monitor_inputs: None,
-            staging_buffer: staging(device, width, height),
+            staging_buffer: Staging::new(device, width, height),
             secondary_staging: None,
             take: None,
         }
     }
 }
 
-pub(super) struct Pending {
-    prepared: Option<mpsc::Receiver<Vec<u8>>>,
+struct Mapping {
     buffer: wgpu::Buffer,
     submitted: wgpu::SubmissionIndex,
     ready: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+impl Mapping {
+    fn new(buffer: wgpu::Buffer, submitted: wgpu::SubmissionIndex) -> Self {
+        let (tx, ready) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        Self {
+            buffer,
+            submitted,
+            ready,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        matches!(self.ready.try_recv(), Ok(Ok(())))
+    }
+
+    fn wait(&self, device: &wgpu::Device, timeout: Duration, shared: bool) -> bool {
+        // Another submission may already have delivered this callback.
+        // TAKE always drives all sibling maps on its single shared fence.
+        if !shared {
+            match self.ready.try_recv() {
+                Ok(result) => return result.is_ok(),
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(self.submitted.clone()),
+                timeout: Some(timeout),
+            })
+            .is_ok()
+            && self.complete()
+    }
+
+    fn append(&self, width: u32, bgra: &mut Vec<u8>) -> Option<()> {
+        let Ok(mapped) = self.buffer.slice(..).get_mapped_range() else {
+            self.buffer.unmap();
+            return None;
+        };
+        let row = width as usize * 4;
+        let pitch = stride(width) as usize;
+        if pitch == row {
+            bgra.extend_from_slice(&mapped);
+        } else {
+            for source in mapped.chunks_exact(pitch) {
+                bgra.extend_from_slice(&source[..row]);
+            }
+        }
+        drop(mapped);
+        self.buffer.unmap();
+        Some(())
+    }
+}
+
+pub(super) struct Pending {
+    prepared: Option<super::pages::Prepared>,
+    head: Mapping,
+    tail: Option<Mapping>,
     width: u32,
     height: u32,
     kind: Kind,
 }
 
-/// One copy recorded into a shared command encoder. Register its map only
-/// after submission, never while the encoder still needs to write the buffer.
 pub(super) struct RecordedCopy {
-    buffer: wgpu::Buffer,
+    buffers: Staging,
     width: u32,
     height: u32,
     kind: Kind,
+}
+
+fn record_rows(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Texture,
+    buffer: &wgpu::Buffer,
+    row: u32,
+) {
+    let mut size = source.size();
+    let pitch = stride(size.width);
+    size.height = (buffer.size() / u64::from(pitch)) as u32;
+    let mut from = source.as_image_copy();
+    from.origin.y = row;
+    encoder.copy_texture_to_buffer(
+        from,
+        wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(size.height),
+            },
+        },
+        size,
+    );
 }
 
 impl RecordedCopy {
+    // A TAKE and its reductions must remain one submission. Both regions
+    // are copied on the same encoder and drained under the same fence.
     pub(super) fn encode(
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Texture,
-        buffer: &wgpu::Buffer,
+        buffers: &Staging,
         kind: Kind,
     ) -> Self {
-        let size = source.size();
-        let (width, height) = (size.width, size.height);
-        encoder.copy_texture_to_buffer(
-            source.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride(width)),
-                    rows_per_image: Some(height),
-                },
-            },
-            size,
-        );
+        record_rows(encoder, source, &buffers.head, 0);
+        if let Some((row, tail)) = &buffers.tail {
+            record_rows(encoder, source, tail, *row);
+        }
         Self {
-            buffer: buffer.clone(),
-            width,
-            height,
+            buffers: buffers.clone(),
+            width: source.width(),
+            height: source.height(),
             kind,
         }
     }
@@ -468,26 +585,18 @@ impl RecordedCopy {
     pub(super) fn map(
         self,
         submitted: wgpu::SubmissionIndex,
-        pages: &super::pages::Pages,
+        pages: &mut super::pages::Pages,
     ) -> Pending {
-        let Self {
-            buffer,
-            width,
-            height,
-            kind,
-        } = self;
-        let (tx, ready) = mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
         Pending {
-            buffer,
-            prepared: pages.request(width, height),
-            submitted,
-            ready,
-            width,
-            height,
-            kind,
+            head: Mapping::new(self.buffers.head, submitted.clone()),
+            tail: self
+                .buffers
+                .tail
+                .map(|(_, buffer)| Mapping::new(buffer, submitted)),
+            prepared: pages.request(self.width, self.height),
+            width: self.width,
+            height: self.height,
+            kind: self.kind,
         }
     }
 }
@@ -499,77 +608,186 @@ impl Pending {
         mut encoder: wgpu::CommandEncoder,
         slot: &mut TargetSlot,
         kind: Kind,
-        pages: &super::pages::Pages,
+        pages: &mut super::pages::Pages,
     ) -> Option<Self> {
         let source = &slot.texture;
-        let size = source.size();
-        let (width, height) = (size.width, size.height);
-        let buffer = if kind == Kind::Secondary {
+        let (width, height) = (source.width(), source.height());
+        let buffers = if kind == Kind::Secondary {
             &*slot
                 .secondary_staging
-                .get_or_insert_with(|| staging(device, width, height))
+                .get_or_insert_with(|| Staging::new(device, width, height))
         } else {
             &slot.staging_buffer
         };
-        let copy = RecordedCopy::encode(&mut encoder, source, buffer, kind);
+        // Do not register either map until both submissions succeed. No
+        // draw or uniform update may intervene, even for a same-size cue.
+        let prepared = pages.request(width, height);
+        record_rows(&mut encoder, source, &buffers.head, 0);
         let submitted = queue.submit(core::iter::once(encoder.finish()))?;
-        Some(copy.map(submitted, pages))
+        let tail = if let Some((row, buffer)) = &buffers.tail {
+            let mut extra = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voidcast-stage-transfer-tail"),
+            });
+            record_rows(&mut extra, source, buffer, *row);
+            let second = queue.submit(core::iter::once(extra.finish()))?;
+            Some(Mapping::new(buffer.clone(), second))
+        } else {
+            None
+        };
+        Some(Self {
+            head: Mapping::new(buffers.head.clone(), submitted),
+            tail,
+            prepared,
+            width,
+            height,
+            kind,
+        })
     }
 
     pub(super) fn finish(self, gpu: &mut GpuState, timeout: Duration) -> Frame {
-        // Do not poll the whole queue: Preview can still be executing when
-        // the earlier submission is ready. Never recycle a lost mapping.
-        let result = gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(self.submitted.clone()),
-            timeout: Some(timeout),
-        });
-        self.collect(gpu, result.is_ok())
+        let shared = self.kind == Kind::Take;
+        // A split transfer has one total wait budget, not two timeouts.
+        let deadline =
+            (!shared && self.tail.is_some()).then(|| std::time::Instant::now() + timeout);
+        let ready = self.head.wait(&gpu.device, timeout, shared);
+        self.read(gpu, ready, deadline)
     }
 
     fn collect(self, gpu: &mut GpuState, complete: bool) -> Frame {
-        let discard = |gpu: &mut GpuState| match self.kind {
-            Kind::Monitor => gpu.monitor = None,
-            Kind::TakeMonitor(size) => gpu.discard_take_desk(size),
-            _ => {
-                gpu.targets.remove(&(self.width, self.height));
-            }
-        };
-        if !complete || !matches!(self.ready.try_recv(), Ok(Ok(()))) {
-            discard(gpu);
-            return None;
-        }
+        let ready = complete && self.head.complete();
+        self.read(gpu, ready, None)
+    }
 
-        let slice = self.buffer.slice(..);
-        let Ok(mapped) = slice.get_mapped_range() else {
-            self.buffer.unmap();
-            discard(gpu);
-            return None;
-        };
-        let row = self.width as usize * 4;
-        let stride = stride(self.width) as usize;
+    fn read(self, gpu: &mut GpuState, ready: bool, deadline: Option<std::time::Instant>) -> Frame {
+        let kind = self.kind;
+        let key = (self.width, self.height);
+        let result = ready.then(|| self.copy(gpu, deadline)).flatten();
+        if result.is_none() {
+            // Never publish a partial frame or reuse a failed mapping.
+            match kind {
+                Kind::Monitor => gpu.monitor = None,
+                Kind::TakeMonitor(size) => gpu.discard_take_desk(size),
+                _ => {
+                    gpu.targets.remove(&key);
+                }
+            }
+        }
+        result
+    }
+
+    fn copy(self, gpu: &mut GpuState, deadline: Option<std::time::Instant>) -> Frame {
         let mut bgra = self
             .prepared
-            .and_then(|rx| rx.try_recv().ok())
+            .and_then(|p| gpu.pages.claim(p))
             .unwrap_or_default();
-        if bgra.try_reserve_exact(row * self.height as usize).is_err() {
-            drop(mapped);
-            self.buffer.unmap();
-            discard(gpu);
+        debug_assert!(bgra.is_empty());
+        let bytes = self.width as usize * self.height as usize * 4;
+        if bgra.try_reserve_exact(bytes).is_err() {
+            self.head.buffer.unmap();
             return None;
         }
-        if stride == row {
-            bgra.extend_from_slice(&mapped);
-        } else {
-            for source in mapped.chunks_exact(stride) {
-                bgra.extend_from_slice(&source[..row]);
+        self.head.append(self.width, &mut bgra)?;
+        if let Some(tail) = self.tail {
+            let mapped = match deadline {
+                Some(limit) => tail.wait(
+                    &gpu.device,
+                    limit.saturating_duration_since(std::time::Instant::now()),
+                    false,
+                ),
+                None => tail.complete(),
+            };
+            if !mapped {
+                return None;
             }
+            tail.append(self.width, &mut bgra)?;
         }
-        drop(mapped);
-        self.buffer.unmap();
-        Some(RenderedFrame {
+        (bgra.len() == bytes).then_some(RenderedFrame {
             width: self.width,
             height: self.height,
             bgra,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::with_renderer;
+    use super::*;
+
+    #[test]
+    fn split_maps_preserve_odd_rows_shared_take_and_retry_after_loss() {
+        with_renderer(|r| {
+            if !r.is_gpu_accelerated() {
+                return;
+            }
+            let mut scene = StageCompositeParams::default();
+            scene.layers[0].active = true;
+            let warp = SliceWarpInput::default();
+            let cue = Some((0, true));
+            for (w, h) in [(128, 79), (131, 77)] {
+                let size = [w, h];
+                let pixels: Vec<u8> = (0..h)
+                    .flat_map(|row| {
+                        (0..w).flat_map(move |column| [row as u8, column as u8, 220, 255])
+                    })
+                    .collect();
+                let next: Vec<u8> = (0..h)
+                    .flat_map(|row| {
+                        (0..w).flat_map(move |column| [100, column as u8, row as u8, 255])
+                    })
+                    .collect();
+                assert!(r.try_upload_layer_texture(0, w, h, &pixels));
+                assert!(r.upload_cue_texture(w, h, &next));
+                let expected = r.try_render_realtime_pair(&scene, &scene, &warp, size, size, cue);
+                let take = r
+                    .try_render_realtime_take(&scene, &scene, &warp, size, cue, 109, None)
+                    .unwrap();
+                assert!(
+                    expected.0.is_some()
+                        && expected.1.is_some()
+                        && expected.0 != expected.1
+                        && take.2
+                );
+
+                // Force the split even on unified memory, on a tiny test
+                // grid, without requiring UHD-capable CI hardware.
+                let gpu = r.gpu.as_mut().unwrap();
+                let split = |row| {
+                    let head = staging(&gpu.device, w, row);
+                    let tail = staging(&gpu.device, w, h - row);
+                    assert_eq!(
+                        head.size() + tail.size(),
+                        u64::from(stride(w)) * u64::from(h)
+                    );
+                    Staging {
+                        head,
+                        tail: Some((row, tail)),
+                    }
+                };
+                let slot = gpu.targets.get_mut(&(w, h)).unwrap();
+                slot.staging_buffer = split(h * 2 / 3);
+                slot.secondary_staging = Some(split(h / 2));
+                let actual = r.try_render_realtime_pair(&scene, &scene, &warp, size, size, cue);
+                assert!(actual == expected);
+                let mixed = r
+                    .try_render_realtime_take(&scene, &scene, &warp, size, cue, 109, None)
+                    .unwrap();
+                assert!(mixed == take);
+
+                // Simulate a lost tail callback. The partly assembled frame
+                // cannot escape. The next tick must use fresh staging.
+                let mut pending = r
+                    .submit_realtime(&scene, &warp, size, None, Kind::Primary)
+                    .unwrap();
+                pending.tail.as_mut().unwrap().ready = mpsc::channel().1;
+                let gpu = r.gpu.as_mut().unwrap();
+                assert!(pending.finish(gpu, LIVE_TIMEOUT).is_none());
+                assert!(!gpu.targets.contains_key(&(w, h)));
+                assert!(r.try_render_realtime(&scene, &warp, size, None) == expected.0);
+                r.release_target(size);
+            }
+            r.clear_layer_texture(0);
+            r.clear_cue_texture();
+        });
     }
 }

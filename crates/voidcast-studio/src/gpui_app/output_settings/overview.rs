@@ -152,10 +152,10 @@ impl VoidCastStudioView {
         for (section, title) in [
             (Channel::Program, self.tr(crate::msg::shared::PROGRAM)),
             (Channel::Stage, self.tr(crate::msg::output_settings::DISPLAYS)),
-            (Channel::Spout, "Spout"),
+            (Channel::Spout, spout::BRAND),
             (Channel::Ndi, "NDI"),
         ] {
-            if section == Channel::Spout && !cfg!(windows) {
+            if section == Channel::Spout && !spout::SUPPORTED {
                 continue;
             }
             let selected = self.output_settings.section == section;

@@ -6,6 +6,9 @@ use std::fmt::{self, Write};
 use std::fs;
 use std::path::Path;
 
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/video_label.rs"));
+
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
@@ -126,7 +129,13 @@ impl Output {
                     if left.contains(['{', '}']) || right.contains(['{', '}']) {
                         return Err(format!("put format fields in the format section: {key}"));
                     }
-                    writeln!(out, "pub const {name}: super::Text = ({left:?},{right:?});").unwrap();
+                    if left.matches("@share").count() != right.matches("@share").count()
+                        || left.matches("@share2").count() != right.matches("@share2").count()
+                    {
+                        return Err(format!("platform markers differ for {key}"));
+                    }
+                    let (left, right) = (video_label(left), video_label(right));
+                    writeln!(out, "pub const {name}: super::Text = ({left},{right});").unwrap();
                 }
             }
         }
@@ -168,6 +177,15 @@ pub fn generate(root: &Path, out: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn localized_sharing_follows_the_target_not_build_host() {
+        let label = super::video_label("@share / @share2");
+        assert!(label.contains("Syphon / Syphon"));
+        assert!(label.contains("Spout / Spout 2"));
+        assert!(!label.contains("@share"));
+        assert_eq!(super::video_label("VC"), r#""VC""#);
+    }
+
     use super::*;
     #[test]
     fn catalog_matches_every_compiled_translation() {

@@ -129,6 +129,20 @@ impl Panel {
     pub(super) fn receiving(&self) -> bool {
         self.active.as_ref().is_some_and(|w| w.receive)
     }
+    fn active_receiver(&self) -> Option<&Worker> {
+        self.active
+            .as_ref()
+            .filter(|w| w.receive && !self.terminal_loss)
+    }
+
+    pub(in crate::gpui_app) fn input_epoch(&self) -> Option<u64> {
+        self.active_receiver().map(|w| w.epoch)
+    }
+
+    pub(in crate::gpui_app) fn measured_input(&self) -> Option<([u32; 2], f64)> {
+        self.active_receiver()?.measured_input()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.active.is_some() || self.retiring.strong_count() > 0
     }
@@ -259,18 +273,20 @@ impl Panel {
         }
     }
 
+    // The Output settings page deliberately drops thumbnails. Signal health
+    // must follow arriving frames, not the lifetime of the preview widget.
+    pub(super) fn signal_since(&self) -> Option<Instant> {
+        self.active_receiver()?;
+        let frame = self.last.as_ref()?;
+        let start = self.stable_since?;
+        // One fresh but frozen picture does not establish a moving stream.
+        (frame.arrived.elapsed() < FRESH
+            && frame.arrived.saturating_duration_since(start) >= MIN_PREVIEW)
+            .then_some(start)
+    }
+
     fn ready(&self) -> bool {
-        self.receiving() && !self.terminal_loss
-            && self
-                .last
-                .as_ref()
-                .is_some_and(|frame| frame.arrived.elapsed() < FRESH)
-            // A single frozen frame is not a healthy video signal. Require
-            // the stream clock to advance after preview (or resize) begins.
-            && self.stable_since.zip(self.last.as_ref()).is_some_and(|(start, frame)| {
-                frame.arrived.saturating_duration_since(start) >= MIN_PREVIEW
-            })
-            && self.last_thumb.is_some_and(|t| t.elapsed() < FRESH)
+        self.signal_since().is_some() && self.last_thumb.is_some_and(|t| t.elapsed() < FRESH)
     }
 
     fn confirming(&self, sessions: on_air::Sessions) -> bool {

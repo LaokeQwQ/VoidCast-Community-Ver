@@ -63,7 +63,7 @@
       "id": "spout-receive",
       "direction": "input",
       "group": "network",
-      "platform": "all",
+      "platform": "desktop",
       "policy": "experimental"
     },
     {
@@ -71,7 +71,7 @@
       "id": "spout-output",
       "direction": "output",
       "group": "network",
-      "platform": "all",
+      "platform": "desktop",
       "policy": "experimental"
     },
     {

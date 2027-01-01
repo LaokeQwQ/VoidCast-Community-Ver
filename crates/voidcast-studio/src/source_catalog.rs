@@ -230,13 +230,23 @@ mod tests {
                 cfg!(all(windows, feature = "gpui-ui"))
             );
         }
-        let output = capability("spout-output");
-        assert_eq!(output.direction, SourceDirection::Output);
-        assert_eq!(output.maturity, SourceMaturity::Experimental);
-        assert_eq!(
-            capability("spout-receive").direction,
-            SourceDirection::Input
-        );
+        if cfg!(any(windows, target_os = "macos")) {
+            let output = capability("spout-output");
+            assert_eq!(output.direction, SourceDirection::Output);
+            assert_eq!(output.maturity, SourceMaturity::Experimental);
+            assert_eq!(capability("spout-receive").direction, SourceDirection::Input);
+            let brand = if cfg!(target_os = "macos") { "Syphon" } else { "Spout" };
+            for id in ["spout-output", "spout-receive"] {
+                for english in [true, false] {
+                    let row = capability(id);
+                    assert!(row.name(english).starts_with(brand));
+                    assert!(row.backend(english).contains(brand));
+                    assert!(row.matches_search(english, &brand.to_lowercase()));
+                }
+            }
+        } else {
+            assert!(!SOURCE_CAPABILITIES.iter().any(|s| s.id.starts_with("spout-")));
+        }
     }
 
     #[test]

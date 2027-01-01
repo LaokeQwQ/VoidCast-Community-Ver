@@ -3,17 +3,46 @@
 use super::*;
 
 impl GpuState {
-    pub(super) fn rebind_inputs(&mut self) {
-        for target in self.targets.values_mut() {
-            target.fx.reset_inputs();
-        }
-        self.bind_group = build_stage_bind_group(
+    fn input_binding(&self) -> wgpu::BindGroup {
+        build_stage_bind_group(
             &self.device,
             &self.bind_group_layout,
             &self.uniform_buffer,
             self.layer_textures.each_ref().map(|l| &l.view),
             &self.layer_sampler,
-        );
+        )
+    }
+
+    pub(super) fn rebind_inputs(&mut self) {
+        // Replacing a Program texture can change both sets of views.
+        self.cue_binding = None;
+        for target in self.targets.values_mut() {
+            target.fx.reset_inputs();
+        }
+        self.bind_group = self.input_binding();
+    }
+
+    pub(super) fn discard_cue_binding(&mut self) {
+        if self.cue_binding.take().is_some() {
+            for target in self.targets.values_mut() {
+                target.fx.discard_cue_inputs();
+            }
+        }
+    }
+
+    // The textures have just been exchanged. Alternate the two bindings,
+    // not their pixels; same-size decoder writes preserve the views. Cache
+    // only the current cue row and drop its references on a source change.
+    fn exchange_inputs(&mut self, layer: usize) {
+        if self.cue_binding.as_ref().is_none_or(|(i, _)| *i != layer) {
+            self.discard_cue_binding();
+            self.cue_binding = Some((layer, self.input_binding()));
+        }
+        let (_, alternate) = self.cue_binding.as_mut().expect("binding prepared above");
+        std::mem::swap(&mut self.bind_group, alternate);
+        for target in self.targets.values_mut() {
+            target.fx.exchange_inputs();
+        }
     }
 }
 
@@ -65,6 +94,7 @@ impl OffscreenStageRenderer {
             {
                 write_layer_texture_bytes(&gpu.queue, &slot.texture, width, height, bgra);
             } else {
+                gpu.discard_cue_binding();
                 gpu.cue_texture = Some(create_layer_texture(
                     &gpu.device,
                     &gpu.queue,
@@ -108,6 +138,7 @@ impl OffscreenStageRenderer {
     pub fn clear_cue_texture(&mut self) {
         self.cpu_cue = None;
         if let Some(gpu) = &mut self.gpu {
+            gpu.discard_cue_binding();
             gpu.cue_texture = None;
         }
     }
@@ -125,7 +156,7 @@ impl OffscreenStageRenderer {
                 &mut gpu.layer_textures[layer],
                 gpu.cue_texture.as_mut().expect("uploaded cue"),
             );
-            gpu.rebind_inputs();
+            gpu.exchange_inputs(layer);
         }
     }
 

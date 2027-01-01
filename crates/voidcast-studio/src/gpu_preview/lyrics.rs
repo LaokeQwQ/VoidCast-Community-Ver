@@ -54,8 +54,16 @@ impl From<Line<'_>> for Job {
 
 struct ResultFrame {
     job: Arc<Job>,
-    pixels: Option<Vec<u8>>,
+    pixels: Option<Arc<Vec<u8>>>,
     reported: bool,
+}
+
+// The mailbox, warm cache and renderer share one immutable allocation.
+// Keep the cue lease valid even if the next line evicts it from the cache.
+#[derive(Clone)]
+struct ReadyLine {
+    job: Arc<Job>,
+    pixels: Arc<Vec<u8>>,
 }
 
 struct Worker {
@@ -80,7 +88,7 @@ impl Worker {
                 }
                 let mut glyphs = SwashCache::new();
                 while let Ok(job) = jobs.recv() {
-                    let pixels = rasterize(&job, &mut fonts, &mut glyphs);
+                    let pixels = rasterize(&job, &mut fonts, &mut glyphs).map(Arc::new);
                     if frames
                         .send(ResultFrame {
                             job,
@@ -109,7 +117,7 @@ pub(super) struct Textures {
     // Content IDs only: Program may still be displaying a held composite
     // after the current texture was replaced or unbound.
     displayed: [Option<Arc<Job>>; 4],
-    preview: Option<Arc<Job>>,
+    preview: Option<ReadyLine>,
 }
 
 impl Textures {
@@ -154,7 +162,7 @@ impl Textures {
                         .ready
                         .iter()
                         .filter_map(|r| r.pixels.as_ref())
-                        .map(Vec::len)
+                        .map(|pixels| pixels.len())
                         .sum::<usize>()
                         > CACHE_BYTES
                 {
@@ -263,14 +271,17 @@ impl Textures {
         &mut self,
         line: Line<'_>,
         notice: &mut Option<String>,
-    ) -> Option<(Arc<Job>, &[u8])> {
+    ) -> Option<ReadyLine> {
         if let Some(entry) = self.ready.iter_mut().find(|r| line.matches(&r.job)) {
             // A speculative failure on an unused pad must not interrupt a set.
             if entry.pixels.is_none() && !entry.reported {
                 entry.reported = true;
                 *notice = Some(FONT_ERROR.into());
             }
-            return Some((entry.job.clone(), entry.pixels.as_deref()?));
+            return Some(ReadyLine {
+                job: entry.job.clone(),
+                pixels: entry.pixels.clone()?,
+            });
         }
         if !self.busy && !self.failed {
             if self.worker.is_none() {
@@ -526,14 +537,26 @@ impl GpuPreviewPipeline {
 
         // Do not display a stale line, a file in this position, or a built-in
         // shader while waiting for the worker. Other layers keep moving.
+        self.program_reuse.invalidate();
         self.active_tex_slots[index] = None;
         self.lyric_textures.program[index] = None;
         self.renderer.set_layer_use_texture(index, false);
-        if let Some((job, pixels)) = self.lyric_textures.request(line, &mut self.media_notice) {
+        let cue = self.lyric_textures.preview.as_ref()
+            .filter(|cue| self.media_preview == Some(key) && line.matches(&cue.job))
+            .cloned();
+        let promote = cue.is_some();
+        if let Some(frame) = cue.or_else(|| self.lyric_textures.request(line, &mut self.media_notice)) {
             let [w, h] = line.size;
-            if self.renderer.try_upload_layer_texture(index, w, h, pixels) {
+            let promoted = promote
+                && self.renderer.try_promote_cue_texture(index, w, h, &frame.pixels);
+            if promoted {
+                self.media_preview = None;
+                self.lyric_textures.preview = None;
+            }
+            self.texture_upload_pending |= !promoted;
+            if promoted || self.renderer.try_upload_decoded_layer_texture(index, w, h, &frame.pixels) {
                 self.active_tex_slots[index] = Some(key);
-                self.lyric_textures.program[index] = Some(job);
+                self.lyric_textures.program[index] = Some(frame.job);
             } else {
                 self.media_notice =
                     Some(format!("歌词画面上传失败 / Lyric frame rejected: {w}×{h}"));
@@ -577,8 +600,8 @@ impl GpuPreviewPipeline {
             && self
                 .lyric_textures
                 .preview
-                .as_deref()
-                .is_some_and(|job| line.matches(job))
+                .as_ref()
+                .is_some_and(|cue| line.matches(&cue.job))
         {
             Some(true)
         } else {
@@ -605,16 +628,17 @@ impl GpuPreviewPipeline {
                 let Some(line) = Line::from(v, v.selected_line, size) else {
                     return true;
                 };
-                let Some((job, pixels)) = self.lyric_textures.request(line, &mut self.media_notice)
+                let Some(frame) = self.lyric_textures.request(line, &mut self.media_notice)
                 else {
                     return true;
                 };
-                if !self.renderer.upload_cue_texture(size[0], size[1], pixels) {
+                self.texture_upload_pending = true;
+                if !self.renderer.upload_decoded_cue_texture(size[0], size[1], &frame.pixels) {
                     self.media_notice = Some("歌词预览失败 / Lyric preview rejected".into());
                     return true;
                 }
                 self.media_preview = Some(key);
-                self.lyric_textures.preview = Some(job);
+                self.lyric_textures.preview = Some(frame);
             }
         }
         true
@@ -767,7 +791,7 @@ mod tests {
                     text: text.into(),
                     style: LyricStyle::default(),
                 }),
-                pixels: Some(bgra.repeat((size[0] * size[1]) as usize)),
+                pixels: Some(Arc::new(bgra.repeat((size[0] * size[1]) as usize))),
                 reported: false,
             });
         }
@@ -833,7 +857,7 @@ mod tests {
                 text: text.into(),
                 style: LyricStyle::default(),
             }),
-            pixels: Some(bgra.repeat((size[0] * size[1]) as usize)),
+            pixels: Some(Arc::new(bgra.repeat((size[0] * size[1]) as usize))),
             reported: false,
         };
         pipe.lyric_textures
@@ -860,8 +884,14 @@ mod tests {
         edit(&mut ws, original);
         assert!(pipe.lyric_preview_matches(&ws));
 
+        // The 4K cache can turn over between Preview and launch. Promote
+        // its exact upload instead of missing the first frame or recloning.
+        let pixels = Arc::downgrade(&pipe.lyric_textures.preview.as_ref().unwrap().pixels);
+        pipe.lyric_textures.ready.clear();
         ws.trigger_clip_live(0, 12).unwrap();
         pipe.sync_workspace_media(&ws);
+        assert!(pipe.lyric_textures.preview.is_none());
+        assert!(pixels.upgrade().is_some(), "Program owns the same pixel storage");
         assert_eq!(pipe.lyric_preview_binding(&ws), Some(false));
         assert!(pipe.scene(&ws, 0., None, None).layers[0].active);
         assert!(pipe.renderer.layer_use_texture(0));
@@ -888,6 +918,7 @@ mod tests {
         pipe.sync_workspace_media(&ws);
         assert!(!pipe.scene(&ws, 0., None, None).layers[0].active);
         assert!(!pipe.renderer.layer_use_texture(0));
+        assert!(pixels.upgrade().is_none(), "retire the previous line after unbinding");
         pipe.lyric_textures
             .ready
             .push_back(entry("Row B", [255, 0, 0, 255]));

@@ -76,7 +76,7 @@ impl VoidCastStudioView {
                 .tr(crate::msg::output_settings::CLOSE_STAGE_OUTPUT)
                 .to_owned(),
             Action::Spout { start: false } => self.tr(crate::msg::output_settings::STOP_SPOUT).to_owned(),
-            Action::Spout { start: true } => "Spout".to_owned(),
+            Action::Spout { start: true } => spout::BRAND.to_owned(),
             Action::Ndi { start: false, .. } => self.tr(crate::msg::output_settings::STOP_NDI).to_owned(),
             Action::Ndi { start: true, ip } => format!(
                 "NDI · {}",
@@ -403,7 +403,7 @@ impl VoidCastStudioView {
             .flex_wrap()
             .gap(px(8.))
             .child(self.heading(self.tr(crate::msg::output_settings::SPOUT_LOCAL_SHARING)));
-        if !cfg!(windows) {
+        if !spout::SUPPORTED {
             return self.output_card().child(
                 header.child(self.output_note(self.tr(crate::msg::output_settings::WINDOWS_ONLY), false)),
             );
@@ -656,6 +656,7 @@ impl VoidCastStudioView {
                     })
                     .child(self.ndi_links("outputs", cx)),
             )
+            .when(!self.beginner_practice, |card| card.child(self.ndi_measurements(cx)))
             .child(self.output_note("NDI® is a registered trademark of Vizrt NDI AB.", false))
     }
 }

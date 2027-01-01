@@ -243,6 +243,10 @@ impl VoidCastStudioView {
             && !self.show_guard.reviewing()
     }
 
+    pub(super) fn editing_ndi_output(&self) -> bool {
+        self.editing_outputs() && self.output_settings.section == Channel::Ndi
+    }
+
     fn output_format_origin(&self) -> FormatOrigin {
         FormatOrigin {
             project: self.workspace.arena.project_generation,
@@ -412,7 +416,7 @@ impl VoidCastStudioView {
             Action::CloseStage => self.stage_output.is_open(),
             Action::Spout { start } => {
                 *start == net.spout.output_session().is_none()
-                    && (!*start || (cfg!(windows) && valid_spout_size(request.size)))
+                    && (!*start || (spout::SUPPORTED && valid_spout_size(request.size)))
             }
             Action::Ndi { start, ip } => {
                 *start == net.ndi_session().is_none()
@@ -438,6 +442,7 @@ impl VoidCastStudioView {
         }
         match &request.action {
             Action::Window(display) => {
+                self.network_panel.meter.stop_local_test();
                 if let Err(error) = self
                     .stage_output
                     .open_program_window(display, request.size, cx)

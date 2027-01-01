@@ -12,9 +12,18 @@ use unicode_width::UnicodeWidthStr;
 
 // Live input replaces a row without occupying a matrix slot. The workspace
 // alone cannot tell that an otherwise empty Material row is on screen.
-fn hides_live_source(live: Option<u16>, layer: usize, role: TrackRole) -> bool {
-    live.is_some_and(|model| usize::from(model) == layer)
-        && !crate::smart_assist::AssetKind::Video.fits(role)
+fn hides_live_source(
+    live: Option<u16>,
+    reserved: Option<u16>,
+    layer: usize,
+    role: TrackRole,
+) -> bool {
+    // A local sharing worker owns its row while waiting, even without a texture.
+    !crate::smart_assist::AssetKind::Video.fits(role)
+        && [live, reserved]
+            .into_iter()
+            .flatten()
+            .any(|model| usize::from(model) == layer)
 }
 
 // Groups are independent of roles. Only the two stock group names become
@@ -520,7 +529,12 @@ impl VoidCastStudioView {
                                                 .on_click(move |_, _, cx| {
                                                     view.update(cx, |this, cx| {
                                                         if this.midi_routing() != MidiRouting::Perform { return; }
-                                                        if hides_live_source(this.gpu.live_input_layer(), layer_idx, role) {
+                                                        if hides_live_source(
+                                                            this.gpu.live_input_layer(),
+                                                            this.network_panel.spout.reserved_layer(),
+                                                            layer_idx,
+                                                            role,
+                                                        ) {
                                                             this.flash(this.tr(crate::msg::mixer::DISCONNECT_LIVE_VIDEO_LAYER_BEFORE_CHANGING));
                                                             cx.notify();
                                                             return;
@@ -869,12 +883,15 @@ mod tests {
     #[test]
     fn a_live_row_cannot_be_turned_into_an_invisible_input() {
         for role in [TrackRole::Effect, TrackRole::Lyrics, TrackRole::Audio] {
-            assert!(hides_live_source(Some(3), 3, role));
-            assert!(!hides_live_source(Some(3), 1, role));
-            assert!(!hides_live_source(None, 3, role));
+            assert!(hides_live_source(Some(3), None, 3, role));
+            assert!(hides_live_source(None, Some(3), 3, role));
+            assert!(!hides_live_source(Some(3), None, 1, role));
+            assert!(!hides_live_source(None, Some(3), 1, role));
+            assert!(!hides_live_source(None, None, 3, role));
         }
         for role in [TrackRole::Material, TrackRole::Overlay] {
-            assert!(!hides_live_source(Some(3), 3, role));
+            assert!(!hides_live_source(Some(3), None, 3, role));
+            assert!(!hides_live_source(None, Some(3), 3, role));
         }
     }
 

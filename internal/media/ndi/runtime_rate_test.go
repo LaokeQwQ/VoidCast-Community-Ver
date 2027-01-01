@@ -3,7 +3,6 @@ package ndi
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,21 +42,9 @@ func TestRuntimeRateLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var create func(*sendDescriptor) uintptr
-	var source func(uintptr) *sdkSource
-	var send func(uintptr, *videoFrame)
-	var destroy func(uintptr)
-	var connections func(uintptr, uint32) int32
-	for symbol, binding := range map[string]any{
-		"NDIlib_send_create":             &create,
-		"NDIlib_send_get_source_name":    &source,
-		"NDIlib_send_send_video_v2":      &send,
-		"NDIlib_send_destroy":            &destroy,
-		"NDIlib_send_get_no_connections": &connections,
-	} {
-		if err := sdk.bind(symbol, binding); err != nil {
-			t.Fatal(err)
-		}
+	api, err := sdk.testSender()
+	if err != nil {
+		t.Fatal(err)
 	}
 	modes := []struct {
 		name string
@@ -81,100 +67,24 @@ func TestRuntimeRateLoopback(t *testing.T) {
 					n, g := []byte(name+"\x00"), []byte(group+"\x00")
 					defer runtime.KeepAlive(n)
 					defer runtime.KeepAlive(g)
-					tx := create(&sendDescriptor{name: &n[0], groups: &g[0]})
+					tx := api.create(&sendDescriptor{name: &n[0], groups: &g[0]})
 					if tx == 0 {
 						t.Fatal("cannot create private sender")
 					}
-					defer destroy(tx)
-					own := source(tx)
-					if own == nil || !ownRateSource(*own, name) || connections(tx, 0) != 0 {
+					defer api.destroy(tx)
+					own := api.source(tx)
+					if own == nil || !ownRateSource(*own, name) || api.connections(tx, 0) != 0 {
 						t.Fatal("could not isolate sender descriptor; no receiver opened")
 					}
 					measureRate(t, size, fps, recv, *own, func(in io.Reader, submit func(*videoFrame)) error {
 						return mode.run(size, in, submit)
-					}, func(f *videoFrame) { send(tx, f) }, func() int32 { return connections(tx, 0) })
+					}, func(f *videoFrame) { api.send(tx, f) }, func() int32 { return api.connections(tx, 0) })
 				}) {
 					return
 				}
 			}
 		}
 	}
-}
-
-func ownRateSource(src sdkSource, token string) bool {
-	full := sourceName(src.name)
-	if full != token && !strings.HasSuffix(full, " ("+token+")") {
-		return false
-	}
-	// Some runtimes return only the sender's qualified name. The receiver
-	// uses that exact high-entropy name in the isolated loopback profile.
-	if src.address == nil {
-		return true
-	}
-	addr, err := netip.ParseAddrPort(sourceName(src.address))
-	return err == nil && addr.Addr() == netip.MustParseAddr("127.0.0.1")
-}
-
-// Encode an ID and its complement in 32 high-contrast blocks. Measure unique
-// images, not capture callbacks, nominal frame metadata or SDK timestamps.
-func stampRateFrame(data []byte, width, id int) {
-	code := uint32(id) | uint32(^uint16(id))<<16
-	for bit := range 32 {
-		pixel := uint32(0xff101010)
-		if code&(1<<bit) != 0 {
-			pixel = 0xffeeeeee
-		}
-		for y := 16; y < 32; y++ {
-			off := (y*width + 16*(1+bit)) * 4
-			for range 16 {
-				binary.LittleEndian.PutUint32(data[off:], pixel)
-				off += 4
-			}
-		}
-	}
-}
-
-type rateMeter struct {
-	colorBars
-	ready, drained chan struct{}
-	arrived        []time.Time
-	last, repeats  int
-}
-
-func (m *rateMeter) Write(data []byte) (int, error) {
-	body := m.expectData
-	n, err := m.colorBars.Write(data)
-	if !body || err != nil {
-		return n, err
-	}
-	now := time.Now()
-	var code uint32
-	for bit := range 32 {
-		off := (24*m.size.Width + 16*(1+bit) + 8) * 4
-		if data[off+1] > 128 {
-			code |= 1 << bit
-		}
-	}
-	id := int(uint16(code))
-	if uint16(code>>16) != ^uint16(code) || id > len(m.arrived) || id < m.last {
-		return 0, errors.New("invalid or out-of-order frame marker")
-	}
-	switch {
-	case id == 0:
-		if m.count == 12 {
-			close(m.ready)
-		}
-	case id == len(m.arrived):
-		if id != m.last {
-			close(m.drained)
-		}
-	case id == m.last:
-		m.repeats++
-	default:
-		m.arrived[id] = now
-	}
-	m.last = id
-	return n, nil
 }
 
 func measureRate(t *testing.T, size ProgramSize, fps int, recv receiverAPI, own sdkSource,
@@ -191,10 +101,8 @@ func measureRate(t *testing.T, size ProgramSize, fps int, recv receiverAPI, own 
 	if fps == 0 {
 		count = seconds * 60
 	}
-	meter := rateMeter{
-		colorBars: colorBars{size: size}, ready: make(chan struct{}),
-		drained: make(chan struct{}), arrived: make([]time.Time, count+1),
-	}
+	meter := newRateMeter(size, count)
+	verify := io.MultiWriter(&colorBars{size: size}, meter)
 	bars := newPackageBars(ctx, size)
 	bars.tick.Stop()
 	in, out, err := os.Pipe()
@@ -212,7 +120,7 @@ func measureRate(t *testing.T, size ProgramSize, fps int, recv receiverAPI, own 
 		})
 	}()
 	go func() {
-		rxDone <- recv.stream(ctx, own, &meter, nil)
+		rxDone <- recv.stream(ctx, own, verify, nil)
 		cancel()
 	}()
 	// All shutdown paths join both workers before destroying the sender.

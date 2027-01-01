@@ -28,6 +28,15 @@ With **Play now** selected, a click on a thumbnail restarts its clip. A click on
 - **Selection:** Choose **Select** and click two opposite corners. Shift-click inside the range to exclude a pad or add it back. Shift-click outside to extend the range. Press Esc to leave selection mode.
 - **Load:** Turn on **Settings → General → Performance meter**. If temperatures aren’t available, check utilization and playback. A missing reading does not mean zero.
 
+### Working across Decks and moving a show
+
+Switching pages keeps clips playing. Clear the selection and open **Clip → Active clips** to see what's running. A clip playing on another page shows its Deck and column. The tenth pad on Deck 6 is column 60 for MIDI and OSC.
+
+Press **F11** for show management. Take the source media as well as the `.voidshow` file to the next computer. Select local audio devices again and check the receiving screen before doors open.
+
+- Studio reads v1–v8. A two-Deck show with default tabs and layer order saves as v7. Keep a separate copy if you work with older versions.
+- Adding a Deck, naming or coloring a tab, or changing layer order writes v8. Older builds may not open it. Windows local status sharing (VCT1) stops on shows with more than two Decks. This does not stop video output.
+
 ## Desk keys
 
 Use these in the main workspace, outside text fields.
@@ -59,6 +68,22 @@ Run these checks off the audience feed.
 - **NDI®:** Use the same LAN at both ends. In `F8`, check the NDI adapter. If the runtime is missing, stop sending and receiving, install NDI Runtime and refresh. Allow Local Network access on Mac. Use an even Program width. Confirm **Send Program**, then select `VoidCast Program` at the receiver. Video only.
 - **Camera:** Refresh sources and preview the camera before routing it to a layer. **Back to preview** restores the layer. Stop receiving and stop sending are separate controls.
 - **Verify:** Show the backup picture. Preview something else and confirm the receiver has not changed. TAKE, then test freeze and blackout, clearing each in turn. External delay applies to both; local monitors bypass it.
+
+### On the same computer: Syphon and Spout
+
+Use **Syphon** on Mac or **Spout 2** on Windows. Enable the sender in the other app first. In **F8**, refresh local sources, check the app and source name, then choose a material or overlay layer and start receiving. The original picture returns if the sender drops or you stop receiving. Stop reception before changing the target layer. If a sender restarts and the picture does not return, stop receiving, refresh and select the source again. Syphon will not silently switch to another sender with the same name.
+
+To send the mix to another app, open the Syphon or Spout output under **Settings → Program & Output**, then select `VoidCast Program` in the other app. Avoid routing the two apps back into one another.
+
+### Troubleshoot NDI stutter
+
+On Mac, refresh sources under **Video Input** and check **VoidCast Community** in **System Settings → Privacy & Security → Local Network**. Check Community separately from Pro. Test with the actual sender and receiver before going live.
+
+Program sends **Full NDI (NDI High Bandwidth)**. The receiver requests the highest quality available. That setting cannot change an HX camera's encoding.
+
+1. **Check this computer.** In Authoring, stop external video inputs, outputs and conversions. Find NDI in **F8** and choose **Test locally**. After connecting, VoidCast sends a test pattern, not your show, at Program resolution for six seconds. The target is 60 fps. Compare frames sent with unique frames received. P95 is the time in milliseconds within which 95% of the returned frames arrived.
+2. **Check the live connection.** Connect the actual sender and receiver, then choose **Measure traffic**. For ten seconds VoidCast samples adapter counters without adding test video. Compare mean and peak rates in each direction. Keep the adapter, source and project unchanged. With one measured adapter and a known link speed you can also see its utilization.
+3. **Read the units.** Mbps covers all apps on the selected adapter. Automatic selection can include several adapters. MB/s describes raw picture data inside the computer, not network traffic. Neither figure is the bitrate of one NDI stream. If local testing is smooth but the receiver stutters, pause other transfers, check again at the receiver and try a smaller Program size.
 
 ## Lock, return and stop
 

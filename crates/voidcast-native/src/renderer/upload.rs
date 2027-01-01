@@ -117,15 +117,16 @@ mod tests {
             r.set_layer_use_texture(0, false);
             assert!(r.try_upload_decoded_layer_texture(0, 2, 3, &copy));
             assert!(r.layer_use_texture(0));
+            assert_eq!(writes() - initial, 7 * per);
             assert!(r.try_promote_cue_texture(1, 2, 3, &copy));
             assert!(r.try_upload_decoded_layer_texture(1, 2, 3, &copy));
             assert!(r.upload_decoded_cue_texture(2, 3, &copy));
-            assert_eq!(writes() - initial, 9 * per);
+            assert_eq!(writes() - initial, 8 * per);
             for _ in 0..2 {
                 assert!(r.try_upload_layer_texture(0, 2, 3, &copy));
                 assert!(r.upload_cue_texture(2, 3, &copy));
             }
-            assert_eq!(writes() - initial, 13 * per);
+            assert_eq!(writes() - initial, 12 * per);
             assert!(!r.try_upload_decoded_layer_texture(1, 2, 4, &copy));
             assert!(!r.upload_decoded_cue_texture(2, 4, &copy));
             assert!(!r.layer_use_texture(1) && r.cpu_cue.is_none());
@@ -136,6 +137,16 @@ mod tests {
             r.clear_cue_texture();
             r.clear_layer_texture(0);
             r.clear_layer_texture(1);
+            assert!(r.try_upload_layer_texture(0, 1, 1, &[65, 30, 44, 255]));
+            let before_clear = writes();
+            r.clear_layer_texture(0);
+            // A real 1x1 frame is NOT the fallback texel. Clear it once;
+            // subsequent empty-slot clears must not queue another GPU write.
+            assert_eq!(writes() - before_clear, per);
+            r.set_layer_use_texture(0, true);
+            r.clear_layer_texture(0);
+            assert!(!r.layer_use_texture(0));
+            assert_eq!(writes() - before_clear, per);
         });
     }
 

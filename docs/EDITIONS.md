@@ -20,7 +20,8 @@ This repository builds the open-source Community edition. Pro is a separate comm
 | FX list and cards, keyboard hits and MIDI velocity / 特效列表与卡片、键盘打击、MIDI 力度 | ✓ | ✓ |
 | Audio analysis, beat tracking and metronome / 音频分析、跟拍与节拍器 | ✓ | ✓ |
 | Windowed and full-screen output / 窗口与全屏输出 | ✓ | ✓ |
-| NDI® video send and receive / NDI® 视频收发 | ✓ | ✓ |
+| Full NDI® output, high-bandwidth input, throughput tests / Full NDI® 输出、高带宽接收与测速 | ✓ | ✓ |
+| Syphon input and output / Syphon 收发 | macOS | macOS |
 | Spout 2 input and output / Spout 2 收发 | Windows | Windows |
 | Offline Look marketplace and preset import / 离线场景插件市场和预设导入 | ✓ | ✓ |
 | Domo guided practice / Domo 新手教学 | ✓ | ✓ |
@@ -34,8 +35,8 @@ This repository builds the open-source Community edition. Pro is a separate comm
   Both editions accept a microphone or audio interface. On Windows, capturing **one app** requires build 20348 or later. Start playback in the app before scanning. On Mac, capturing **system or app audio** requires macOS 14.2 or later and permission. These limits don’t apply to microphone input. Pro’s ASIO input needs a compatible driver; JACK needs a running server.<br>
   两个版本都能用麦克风或声卡驱动画面。Windows **单独采集某个应用的声音**需要系统内部版本 20348 或更高，先让目标应用播放声音再扫描。Mac **采集系统或应用声音**需要 macOS 14.2 或更新版本并授予相应权限。麦克风输入不受这两项版本限制。Pro 使用 ASIO 时需安装兼容驱动，使用 JACK 时需先启动服务。
 - **Video / 视频**<br>
-  NDI sends video only. Check the runtime, network adapter and receiving screen. On Mac, allow Local Network access. Spout shares video between applications on the same Windows computer.<br>
-  NDI 只传视频。请核对运行库、网卡和接收端画面，Mac 需允许本地网络访问。Spout 用于同一台 Windows 电脑上的软件间视频共享。
+  NDI sends video only. Check the runtime, network adapter and receiving screen. On Mac, allow Local Network access. Share pictures between apps on one computer with Syphon on Mac or Spout on Windows. [Test local processing and measure live traffic separately](./vj-live.md#troubleshoot-ndi-stutter).<br>
+  NDI 只传视频。请核对运行库、网卡和接收端画面，Mac 需允许本地网络访问。同机共享用 Syphon（Mac）或 Spout（Windows）。[测本机处理速度和网卡流量](./vj-live.zh-CN.md#排查-ndi-卡顿)。
 - **Plugins / 插件**<br>
   The F7 marketplace includes offline Looks. Community can also import [preset packages](./PLUGINS.md) from local files. Opening a package does not run code. Pro’s VST3 option processes audio copies offline. It does not insert a plug-in into the live mix.<br>
   F7 的插件市场内置离线场景。Community 也能从本机导入[预设包](./PLUGINS.zh-CN.md)，打开预设包不会执行代码。Pro 的 VST3 用于离线处理音频副本，不能插入现场混音。

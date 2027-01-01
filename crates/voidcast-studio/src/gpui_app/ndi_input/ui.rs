@@ -178,7 +178,12 @@ impl VoidCastStudioView {
         // Searching never claims the live layer or the F8 monitor.
         if receive {
             #[cfg(windows)]
-            if self.network_panel.capture.busy() || self.network_panel.spout.receiving() {
+            if self.network_panel.capture.busy() {
+                self.flash(self.tr(crate::msg::inputs::STOP_LOCAL_SPOUT_INPUT_FIRST));
+                return;
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if self.network_panel.spout.receiving() {
                 self.flash(self.tr(crate::msg::inputs::STOP_LOCAL_SPOUT_INPUT_FIRST));
                 return;
             }
@@ -191,6 +196,7 @@ impl VoidCastStudioView {
                 return;
             }
         }
+        self.network_panel.meter.cancel();
         self.network_panel.ndi_input.start(ip, receive);
     }
 
@@ -331,9 +337,7 @@ impl VoidCastStudioView {
         }
         let revision = state.revision;
         let mut row = network_row().items_center().child(
-            self.heading(self.tr(crate::msg::inputs::VIDEO_INPUT))
-                .w(px(86.))
-                .flex_shrink_0(),
+            self.ndi_port_label(self.tr(crate::msg::inputs::VIDEO_INPUT)),
         );
         if let Some(run) = &state.active {
             let started = run.started;
@@ -638,7 +642,10 @@ impl VoidCastStudioView {
             ));
         } else if frame.arrived.elapsed() >= FRESH {
             status.push_str(self.tr(crate::msg::inputs::WAITING_VIDEO));
-        } else if let Some(rate) = state.active.as_ref().and_then(Worker::fps) {
+        } else if let Some((_, rate)) = state
+            .measured_input()
+            .filter(|(size, _)| *size == frame.size)
+        {
             status.push_str(&format!("  ·  {rate:.1} fps"));
         }
         if routed && hold.is_none() {
