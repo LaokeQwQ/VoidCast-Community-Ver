@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,5 +236,109 @@ func TestUntrustedManifestNeverFetches(t *testing.T) {
 	}
 	if _, err := s.Fetch(context.Background(), x.path, nil); err == nil {
 		t.Fatal("accepted signature for another size")
+	}
+}
+
+// The local path API and the pipe must verify the same signed bytes and
+// observe both caller cancellation and service shutdown before doing work.
+func TestFetchManifestMatchesLocalSelection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected origin request")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	x := makeFixture(t, []byte("cached"), srv.URL+"/media.mov")
+	s := x.newService(t)
+	if err := os.WriteFile(filepath.Join(s.cache, x.signed.Asset.filename()), x.payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	local, err := s.Fetch(t.Context(), x.path, nil)
+	if err != nil || local.Source != "cache" {
+		t.Fatal(local, err)
+	}
+	data := x.signed.encode()
+	inline, err := s.FetchManifest(t.Context(), data, nil)
+	if err != nil || inline != local {
+		t.Fatal(inline, err)
+	}
+	changed := x.signed
+	changed.Asset.Size++
+	if _, err := s.FetchManifest(t.Context(), changed.encode(), nil); err == nil {
+		t.Fatal("accepted an unsigned change")
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.FetchManifest(cancelled, data, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := s.FetchManifest(t.Context(), data, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestReadFileLocalBounds(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	const name = "中文 清单.voidasset.json"
+	data := bytes.Repeat([]byte("x"), manifestLimit)
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{name, filepath.Join(dir, name), filepath.ToSlash(filepath.Join(dir, name))} {
+		got, err := readFile(path, manifestLimit)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s: %d bytes %v", path, len(got), err)
+		}
+	}
+	if _, err := readFile(name, manifestLimit-1); err == nil {
+		t.Fatal("accepted oversized file")
+	}
+	for _, path := range []string{"", ".", "..", dir, name + string(filepath.Separator)} {
+		if _, err := readFile(path, manifestLimit); err == nil {
+			t.Errorf("accepted a non-file: %q", path)
+		}
+	}
+}
+
+func TestReadFileRejectsLinks(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "selected")
+	name := filepath.Join(folder, "input.json")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "file-link")
+	if err := os.Symlink(name, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := readFile(link, manifestLimit); err == nil {
+		t.Fatal("accepted file symlink")
+	}
+	parent := filepath.Join(dir, "folder-link")
+	if err := os.Symlink(folder, parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readFile(filepath.Join(parent, "input.json"), manifestLimit); err == nil {
+		t.Fatal("accepted directory symlink")
+	}
+}
+
+func TestReceiptUsesConfiguredDirectoryAndCanonicalObjectID(t *testing.T) {
+	dir := t.TempDir()
+	const key = "ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09"
+	if err := os.WriteFile(filepath.Join(dir, key+".receipt"), []byte("stored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readReceipt(dir, key); err != nil || string(b) != "stored" {
+		t.Fatalf("receipt = %q, %v", b, err)
+	}
+	for _, id := range []string{"", key[:63], "A" + key[1:], "x" + key[1:], key + ".receipt"} {
+		if _, err := readReceipt(dir, id); err == nil {
+			t.Error("accepted non-canonical receipt ID")
+		}
 	}
 }

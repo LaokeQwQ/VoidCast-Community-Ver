@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,6 +14,39 @@ import (
 
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/transfer"
 )
+
+func TestInlineManifestHandshake(t *testing.T) {
+	for _, flags := range [][]string{nil, {"--require-inline-manifest=false"}} {
+		dir := t.TempDir()
+		cache := filepath.Join(dir, "cache")
+		args := append(flags, "--cache", cache, "--public-key", filepath.Join(dir, "not-opened.pub"))
+		if err := run(args, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "--require-inline-manifest") {
+			t.Fatalf("expected protocol mismatch before loading the key: %v", err)
+		}
+		if _, err := os.Stat(cache); !os.IsNotExist(err) {
+			t.Fatal("opened cache before handshake")
+		}
+	}
+}
+
+func TestInlineManifestJob(t *testing.T) {
+	for _, value := range []string{"00", "fF", "a012FE", strings.Repeat("Af", 16<<10)} {
+		raw, ok := decodeJob(` { "manifest_hex" : "` + value + `" } `)
+		if !ok || hex.EncodeToString(raw) != strings.ToLower(value) {
+			t.Fatalf("rejected %d hex characters", len(value))
+		}
+	}
+	for _, job := range []string{
+		"", `{}`, `null`, `[]`, `{"manifest":"sample.voidasset.json"}`, `{"manifest_hex":null}`,
+		`{"manifest_hex":""}`, `{"manifest_hex":0}`, `{"manifest_hex":"a"}`, `{"manifest_hex":"ax"}`,
+		`{"manifest_hex":"ff","manifest_hex":"00"}`, `{"manifest_hex":"ff","manifest":"ignored"}`,
+		`{"MANIFEST_HEX":"ff"}`, `{"manifest_hex":"ff"}{}`, `{"manifest_hex":"` + strings.Repeat("00", (16<<10)+1) + `"}`,
+	} {
+		if data, ok := decodeJob(job); ok || data != nil {
+			t.Fatalf("accepted an invalid %d byte request", len(job))
+		}
+	}
+}
 
 func TestStudioPipe(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
@@ -53,7 +87,7 @@ func TestStudioPipe(t *testing.T) {
 				t.Fatal(err)
 			}
 			cache := filepath.Join(dir, "cache")
-			args := []string{"--cache", cache, "--workers", "4", "--download-ip", "0.0.0.0", "--lan-ip", "0.0.0.0", "--public-key", pub}
+			args := []string{"--require-inline-manifest", "--cache", cache, "--workers", "4", "--download-ip", "0.0.0.0", "--lan-ip", "0.0.0.0", "--public-key", pub}
 			in, send := io.Pipe()
 			defer send.Close()
 			out, write := io.Pipe()
@@ -82,9 +116,24 @@ func TestStudioPipe(t *testing.T) {
 			if e := read(); e.Event != "error" {
 				t.Fatal("expected bad request feedback")
 			}
+			// A valid local path is not a pipe message. Only the byte snapshot
+			// should remain usable after the selected file has gone away.
+			if err := json.NewEncoder(send).Encode(map[string]string{"manifest": manifest}); err != nil {
+				t.Fatal(err)
+			}
+			if e := read(); e.Event != "error" || !strings.Contains(e.Message, "manifest_hex") {
+				t.Fatalf("legacy path was not rejected: %+v", e)
+			}
+			data, err := os.ReadFile(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(manifest); err != nil {
+				t.Fatal(err)
+			}
 			request := func() {
 				t.Helper()
-				if err := json.NewEncoder(send).Encode(map[string]string{"manifest": manifest}); err != nil {
+				if err := json.NewEncoder(send).Encode(map[string]string{"manifest_hex": hex.EncodeToString(data)}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -139,7 +188,7 @@ func TestEOFWithUnreadStatusPipe(t *testing.T) {
 	defer out.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- run([]string{"--public-key", pub, "--cache", dir}, in, write)
+		done <- run([]string{"--require-inline-manifest", "--public-key", pub, "--cache", dir}, in, write)
 	}()
 	// No reads from stdout. Closing stdin must still terminate the service.
 	send.Close()

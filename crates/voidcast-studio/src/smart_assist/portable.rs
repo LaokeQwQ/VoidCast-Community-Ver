@@ -134,7 +134,7 @@ pub(crate) fn open_local_groove(path: &Path, stopped: &impl Fn() -> bool) -> Opt
     })
 }
 
-fn open_local_checked(
+pub(crate) fn open_local_checked(
     path: &Path,
     stopped: &impl Fn() -> bool,
     allowed: impl FnOnce(&Path) -> bool,
