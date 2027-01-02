@@ -298,7 +298,7 @@ func openVerified(ctx context.Context, filename string, a Asset) (*os.File, erro
 func (s *Service) storeReceipt(m manifest) error {
 	path := filepath.Join(s.cache, m.Asset.SHA256+".receipt")
 	data := m.encode()
-	if old, err := readFile(path, manifestLimit); err == nil && bytes.Equal(old, data) {
+	if old, err := readReceipt(s.cache, m.Asset.SHA256); err == nil && bytes.Equal(old, data) {
 		return nil
 	}
 	tmp, err := os.CreateTemp(s.cache, ".receipt-*")

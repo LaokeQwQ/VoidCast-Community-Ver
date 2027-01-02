@@ -326,3 +326,19 @@ func TestReadFileRejectsLinks(t *testing.T) {
 		t.Fatal("accepted directory symlink")
 	}
 }
+
+func TestReceiptUsesConfiguredDirectoryAndCanonicalObjectID(t *testing.T) {
+	dir := t.TempDir()
+	const key = "ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09ab09"
+	if err := os.WriteFile(filepath.Join(dir, key+".receipt"), []byte("stored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readReceipt(dir, key); err != nil || string(b) != "stored" {
+		t.Fatalf("receipt = %q, %v", b, err)
+	}
+	for _, id := range []string{"", key[:63], "A" + key[1:], "x" + key[1:], key + ".receipt"} {
+		if _, err := readReceipt(dir, id); err == nil {
+			t.Error("accepted non-canonical receipt ID")
+		}
+	}
+}

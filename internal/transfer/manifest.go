@@ -102,6 +102,27 @@ const MaxManifestBytes = manifestLimit
 // the identity and size on the handle that will actually supply the bytes.
 func readFile(path string, limit int64) ([]byte, error) {
 	dir, name := filepath.Split(path)
+	return readFileAt(dir, name, limit)
+}
+
+// A remote digest is an object identifier, not a filesystem path. Use the
+// configured cache as a separate authority throughout receipt resolution.
+func readReceipt(cache, id string) ([]byte, error) {
+	var digest [sha256.Size]byte
+	if len(id) != hex.EncodedLen(len(digest)) {
+		return nil, errors.New("invalid receipt digest")
+	}
+	if _, err := hex.Decode(digest[:], []byte(id)); err != nil {
+		return nil, errors.New("invalid receipt digest")
+	}
+	canonical := hex.EncodeToString(digest[:])
+	if id != canonical {
+		return nil, errors.New("expected lowercase receipt digest")
+	}
+	return readFileAt(cache, canonical+".receipt", manifestLimit)
+}
+
+func readFileAt(dir, name string, limit int64) ([]byte, error) {
 	if limit < 1 || limit > manifestLimit || !filepath.IsLocal(name) || name == "." ||
 		name != filepath.Base(name) || strings.ContainsAny(name, `/\:`) {
 		return nil, errors.New("expected a single local file name and bounded size")
