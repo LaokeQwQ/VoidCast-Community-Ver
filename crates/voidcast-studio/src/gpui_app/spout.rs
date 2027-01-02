@@ -660,7 +660,7 @@ impl Panel {
             }
             Some(Reply::Frame(w, h, bytes)) => {
                 self.dimensions = Some((w, h));
-                gpu.set_live_input(Some((STAGE_LAYERS[self.layer], w, h, Arc::new(bytes))));
+                gpu.set_owned_live_input(STAGE_LAYERS[self.layer], w, h, bytes);
             }
             _ => return Err(format!("Unexpected {BRAND} input reply")),
         }

@@ -68,8 +68,7 @@ impl StudioWorkspace {
             {
                 return false;
             }
-            after.opacity[i] *= cue.opacity[i];
-            after.columns[i] = Some(col);
+            after.project_pad(i, Some(col), cue.opacity[i]);
             if running.is_none_or(|s| s.column != col) {
                 plan[i] = SceneLane::Launch(slot.id);
                 changed = true;
@@ -93,7 +92,17 @@ impl StudioWorkspace {
         {
             return false;
         }
-        !changed || self.commit_scene_plan(plan, None).is_ok()
+        if changed && self.commit_scene_plan(plan, None).is_err() {
+            return false;
+        }
+        // Publish only after the entire GO succeeds. A same-pad cue can
+        // change the mix without restarting its decoder. None preserves it.
+        for (i, column) in cue.columns.iter().enumerate() {
+            if column.is_some() {
+                self.hold_auto_gain(i, cue.opacity[i]);
+            }
+        }
+        true
     }
 }
 
@@ -119,6 +128,161 @@ mod tests {
         ws.trigger_clip_live(4, 1).unwrap();
         ws
     }
+    #[test]
+    fn auto_hidden_pad_stays_hidden_across_decks_edits_and_rejected_cues() {
+        let mut ws = desk();
+        ws.eject_arena_layer(4);
+        let mut shot = cue();
+        shot.opacity = [0.5, 0., 1., 1.];
+        let faders = ws.clip_matrix.layer_opacity.clone();
+        let before = crate::show_file::edit_key(&ws).unwrap();
+        assert!(ws.commit_auto_cue(&shot, Default::default()));
+        assert_eq!(crate::show_file::edit_key(&ws).unwrap(), before);
+        assert_eq!(ws.clip_matrix.layer_opacity, faders);
+        assert_eq!(ws.auto_layer_gain(0), 0.5);
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        assert!(ws.would_remove_last_picture(0));
+        assert!(!ws.would_remove_last_picture(1));
+        assert!(ws.picture_route().visible_if(&ws, 1, None, true));
+        let mut route = ws.picture_route();
+        route.project_fader(1, 0.4);
+        assert!(route.visible_if(&ws, 1, None, false));
+        assert!(ws.would_remove_last_picture(0)); // rehearsal is not a write
+        let mut bad = cue();
+        bad.columns[1] = Some(ws.stage_columns());
+        assert!(!ws.commit_auto_cue(&bad, Default::default()));
+        let mut blank = shot;
+        blank.opacity[0] = 0.;
+        assert!(!ws.commit_auto_cue(&blank, Default::default()));
+        assert_eq!(ws.auto_layer_gain(0), 0.5);
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        let mut sparse = cue();
+        sparse.columns[1] = None;
+        assert!(ws.commit_auto_cue(&sparse, Default::default()));
+        assert_eq!(ws.auto_layer_gain(0), 1.);
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        ws.select_deck(1);
+        ws.select_clip_for_preview(1, 12).unwrap();
+        ws.seek_selected_clip(0.25);
+        ws.arena.clip_speed = 0.9;
+        ws.select_deck(0);
+        ws.select_clip_for_preview(1, 0).unwrap();
+        ws.set_manual_clip_opacity(0.5);
+        ws.clip_matrix.set_layer_opacity(0, 0.3).unwrap();
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        ws.assign_slot_shader(1, 12, 2, "Replaced").unwrap();
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        ws.set_manual_clip_opacity(1.);
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+        assert!(!ws.would_remove_last_picture(0));
+    }
+
+    #[test]
+    fn opacity_pickup_matches_the_mix_except_on_a_replacement_input() {
+        let mut ws = desk();
+        let mut shot = cue();
+        shot.opacity = [0.5, 0., 1., 1.];
+        ws.clip_matrix.set_layer_opacity(0, 0.8).unwrap();
+        assert!(ws.commit_auto_cue(&shot, Default::default()));
+        assert_eq!(ws.layer_fader_readout(0, None), (0.4, true));
+        assert_eq!(ws.layer_fader_readout(1, None), (0., true));
+        assert_eq!(ws.layer_fader_readout(1, Some(1)), (1., false));
+        assert_eq!(ws.layer_fader_readout(0, Some(1)), (0.4, true));
+        assert_eq!(ws.layer_fader_readout(1, None), (0., true));
+        ws.clip_matrix.set_layer_opacity(0, 0.4).unwrap();
+        assert_eq!(ws.layer_fader_readout(0, None), (0.4, false));
+        assert_eq!(ws.layer_fader_readout(1, None), (0., true));
+    }
+
+    #[test]
+    fn auto_mix_releases_only_the_explicit_fader_go_or_completed_take() {
+        let mut ws = desk();
+        let mut shot = cue();
+        shot.opacity = [0.6, 0., 1., 1.];
+        let arm = |ws: &mut StudioWorkspace| {
+            assert!(ws.commit_auto_cue(&shot, Default::default()));
+            assert_eq!(ws.auto_layer_gain(0), 0.6);
+            assert_eq!(ws.auto_layer_gain(1), 0.);
+        };
+        arm(&mut ws);
+        let old = ws.running_slot(1).unwrap().transport.generation;
+        assert!(ws.commit_auto_cue(&cue(), Default::default()));
+        assert_eq!(ws.auto_layer_gain(1), 0.7);
+        assert_eq!(ws.running_slot(1).unwrap().transport.generation, old);
+        arm(&mut ws);
+        ws.clip_matrix.set_layer_opacity(1, 1.).unwrap();
+        assert_eq!(ws.auto_layer_gain(0), 0.6);
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+        arm(&mut ws);
+        ws.trigger_clip_live(1, 12).unwrap();
+        assert_eq!(ws.auto_layer_gain(0), 0.6);
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+        arm(&mut ws);
+        ws.select_clip_for_preview(1, 12).unwrap();
+        ws.start_take_timed(Default::default(), 0.5);
+        assert!(ws.arena.take_active);
+        ws.cancel_take();
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        ws.select_clip_for_preview(1, 12).unwrap();
+        ws.start_take_timed(Default::default(), 0.);
+        assert_eq!(ws.auto_layer_gain(0), 0.6);
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+        arm(&mut ws);
+        for guard in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let mut covered = ws.clone();
+            (
+                covered.arena.freeze_hold,
+                covered.arena.blackout,
+                covered.arena.global_bypass,
+            ) = guard;
+            assert!(!covered.commit_auto_cue(&cue(), Default::default()));
+            assert_eq!(covered.auto_layer_gain(1), 0.);
+        }
+        ws.enter_on_air().unwrap();
+        assert!(!ws.commit_auto_cue(&cue(), Default::default()));
+        ws.exit_on_air();
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        ws.arena.project_generation = crate::workspace::next_project_generation();
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+    }
+
+    #[test]
+    fn auto_mix_is_not_score_history_or_a_saved_show_control() {
+        use crate::autoshow::{AutoShow, Edit, SongAnalysis, Style};
+        use crate::show_file::{edit_key, save, LoadedShow};
+        let mut ws = desk();
+        let mut score =
+            AutoShow::generate(&ws, SongAnalysis::preset(120., 30_000), Style::Techno).unwrap();
+        score.edit(&ws, Edit::Lock(0, true)).unwrap();
+        ws.auto_show = Some(score);
+        let key = edit_key(&ws).unwrap();
+        let mut shot = cue();
+        shot.opacity[1] = 0.;
+        assert!(ws.commit_auto_cue(&shot, Default::default()));
+        assert!(ws.auto_show.as_mut().unwrap().undo());
+        assert!(ws.auto_show.as_mut().unwrap().redo());
+        assert_eq!(ws.auto_layer_gain(1), 0.);
+        assert_eq!(edit_key(&ws).unwrap(), key);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff.voidshow");
+        save(&ws, &path, None).unwrap();
+        let old = ws.arena.project_generation;
+        LoadedShow::open(&path, None)
+            .unwrap()
+            .apply(&mut ws, true)
+            .unwrap();
+        assert_ne!(ws.arena.project_generation, old);
+        assert!(ws.running_slot(1).is_none());
+        assert!(!ws.auto_show.as_mut().unwrap().undo());
+        ws.trigger_clip_live(1, 12).unwrap();
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+    }
+
     #[test]
     fn auto_cues_commit_together_keep_manual_lanes_and_do_not_restart() {
         let mut ws = desk();

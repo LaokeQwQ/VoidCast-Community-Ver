@@ -631,6 +631,17 @@ pub(crate) fn local_reference(value: &str) -> bool {
     })
 }
 
+// Input is a validated, slash-normalized local reference. A Windows
+// drive on Unix (or a POSIX root on Windows) is only an offline identifier.
+// Never pass it to absolute(), join() or filesystem probes on this host.
+pub(crate) fn foreign_absolute_reference(reference: &str) -> bool {
+    if cfg!(windows) {
+        reference.starts_with('/')
+    } else {
+        reference.contains(':')
+    }
+}
+
 pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -756,12 +767,7 @@ impl Resolver {
 
     fn lookup(&self, reference: &str) -> Source {
         let source = Path::new(reference);
-        let foreign = if cfg!(windows) {
-            reference.starts_with('/')
-        } else {
-            reference.contains(':')
-        };
-        if !foreign {
+        if !foreign_absolute_reference(reference) {
             let p = self.base.join(source);
             if p.to_str().is_some()
                 && plain_path(&p)

@@ -25,8 +25,18 @@ for name in voidcast-network voidcast-transfer; do
 done
 # GPUI can compile its Metal shaders at runtime. This avoids a dependency
 # on Xcode's optional Metal command-line package on hosted build machines.
-cargo build --release --locked --no-default-features -p voidcast-studio --bin voidcast-studio \
-    --target-dir "$target" --features gpui-ui,gpui/runtime_shaders
+args=(--release --locked --no-default-features -p voidcast-studio --bin voidcast-studio
+      --target-dir "$target" --features gpui-ui,gpui/runtime_shaders)
+cargo build "${args[@]}"
+# Test the live workflow with the same CPU, features and optimisation as
+# the .app. No physical output, microphone or network permissions required.
+RUST_MIN_STACK=16777216 cargo test "${args[@]}" -- --test-threads=2 --color never \
+    autoshow:: gpui_app::auto_runtime:: workspace::column_check::auto_runtime:: \
+    auto_hidden_pad auto_mix_ auto_release_drops opacity_pickup_matches auto_seek_replays \
+    timecode:: dmx:: real_net_sync::artnet:: show_file::recovery:: gpui_app::recovery:: \
+    foreign_absolute_media mac_cloud_only_clips visible_projector_survives \
+    preflight_detects_partial losing_a_projector projector_loss_revokes \
+    perspective_split_ perspective_guides_ rehearse_show::tests::
 studio="$target/release/voidcast-studio"
 for file in "$studio" target/native/voidcast-network target/native/voidcast-transfer; do
     [[ "$(xcrun lipo -archs "$file")" == "$arch" ]] || {

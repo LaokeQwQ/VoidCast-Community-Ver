@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 mod art;
 mod ltc;
 mod mtc;
-pub(crate) use art::ArtInput;
+pub(crate) use art::{ArtInput, ArtSenders};
 pub(crate) use ltc::{LtcPort, PcmReader};
 pub(crate) use mtc::MidiReader;
 
@@ -306,6 +306,7 @@ impl Source {
 /// implicitly subscribe to an external transport or resume a stopped cue.
 #[derive(Default)]
 pub(crate) struct Follower {
+    art_sender: Option<std::net::IpAddr>,
     pub(crate) source: Source,
     delay_ms: i32,
     after: Option<Instant>,
@@ -314,6 +315,28 @@ pub(crate) struct Follower {
 }
 
 impl Follower {
+    pub(crate) fn art_sender(&self) -> Option<std::net::IpAddr> {
+        self.art_sender
+    }
+
+    pub(crate) fn choose_art_sender(&mut self, sender: Option<std::net::IpAddr>, now: Instant) {
+        if self.source == Source::ArtNet && self.art_sender != sender {
+            self.art_sender = sender;
+            self.select(Source::ArtNet, now);
+        }
+    }
+
+    pub(crate) fn art_sample(
+        &self,
+        automatic: Option<(std::net::IpAddr, Sample)>,
+        senders: &ArtSenders,
+    ) -> Option<Sample> {
+        match self.art_sender {
+            None => automatic.map(|(_, s)| s),
+            Some(ip) => senders.sample(ip),
+        }
+    }
+
     pub(crate) fn select(&mut self, source: Source, now: Instant) {
         if self.source != source {
             self.delay_ms = 0;

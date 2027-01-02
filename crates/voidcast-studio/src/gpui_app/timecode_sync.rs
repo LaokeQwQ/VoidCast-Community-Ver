@@ -15,10 +15,12 @@ impl VoidCastStudioView {
             Source::Local => None,
             Source::LtcLeft | Source::LtcRight => ltc,
             Source::Mtc => self.midi_host.timecode(),
-            Source::ArtNet => self
-                .net_sync
-                .as_ref()
-                .and_then(|_| self.net_snapshot.art_timecode.map(|(_, v)| v)),
+            Source::ArtNet => self.net_sync.as_ref().and_then(|_| {
+                self.timecode.art_sample(
+                    self.net_snapshot.art_timecode,
+                    &self.net_snapshot.art_senders,
+                )
+            }),
         };
         self.timecode.update(sample, Instant::now());
     }
@@ -105,6 +107,9 @@ impl VoidCastStudioView {
                 if self.net_sync.is_none() || !self.net_snapshot.ports.artnet_6454.is_listening() {
                     return self.tr(desk::TC_ART_OFF).into();
                 }
+                if self.timecode.art_sender().is_some() {
+                    return self.tr(desk::TC_ART_PINNED).into();
+                }
                 let hint = self.tr(desk::TC_ART_HINT);
                 if let Some((ip, _)) = self.net_snapshot.art_timecode {
                     format!("{hint}  ·  {ip}")
@@ -113,6 +118,51 @@ impl VoidCastStudioView {
                 }
             }
         }
+    }
+
+    fn art_sender_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let pin = self.timecode.art_sender();
+        let mut peers = self.net_snapshot.art_senders.recent(Instant::now());
+        if let Some(ip) = pin.filter(|ip| !peers.contains(ip)) {
+            peers.push(ip);
+        }
+        let mut choices = h_flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.))
+            .child(self.body_text(self.tr(desk::TC_ART_SOURCE)));
+        for target in std::iter::once(None).chain(peers.into_iter().map(Some)) {
+            let label = target
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| self.tr(desk::DMX_AUTO).to_owned());
+            choices = choices.child(
+                self.keycap(format!("tc-sender-{target:?}"), label, pin == target)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.can_edit_timecode()
+                            || view.timecode.source != Source::ArtNet
+                            || view.timecode.art_sender() != pin
+                            || target == pin
+                        {
+                            return;
+                        }
+                        let now = Instant::now();
+                        // Verify the IP itself, not the screen position of a
+                        // button: peers can change between painting and release.
+                        if target.is_some_and(|ip| {
+                            view.net_sync.is_none()
+                                || !view.net_snapshot.art_senders.recent(now).contains(&ip)
+                        }) {
+                            view.flash(view.tr(desk::TC_ART_GONE));
+                            cx.notify();
+                            return;
+                        }
+                        view.timecode.choose_art_sender(target, now);
+                        view.poll_timecode();
+                        cx.notify();
+                    })),
+            );
+        }
+        choices
     }
 
     pub(super) fn render_timecode_sync(&self, cx: &mut Context<Self>) -> Div {
@@ -175,6 +225,17 @@ impl VoidCastStudioView {
                     ),
             )
             .child(sources)
+            .when(
+                selected == Source::ArtNet
+                    && (self.timecode.art_sender().is_some()
+                        || (self.net_sync.is_some()
+                            && !self
+                                .net_snapshot
+                                .art_senders
+                                .recent(Instant::now())
+                                .is_empty())),
+                |panel| panel.child(self.art_sender_buttons(cx)),
+            )
             .child(
                 self.body_text(self.timecode_hint())
                     .w_full()

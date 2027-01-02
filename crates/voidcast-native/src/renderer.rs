@@ -755,8 +755,8 @@ impl OffscreenStageRenderer {
         self.upload_layer(layer_idx, width, height, TextureUpload::Borrowed(bgra))
     }
 
-    /// Upload an immutable, tightly packed file frame. The CPU fallback can
-    /// share its pixels. Recyclable live buffers must use the slice API.
+    /// Upload immutable, tightly packed BGRA from a file or an owned bridge reply.
+    /// The CPU fallback can share it. Recyclable buffers must use the slice API.
     pub fn try_upload_decoded_layer_texture(
         &mut self,
         layer_idx: usize,

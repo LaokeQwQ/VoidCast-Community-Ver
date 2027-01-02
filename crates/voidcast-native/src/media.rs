@@ -114,13 +114,51 @@ impl Drop for VideoStream {
     }
 }
 
+// A renderer may still own the previous frame when we start reading
+// the next one. Give that allocation one more turn, never a queue or a
+// wait. Only exclusive, tightly packed storage may be overwritten.
+fn take_pipe_pixels(
+    deferred: &mut Option<Arc<Vec<u8>>>,
+    retired: Option<Arc<Vec<u8>>>,
+    bytes: usize,
+) -> Vec<u8> {
+    let tight = |p: &Arc<Vec<u8>>| p.len() == bytes && p.capacity() == bytes;
+    let previous = deferred.take();
+    if let Some(frame) = retired.filter(tight) {
+        match Arc::try_unwrap(frame) {
+            Ok(pixels) => return pixels,
+            Err(busy) if bytes <= 1920 * 1080 * 4 => *deferred = Some(busy),
+            Err(_) => {}
+        }
+    }
+    previous
+        .filter(tight)
+        .and_then(Arc::into_inner)
+        .unwrap_or_else(|| vec![0; bytes])
+}
+
 impl VideoStream {
     fn start(
         poster: bool,
         cancel: &AtomicBool,
-        mut child: Option<Running>,
+        child: Option<Running>,
         thumbnail: Option<Arc<Vec<u8>>>,
         mut next: impl FnMut() -> Result<Option<(Frame, f32)>, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_with_retired(poster, cancel, child, thumbnail, move |old| {
+            drop(old);
+            next()
+        })
+    }
+
+    fn start_with_retired(
+        poster: bool,
+        cancel: &AtomicBool,
+        mut child: Option<Running>,
+        thumbnail: Option<Arc<Vec<u8>>>,
+        mut next: impl FnMut(Option<Arc<Vec<u8>>>) -> Result<Option<(Frame, f32)>, String>
+        + Send
+        + 'static,
     ) -> Result<Self, String> {
         let shared = Arc::new(DecodeState::default());
         shared.speed.store(1f32.to_bits(), Ordering::Relaxed);
@@ -135,9 +173,10 @@ impl VideoStream {
             .spawn(move || {
                 let mut deadline = Instant::now();
                 let mut seq = 0;
+                let mut retired = None;
                 while !state.stop.load(Ordering::Acquire) {
                     *state.reading.lock().unwrap() = Some(Instant::now());
-                    let decoded = next();
+                    let decoded = next(retired.take());
                     *state.reading.lock().unwrap() = None;
                     let ((width, height, bgra), period) = match decoded {
                         Ok(Some(frame)) => frame,
@@ -193,12 +232,15 @@ impl VideoStream {
                         }
                     }
                     seq += 1;
-                    *state.latest.lock().unwrap() = Some(LatestVideoFrame {
+                    // Move the displaced handle out of the mailbox. Reclaim or
+                    // drop it outside the lock; never borrow the visible frame.
+                    let old = state.latest.lock().unwrap().replace(LatestVideoFrame {
                         width,
                         height,
                         bgra: Arc::clone(&bgra),
                         frame_index: seq,
                     });
+                    retired = old.map(|frame| frame.bgra);
                     if seq == 1 {
                         if ready.send(Ok((width, height, bgra))).is_err() || poster {
                             return;
@@ -1174,21 +1216,47 @@ impl LocalMediaPlayer {
             .filter(|(w, h, _)| !poster && initial.is_none() && cue.start_norm == 0.
                 && (*w, *h) == (width, height))
             .map(|(_, _, pixels)| pixels.clone());
-        let mut stream = VideoStream::start(poster || tail_only, cancel, Some(proc), thumbnail, move || {
-            if limit.is_some_and(|count| decoded >= count) {
-                return Ok(cache.as_mut().and_then(LoopCache::next));
-            }
-            if let Some(frame) = initial.take() {
-                return Ok(Some((frame, period)));
-            }
-            let mut buf = vec![0u8; frame_bytes];
-            let mut have_frame = false;
-            loop {
-                let n = stdout
-                    .read(&mut buf)
-                    .map_err(|e| format!("cannot read FFmpeg frame: {e}"))?;
-                if n == 0 {
-                    if tail_only && have_frame {
+        let mut deferred = None;
+        let mut stream = VideoStream::start_with_retired(
+            poster || tail_only,
+            cancel,
+            Some(proc),
+            thumbnail,
+            move |retired| {
+                // Never retain a poster, a one-shot, or a segment-cache frame.
+                let retired = retired.filter(|_| full_loop);
+                if limit.is_some_and(|count| decoded >= count) {
+                    return Ok(cache.as_mut().and_then(LoopCache::next));
+                }
+                if let Some(frame) = initial.take() {
+                    return Ok(Some((frame, period)));
+                }
+                let mut buf = take_pipe_pixels(&mut deferred, retired, frame_bytes);
+                let mut have_frame = false;
+                loop {
+                    let n = stdout
+                        .read(&mut buf)
+                        .map_err(|e| format!("cannot read FFmpeg frame: {e}"))?;
+                    if n == 0 {
+                        if tail_only && have_frame {
+                            break;
+                        }
+                        if let Some(count) = limit {
+                            // Container durations may be rounded by one presentation frame.
+                            if decoded != 0 && decoded + 1 == count {
+                                decoded = count;
+                                return Ok(cache.as_mut().and_then(LoopCache::next));
+                            }
+                        }
+                        if (cue.one_shot || restart) && !poster {
+                            return Ok(None);
+                        }
+                        return Err("ffmpeg stopped decoding frames".into());
+                    }
+                    stdout
+                        .read_exact(&mut buf[n..])
+                        .map_err(|e| format!("ffmpeg stopped decoding frames ({e})"))?;
+                    if !tail_only {
                         break;
                     }
                     if let Some(count) = limit {
@@ -3082,6 +3150,57 @@ mod tests {
         assert_eq!(&frame[16..20], &[255, 0, 0, 255]);
         payload.pop();
         assert!(decode_hap_frame(&make_hap_section(0xcb, &payload), 8, 4).is_err());
+    }
+
+    #[test]
+    fn pipe_pixels_wait_one_turn_for_renderer_without_touching_held_frames() {
+        let mut deferred = None;
+        let shown = Arc::new(vec![7; 8]);
+        let old = shown.as_ptr();
+        let weak = Arc::downgrade(&shown);
+        let mut next = take_pipe_pixels(&mut deferred, Some(shown.clone()), 8);
+        next.fill(11);
+        assert_eq!(shown.as_slice(), &[7; 8]);
+        assert_eq!(Arc::strong_count(&shown), 2);
+        drop(shown);
+
+        let visible = Arc::new(next);
+        let mut reused = take_pipe_pixels(&mut deferred, Some(visible.clone()), 8);
+        assert_eq!(reused.as_ptr(), old);
+        assert!(weak.upgrade().is_none());
+        reused.fill(19);
+        assert_eq!(visible.as_slice(), &[11; 8]);
+
+        // A free immediately retired frame needs no third allocation.
+        let ptr = reused.as_ptr();
+        let direct = take_pipe_pixels(&mut deferred, Some(Arc::new(reused)), 8);
+        assert_eq!(direct.as_ptr(), ptr);
+        assert!(deferred.is_none());
+        assert_eq!(Arc::strong_count(&visible), 1);
+    }
+
+    #[test]
+    fn pipe_pixels_evict_slow_readers_and_reject_mismatched_storage() {
+        let mut deferred = None;
+        let first = Arc::new(vec![5; 8]);
+        let second = Arc::new(vec![6; 8]);
+        drop(take_pipe_pixels(&mut deferred, Some(first.clone()), 8));
+        let mut third = take_pipe_pixels(&mut deferred, Some(second.clone()), 8);
+        third.fill(99);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(first.as_slice(), &[5; 8]);
+        assert_eq!(second.as_slice(), &[6; 8]);
+        assert_eq!(
+            take_pipe_pixels(&mut deferred, Some(Arc::new(vec![1; 4])), 8),
+            vec![0; 8]
+        );
+        assert!(deferred.is_none());
+        let mut oversized = Vec::with_capacity(32);
+        oversized.resize(8, 7);
+        assert_eq!(
+            take_pipe_pixels(&mut deferred, Some(Arc::new(oversized)), 8),
+            vec![0; 8]
+        );
     }
 
     #[test]

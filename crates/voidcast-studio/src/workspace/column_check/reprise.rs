@@ -164,7 +164,7 @@ impl StudioWorkspace {
                 continue;
             }
             changed = true;
-            after.columns[i] = target;
+            after.project_pad(i, target, 1.);
             plan[i] = pad.map_or(SceneLane::Eject, |p| SceneLane::Launch(p.id));
         }
         if !changed {

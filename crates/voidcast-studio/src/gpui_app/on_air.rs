@@ -614,7 +614,11 @@ fn inspect_plain_file(path: &Path) -> FileState {
             match crate::resolume::ancestor_metadata(&current) {
                 Ok(m) if crate::resolume::is_link(&m) => return FileState::Unknown,
                 #[cfg(target_os = "macos")]
-                Ok(m) if std::os::macos::fs::MetadataExt::st_flags(&m) & 0x4000_0000 != 0 => {
+                Ok(m)
+                    if crate::smart_assist::portable::mac_dataless(
+                        std::os::macos::fs::MetadataExt::st_flags(&m),
+                    ) =>
+                {
                     return FileState::Unknown;
                 }
                 Ok(m) => {

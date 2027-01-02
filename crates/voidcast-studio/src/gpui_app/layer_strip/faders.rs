@@ -191,15 +191,11 @@ impl VoidCastStudioView {
         } else {
             self.midi_badge_for(MidiTarget::LayerOpacity(layer))
         };
-        let norm = if monitor {
-            self.workspace.arena.layer_strips[layer].audio_level
+        let (norm, held) = if monitor {
+            (self.workspace.arena.layer_strips[layer].audio_level, false)
         } else {
             self.workspace
-                .clip_matrix
-                .layer_opacity
-                .get(layer)
-                .copied()
-                .unwrap_or(1.)
+                .layer_fader_readout(layer as u16, self.gpu.live_input_layer())
         };
         let norm = if norm.is_finite() {
             norm.clamp(0., 1.)
@@ -222,6 +218,10 @@ impl VoidCastStudioView {
             self.tr(crate::msg::mixer::DRAG_SHIFT_FINE_CONTROL_RIGHT_CLICK)
         };
         let mut hint = format!("{name} · {value}\n{help}");
+        if held {
+            hint.push('\n');
+            hint.push_str(self.tr(crate::msg::mixer::AUTO_GAIN_HINT));
+        }
         if monitor {
             let status = self.media_monitor_status(layer);
             if !status.is_empty() {
@@ -279,7 +279,7 @@ impl VoidCastStudioView {
                 norm,
                 value_text: Some(value.into()),
                 height_px: 17.,
-                fill_color: fader_ink(color, self.theme.mode),
+                fill_color: fader_ink(if held { p.arena_amber() } else { color }, self.theme.mode),
                 danger_mode: false,
                 midi_badge: badge,
                 midi_armed: armed,
@@ -300,7 +300,9 @@ impl VoidCastStudioView {
             .items_center()
             .gap(px(3.))
             .child(kind.glyph(
-                if monitor && norm == 0. {
+                if held {
+                    p.arena_amber_text()
+                } else if monitor && norm == 0. {
                     p.arena_muted()
                 } else {
                     p.arena_text()

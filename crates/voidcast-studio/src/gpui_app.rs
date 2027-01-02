@@ -776,11 +776,15 @@ fn apply_midi_fader(ws: &mut StudioWorkspace, target: MidiTarget, value: f32, re
         MidiTarget::MasterOpacity => &mut ws.arena.master_opacity,
         MidiTarget::Crossfader => &mut ws.arena.crossfader,
         MidiTarget::LayerOpacity(l)
-            if track_index_for_layer(l).is_some() && ws.track_role(l as u16) != Some(TrackRole::Audio) => {
-            let Some(opacity) = ws.clip_matrix.layer_opacity.get_mut(l) else {
+            if track_index_for_layer(l).is_some()
+                && ws.track_role(l as u16) != Some(TrackRole::Audio) =>
+        {
+            let Some(&current) = ws.clip_matrix.layer_opacity.get(l) else {
                 return;
             };
-            opacity
+            let next = if relative { current + value } else { value };
+            let _ = ws.clip_matrix.set_layer_opacity(l as u16, next);
+            return;
         }
         MidiTarget::DashboardKnob(k) => {
             let Some(knob) = ws.arena.knobs.get_mut(k) else {

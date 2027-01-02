@@ -614,7 +614,19 @@ impl View<'_> {
         let active = visible && (shader.is_some() || media || self.live == Some(model));
         let mut layer_zoom = (strip.scale * zoom + scale).clamp(0.25, 3.);
         let mut glow = 0.;
-        let opacity = (base * (1. + opacity)).clamp(0., 1.) * clip.opacity;
+        // Preview a replacement as it would look after TAKE. Retained
+        // siblings keep their existing mix on both buses and during review.
+        let gain = if self.live == Some(model)
+            || self.cue.is_some_and(|(l, _)| l == model)
+            || self
+                .review
+                .is_some_and(|review| review.launched[index].is_some())
+        {
+            1.
+        } else {
+            self.ws.auto_layer_gain(model)
+        };
+        let opacity = (base * (1. + opacity)).clamp(0., 1.) * clip.opacity * gain;
         if let Some((link, strength)) = self.reaction.filter(|(r, _)| {
             r.layer == model && active && !strip.bypassed && opacity > 0. && r.amount.is_finite()
         }) {

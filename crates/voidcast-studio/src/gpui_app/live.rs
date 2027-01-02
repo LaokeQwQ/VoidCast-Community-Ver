@@ -127,7 +127,7 @@ fn next_lyric(ws: &StudioWorkspace, live_input: Option<u16>, english: bool) -> O
             if strip.bypassed
                 || !ws.solo_allows(layer)
                 || !ws.slot_role_compatible(layer, slot.column)
-                || *ws.clip_matrix.layer_opacity.get(i)? <= 0.
+                || ws.layer_fader_readout(layer, live_input).0 <= 0.
                 || (strip.bus == CrossfaderBus::A && arena.crossfader >= 1.)
                 || (strip.bus == CrossfaderBus::B && arena.crossfader <= 0.)
                 || (live_input == Some(layer)
@@ -316,7 +316,9 @@ impl VoidCastStudioView {
         let p = self.theme.palette;
         let strip = &self.workspace.arena.layer_strips[index];
         let model = index as u16;
-        let percent = self.workspace.clip_matrix.layer_opacity[index].clamp(0., 1.);
+        let (percent, held) = self
+            .workspace
+            .layer_fader_readout(model, self.gpu.live_input_layer());
         let route = match strip.bus {
             CrossfaderBus::A => "A",
             CrossfaderBus::B => "B",
@@ -360,7 +362,7 @@ impl VoidCastStudioView {
                 norm: percent,
                 value_text: Some(format!("{:.0}%", percent * 100.).into()),
                 height_px: TOUCH,
-                fill_color: color,
+                fill_color: if held { p.arena_amber() } else { color },
                 danger_mode: false,
                 midi_badge: None,
                 midi_armed: false,

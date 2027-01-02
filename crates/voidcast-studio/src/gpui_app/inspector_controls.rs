@@ -87,13 +87,17 @@ impl VoidCastStudioView {
         let p = self.theme.palette;
         let a = &self.workspace.arena;
         let project = a.project_generation;
+        let mut held = false;
         let (drag_id, norm) = match f {
             Mix::Master => (ParamDragId::MasterOpacity, a.master_opacity),
             Mix::Crossfade => (ParamDragId::Crossfader, a.crossfader),
-            Mix::Opacity(l, _) => (
-                ParamDragId::LayerOpacity(l.into()),
-                self.workspace.clip_matrix.layer_opacity[usize::from(l)],
-            ),
+            Mix::Opacity(l, _) => {
+                let (value, automated) = self
+                    .workspace
+                    .layer_fader_readout(l, self.gpu.live_input_layer());
+                held = automated;
+                (ParamDragId::LayerOpacity(l.into()), value)
+            }
             Mix::Take(l, _) => (
                 ParamDragId::LayerAutoTrans(l.into()),
                 a.layer_strips[usize::from(l)].auto_transition_sec / 3.,
@@ -117,6 +121,7 @@ impl VoidCastStudioView {
         let hint = self.tr(match f {
             Mix::Take(..) => copy::INS_TAKE_HINT,
             Mix::Crossfade => copy::INS_CROSS_HINT,
+            _ if held => crate::msg::mixer::AUTO_GAIN_HINT,
             _ => copy::INS_OPACITY_HINT,
         });
         compact_inline_fader(
@@ -126,7 +131,11 @@ impl VoidCastStudioView {
                 norm,
                 value_text: Some(text.into()),
                 height_px: 25.,
-                fill_color: p.arena_teal(),
+                fill_color: if held {
+                    p.arena_amber()
+                } else {
+                    p.arena_teal()
+                },
                 danger_mode: matches!(f, Mix::Master) && norm < 0.01,
                 midi_badge,
                 midi_armed,

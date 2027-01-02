@@ -392,3 +392,91 @@ fn ltc_pulldown_keeps_full_numbering_without_long_set_drift() {
         assert!(Rate::from_id(id).is_none());
     }
 }
+
+#[test]
+fn art_sender_pin_never_substitutes_a_second_clock_and_requires_fresh_lock() {
+    let start = Instant::now();
+    let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let mut input = ArtInput::default();
+    let mut follow = Follower::default();
+    follow.select(Source::ArtNet, start);
+    follow.set_delay_ms(75);
+    let packet = |ff, hh| {
+        let mut bytes = *b"Art-Net\0\0\x97\0\x0e\0\0\x00\x00\x00\x00\x01";
+        bytes[14] = ff;
+        bytes[17] = hh;
+        bytes
+    };
+    for n in 0..=3u8 {
+        let t = start + ms(u64::from(n) * 40);
+        input.receive(&packet(n, 1), a, t);
+        input.receive(&packet(n, 2), b, t);
+    }
+    let t = start + ms(121);
+    assert_eq!(input.snapshot().unwrap().0, a);
+    assert_eq!(input.senders().recent(t), vec![a, b]);
+    follow.choose_art_sender(Some(b), t);
+    let refresh = |clock: &mut Follower, input: &ArtInput, at| {
+        let sample = clock.art_sample(input.snapshot(), &input.senders());
+        clock.update(sample, at);
+    };
+    refresh(&mut follow, &input, t);
+    assert_eq!(follow.status(t), Status::Waiting);
+    for n in 4..=6u8 {
+        let at = start + ms(u64::from(n) * 40);
+        input.receive(&packet(n, 2), b, at);
+        refresh(&mut follow, &input, at);
+        assert_eq!(follow.position(at).is_some(), n == 6);
+    }
+    let old = follow.position(start + ms(241)).unwrap();
+    assert_eq!(old.0, 7_200_240);
+    assert_eq!(follow.delay_ms(), 75);
+    for n in 4..=13u8 {
+        let at = start + ms(260 + u64::from(n - 4) * 40);
+        input.receive(&packet(n, 1), a, at);
+        refresh(&mut follow, &input, at);
+    }
+    let later = start + ms(621);
+    assert_eq!(input.snapshot().unwrap().1.state, Status::Locked);
+    assert_eq!(follow.status(later), Status::Lost);
+    assert_eq!(follow.position(later), None);
+    assert_eq!(follow.art_sender(), Some(b));
+    // Rebinding an interface must not quietly accept a different sender.
+    refresh(&mut follow, &ArtInput::default(), later);
+    assert_eq!(follow.art_sender(), Some(b));
+    follow.choose_art_sender(None, later);
+    refresh(&mut follow, &input, later);
+    assert_eq!(follow.position(later), None);
+    for n in 14..=16u8 {
+        let at = start + ms(660 + u64::from(n - 14) * 40);
+        input.receive(&packet(n, 1), a, at);
+        refresh(&mut follow, &input, at);
+    }
+    let new = follow.position(start + ms(741)).unwrap();
+    assert_ne!(new.1, old.1);
+    assert_eq!(new.0, 3_600_640);
+    assert!(input.senders().recent(start + ms(2900)).is_empty());
+}
+
+#[test]
+fn art_sender_table_is_bounded_and_never_evicts_a_fresh_source() {
+    let start = Instant::now();
+    let mut input = ArtInput::default();
+    let ip = |i| IpAddr::V4(Ipv4Addr::new(127, 0, 0, i));
+    let mut bytes = *b"Art-Net\0\0\x97\0\x0e\0\0\x00\x00\x00\x00\x01";
+    for i in 1..=40 {
+        input.receive(&bytes, ip(i), start);
+    }
+    let table = input.senders();
+    assert_eq!(table.recent(start).len(), 8);
+    assert!(table.sample(ip(1)).is_some());
+    assert!(table.sample(ip(40)).is_none());
+    let later = start + ms(300);
+    input.receive(&bytes, ip(40), later);
+    assert!(input.senders().sample(ip(40)).is_some());
+    bytes[14] = 25;
+    input.receive(&bytes, ip(40), later + ms(40));
+    assert_eq!(input.senders().sample(ip(40)).unwrap().state, Status::Jump);
+    assert_ne!(input.senders().sample(ip(2)).unwrap().state, Status::Jump);
+}

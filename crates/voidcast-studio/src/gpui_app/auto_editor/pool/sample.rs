@@ -81,6 +81,11 @@ fn local_entry(meta: &fs::Metadata) -> bool {
             return false;
         }
     }
+    #[cfg(target_os = "macos")]
+    if crate::smart_assist::portable::mac_dataless(std::os::macos::fs::MetadataExt::st_flags(meta))
+    {
+        return false;
+    }
     true
 }
 

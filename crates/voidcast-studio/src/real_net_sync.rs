@@ -207,6 +207,8 @@ pub struct LiveNetSyncSnapshot {
     pub artnet_dmx: [u8; 512],
     #[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
     pub(crate) art_timecode: Option<(IpAddr, crate::timecode::Sample)>,
+    #[cfg_attr(not(any(feature = "gpui-ui", test)), allow(dead_code))]
+    pub(crate) art_senders: crate::timecode::ArtSenders,
     dmx_listener: u64,
     dmx_overrun: bool,
     pub commands: Vec<NetSyncCommand>,
@@ -236,6 +238,7 @@ impl LiveNetSyncSnapshot {
             artnet_packets: 0,
             dmx_events: 0,
             art_timecode: None,
+            art_senders: Default::default(),
             ports: BoundPortsStatus {
                 prolink_50000: offline(),
                 prolink_50001: offline(),
@@ -436,7 +439,9 @@ impl LiveNetSyncSnapshot {
                         });
                     if valid {
                         speed_target = stage_layer(layer).map(|l| (l, col as u16));
-                        if let Some(r) = &mut route { r.columns[layer] = Some(col as u16); }
+                        if let Some(r) = &mut route {
+                            r.project_pad(layer, Some(col as u16), 1.);
+                        }
                     }
                     valid
                 }
@@ -454,7 +459,9 @@ impl LiveNetSyncSnapshot {
                     let valid = value.is_finite() && stage_layer(layer)
                         .is_some_and(|model| usize::from(model) < ws.clip_matrix.layer_opacity.len());
                     if valid {
-                        if let Some(r) = &mut route { r.opacity[layer] = value.clamp(0., 1.); }
+                        if let Some(r) = &mut route {
+                            r.project_fader(layer, value);
+                        }
                     }
                     valid
                 }
@@ -1443,6 +1450,7 @@ impl RealNetSyncHub {
             artnet_channels_len: guard.artnet_channels_len,
             artnet_dmx: guard.artnet_dmx,
             art_timecode: guard.art_timecode.snapshot(),
+            art_senders: guard.art_timecode.senders(),
             dmx_listener: guard.dmx_listener,
             dmx_overrun: take_commands && std::mem::take(&mut guard.dmx_overrun),
             commands,

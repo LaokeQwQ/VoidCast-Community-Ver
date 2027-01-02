@@ -4007,7 +4007,11 @@
     "desk.POOL_LOCKED": "Stop outputs, live video input and transitions before selecting a folder.",
     "desk.POOL_BUSY": "The sampler is busy or unavailable. Try again shortly.",
     "desk.POOL_TIMEOUT": "Sampling timed out. Choose a smaller local folder.",
-    "desk.POOL_EMPTY": "No usable visuals. Songs, common album covers and unreadable files were skipped."
+    "desk.POOL_EMPTY": "No usable visuals. Songs, common album covers and unreadable files were skipped.",
+    "mixer.AUTO_GAIN_HINT": "This value includes the AutoShow mix. Drag to take over just this layer.",
+    "desk.TC_ART_SOURCE": "Timecode sender",
+    "desk.TC_ART_PINNED": "Only this sender can drive timecode, even after signal loss.",
+    "desk.TC_ART_GONE": "No timecode from that device. The sender has not changed."
   },
   "format": {
     "audio.SKIPPED_DUPLICATES_UNSUPPORTED_FILES_OVER_FILE": "Skipped {skipped}: duplicates, unsupported files or over the {LIMIT}-file limit.",

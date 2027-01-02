@@ -399,6 +399,16 @@ impl ClipSlot {
     }
 }
 
+// The static mix survives a handoff; the song clock, FX and fades do not.
+// Owned by the running pad, not its decoder: replacing media in that same
+// live cell must not unmask it. Not part of ClipTransport or show snapshots.
+#[derive(Clone, Copy, Debug)]
+struct HeldOpacity {
+    project: u64,
+    slot: u32,
+    gain: f32,
+}
+
 /// Virtualized Clip Matrix backing 500+ slots without instantiating off-screen UI elements.
 #[derive(Debug, Clone)]
 pub struct ClipMatrixModel {
@@ -407,6 +417,7 @@ pub struct ClipMatrixModel {
     pub slots: Vec<ClipSlot>,
     pub active_slot_per_layer: Vec<Option<u32>>,
     pub layer_opacity: Vec<f32>,
+    held_opacity: [Option<HeldOpacity>; STAGE_LAYERS.len()],
 }
 
 impl ClipMatrixModel {
@@ -448,6 +459,7 @@ impl ClipMatrixModel {
             slots,
             active_slot_per_layer: vec![None; usize::from(layers)],
             layer_opacity: vec![1.0; usize::from(layers)],
+            held_opacity: [None; STAGE_LAYERS.len()],
         }
     }
 
@@ -516,6 +528,7 @@ impl ClipMatrixModel {
         if !self.valid_track_slot(layer, column) {
             return Err(StudioError::OutOfBounds("clip_slot"));
         }
+        self.release_auto_gain(layer);
         let idx = usize::from(layer) * usize::from(self.columns) + usize::from(column);
         if let Some(prev_id) = self.active_slot_per_layer[usize::from(layer)] {
             if let Some(prev) = self.slots.get_mut(prev_id as usize).filter(|s| {
@@ -531,6 +544,12 @@ impl ClipMatrixModel {
         Ok(id)
     }
 
+    fn release_auto_gain(&mut self, layer: u16) {
+        if let Some(i) = track_index_for_layer(usize::from(layer)) {
+            self.held_opacity[i] = None;
+        }
+    }
+
     /// Sets layer master opacity clamped to `[0.0, 1.0]` (permitted in On-Air).
     pub fn set_layer_opacity(&mut self, layer: u16, opacity: f32) -> Result<(), StudioError> {
         let entry = self
@@ -538,6 +557,7 @@ impl ClipMatrixModel {
             .get_mut(usize::from(layer))
             .ok_or(StudioError::OutOfBounds("layer"))?;
         *entry = opacity.clamp(0.0, 1.0);
+        self.release_auto_gain(layer);
         Ok(())
     }
 }
@@ -2486,6 +2506,64 @@ impl StudioWorkspace {
         }
     }
 
+    pub(crate) fn auto_layer_gain(&self, layer: u16) -> f32 {
+        track_index_for_layer(usize::from(layer))
+            .and_then(|i| self.clip_matrix.held_opacity[i])
+            .filter(|hold| {
+                hold.project == self.arena.project_generation
+                    && self.running_slot(layer).is_some_and(|s| s.id == hold.slot)
+            })
+            .map_or(1., |hold| hold.gain)
+    }
+
+    /// Value under the operator's hand, before clip opacity and modulation.
+    /// A replacement input uses only the strip, never a hidden pad's mix.
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn layer_fader_readout(&self, layer: u16, input: Option<u16>) -> (f32, bool) {
+        let base = self
+            .clip_matrix
+            .layer_opacity
+            .get(usize::from(layer))
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.)
+            .clamp(0., 1.);
+        let gain = if input == Some(layer) {
+            1.
+        } else {
+            self.auto_layer_gain(layer)
+        };
+        (base * gain, gain < 1.)
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    fn hold_auto_gain(&mut self, index: usize, gain: f32) {
+        let layer = STAGE_LAYERS[index];
+        let hold = self
+            .running_slot(layer)
+            .filter(|_| gain < 1.)
+            .map(|s| HeldOpacity {
+                project: self.arena.project_generation,
+                slot: s.id,
+                gain,
+            });
+        self.clip_matrix.held_opacity[index] = hold;
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn set_manual_clip_opacity(&mut self, opacity: f32) {
+        let Some((layer, col)) = self.arena.selected_clip else {
+            return;
+        };
+        if !opacity.is_finite() {
+            return;
+        }
+        self.arena.clip_opacity = opacity.clamp(0., 1.);
+        if self.running_slot(layer).is_some_and(|s| s.column == col) {
+            self.clip_matrix.release_auto_gain(layer);
+        }
+    }
+
     pub(crate) fn clip_transport(&self, key: (u16, u16)) -> Option<ClipTransport> {
         let slot = self.clip_matrix.slot(key.0, key.1)?;
         if slot.manual_only() { return None; }
@@ -2873,6 +2951,7 @@ impl StudioWorkspace {
             let l = usize::from(layer);
             if self.clip_matrix.active_slot_per_layer.get(l).copied().flatten() == Some(slot_id) {
                 self.clip_matrix.active_slot_per_layer[l] = None;
+                self.clip_matrix.release_auto_gain(layer);
             }
         }
         Ok(())
@@ -2979,6 +3058,7 @@ impl StudioWorkspace {
 
     /// Ejects the active clip on a single layer (`[X]` button).
     pub fn eject_arena_layer(&mut self, layer: u16) {
+        self.clip_matrix.release_auto_gain(layer);
         if self.arena.take_target.is_some_and(|(l, _)| l == layer) {
             self.cancel_take();
         }

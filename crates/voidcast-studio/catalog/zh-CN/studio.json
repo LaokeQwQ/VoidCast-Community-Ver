@@ -4007,7 +4007,11 @@
     "desk.POOL_LOCKED": "请先停止输出、实时画面输入与转场，再选择素材目录。",
     "desk.POOL_BUSY": "取样器暂不可用，请稍后重试。",
     "desk.POOL_TIMEOUT": "取样超时，请换用较小的本地目录。",
-    "desk.POOL_EMPTY": "没有可用画面。已跳过歌曲、常见专辑封面和无法取样的文件。"
+    "desk.POOL_EMPTY": "没有可用画面。已跳过歌曲、常见专辑封面和无法取样的文件。",
+    "mixer.AUTO_GAIN_HINT": "当前值包含 AutoShow 的混合比例。拖动只接管这一层。",
+    "desk.TC_ART_SOURCE": "时间码来源",
+    "desk.TC_ART_PINNED": "只跟随选中的设备。断码后不会改跟其他来源。",
+    "desk.TC_ART_GONE": "没收到这台设备的时间码，保留原来源。"
   },
   "format": {
     "audio.SKIPPED_DUPLICATES_UNSUPPORTED_FILES_OVER_FILE": "跳过 {skipped} 项：文件重复、不支持或超过 {LIMIT} 项。",

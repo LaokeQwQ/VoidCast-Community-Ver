@@ -13,9 +13,9 @@ thread_local! {
 }
 
 impl<'a> TextureUpload<'a> {
-    /// Only an immutable decoder allocation already bound on this bus qualifies.
+    /// Only an immutable owned allocation already bound on this bus qualifies.
     /// The retained strong reference prevents ABA reuse. Equal filenames, equal
-    /// bytes, live captures, and the same bytes reshaped to a new grid do not.
+    /// bytes, borrowed captures, and the same bytes reshaped to a new grid do not.
     pub(super) fn resident(&self, slot: &Option<LayerPixels>, width: u32, height: u32) -> bool {
         matches!((self, slot),
             (Self::Decoded(frame), Some((w, h, old)))

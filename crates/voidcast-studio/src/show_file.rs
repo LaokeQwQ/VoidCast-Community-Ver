@@ -283,6 +283,10 @@ fn save_path(base: &Path, raw: &str) -> Result<String, String> {
     if !media_reference(raw) {
         return Err("Use a supported local media file".into());
     }
+    let normal = raw.replace('\\', "/");
+    if crate::resolume::foreign_absolute_reference(&normal) {
+        return Ok(normal);
+    }
     let path = std::path::absolute(raw).map_err(|e| e.to_string())?;
     if !plain_path(&path) {
         return Err("Move media out of linked folders before saving".into());
@@ -2073,6 +2077,43 @@ mod tests {
             let mut invalid = valid.clone();
             invalid.as_object_mut().unwrap().remove(field);
             rejects(&invalid);
+        }
+    }
+
+    #[test]
+    fn foreign_absolute_media_stays_offline_after_save_and_recovery() {
+        let dir = tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            "/Volumes/Guest/现场.mov"
+        } else {
+            "D:/Guest/现场.mov"
+        };
+        let path = dir.path().join("imported.voidshow");
+        let saved = save(&sample(Path::new(foreign)), &path, None).unwrap();
+        let check = |show: &LoadedShow| {
+            let (_, _, raw, source) = show.files().next().unwrap();
+            assert_eq!(raw, foreign);
+            assert!(matches!(source, Source::Missing));
+        };
+        check(&saved);
+        let mut desk = StudioWorkspace::new();
+        saved.apply(&mut desk, true).unwrap();
+        let slot = desk.clip_matrix.slot(3, 15).unwrap();
+        assert!(slot.media_path.is_none());
+        assert_eq!(slot.offline_path.as_deref(), Some(foreign));
+        check(&save(&desk, &dir.path().join("copy.voidshow"), None).unwrap());
+        #[cfg(feature = "gpui-ui")]
+        {
+            let data = edit_key(&desk).unwrap().recovery_bytes().unwrap();
+            check(&LoadedShow::from_recovery(dir.path(), data).unwrap());
+        }
+        // URL, share, and drive-relative inputs must not become offline aliases.
+        for bad in [
+            "https://invalid.example/a.mov",
+            "//server/x.mov",
+            "D:clip.mov",
+        ] {
+            assert!(save_path(dir.path(), bad).is_err());
         }
     }
 

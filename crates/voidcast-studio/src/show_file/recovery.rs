@@ -1,6 +1,6 @@
-//! Autosaves have no parent show. Keep the exact show schema but use local
-//! absolute paths, so moving either the source show or the recovery directory
-//! cannot redirect relative media references.
+//! Autosaves have no parent show. Store local media as absolute paths and
+//! preserve foreign roots as offline identifiers. Moving the recovery
+//! directory must not redirect either kind of reference.
 use super::*;
 
 impl EditKey {
@@ -8,6 +8,10 @@ impl EditKey {
     pub(crate) fn recovery_bytes(&self) -> Result<Vec<u8>, String> {
         let mut show = self.0.clone();
         for file in show.clips.iter_mut().filter_map(|clip| clip.file.as_mut()) {
+            // edit_key normalizes separators and validates the entire snapshot.
+            if crate::resolume::foreign_absolute_reference(file) {
+                continue;
+            }
             let absolute = std::path::absolute(&*file).map_err(|e| e.to_string())?;
             if !plain_path(&absolute) {
                 return Err("Linked media cannot be autosaved".into());
@@ -29,7 +33,9 @@ impl LoadedShow {
             .clips
             .iter()
             .filter_map(|pad| pad.file.as_deref())
-            .any(|file| !Path::new(file).is_absolute())
+            .any(|file| {
+                !Path::new(file).is_absolute() && !crate::resolume::foreign_absolute_reference(file)
+            })
         {
             return Err("Unexpected relative media path".into());
         }
@@ -47,6 +53,28 @@ impl LoadedShow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_still_rejects_project_relative_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("local.mov");
+        fs::write(&file, b"local").unwrap();
+        let mut desk = StudioWorkspace::new();
+        desk.assign_slot_media(
+            3,
+            15,
+            file.to_str().unwrap().into(),
+            "Local".into(),
+            "MOV".into(),
+            (64, 64),
+        )
+        .unwrap();
+        let show = save(&desk, &dir.path().join("set.voidshow"), None).unwrap();
+        let (_, _, raw, source) = show.files().next().unwrap();
+        assert_eq!(raw, "local.mov");
+        assert_eq!(source.path(), Some(file.as_path()));
+        assert!(LoadedShow::inspect_recovery(&show.bytes).is_err());
+    }
 
     #[test]
     fn recovery_reuses_show_validation_and_never_ejects_a_live_show() {

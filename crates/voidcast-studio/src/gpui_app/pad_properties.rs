@@ -371,7 +371,10 @@ impl VoidCastStudioView {
             return None;
         }
         let idx = usize::from(layer);
-        let value = *self.workspace.clip_matrix.layer_opacity.get(idx)?;
+        self.workspace.clip_matrix.layer_opacity.get(idx)?;
+        let (value, held) = self
+            .workspace
+            .layer_fader_readout(layer, self.gpu.live_input_layer());
         let p = self.theme.palette;
         let view = cx.weak_entity();
         let change = move |value: f32, cx: &mut App| {
@@ -397,7 +400,11 @@ impl VoidCastStudioView {
                 label: self.tr(crate::msg::pad_properties::LAYER_MIX).into(),
                 value_text: format!("{:.0}%", value * 100.).into(),
                 norm: value,
-                fill_color: p.arena_teal(),
+                fill_color: if held {
+                    p.arena_amber()
+                } else {
+                    p.arena_teal()
+                },
                 danger_mode: false,
                 bipolar: false,
                 mod_source: ModSource::None,

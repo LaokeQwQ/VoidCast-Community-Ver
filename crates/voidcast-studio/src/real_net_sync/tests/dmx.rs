@@ -319,3 +319,96 @@ fn truncated_wrong_opcode_version_and_nonzero_sync_aux_are_not_commands() {
     assert_eq!(state.artnet_packets, 0);
     assert_eq!(state.dmx_events, 1);
 }
+
+/// Real listener and desk dispatch. The system clock matters here: a queued
+/// packet older than the live guard is deliberately not a valid test frame.
+#[test]
+#[ignore = "real-time UDP, loopback interfaces and ephemeral ports only"]
+fn art_loopback_keeps_sixteen_bit_sync_clock_and_handoff_independent() {
+    use crate::timecode::{Follower, Source, Status};
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::time::{Duration, Instant};
+    let h = RealNetSyncHub::start_ephemeral();
+    let port = h.ports_status().artnet_6454.bound_port().expect("loopback");
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let emit = |bytes: &[u8]| {
+        assert_eq!(
+            socket.send_to(bytes, (Ipv4Addr::LOCALHOST, port)).unwrap(),
+            bytes.len()
+        );
+    };
+    let packet = |seq, hi, lo| build_artnet_dmx_packet(seq, 7, &[0, 0, hi, lo]);
+    let sync = b"Art-Net\0\0\x52\0\x0e\0\0";
+    let wait = |n: u64| {
+        let stop = Instant::now() + Duration::from_secs(2);
+        while h.snapshot(false).dmx_events < n {
+            assert!(Instant::now() < stop, "missing ArtDmx or ArtSync");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let patch = DmxPatch {
+        binding: DmxBinding {
+            universe: 7,
+            channel: 1,
+            target: LayerOpacity(1),
+        },
+        footprint: 4,
+        offset: 2,
+        fine: true,
+    };
+    let mut ws = StudioWorkspace::new();
+    let mut router = DmxRouter::default();
+    assert!(router.patch(patch));
+    router.set_manual(false);
+    let initial = ws.clip_matrix.layer_opacity[1];
+    emit(&packet(254, 0, 0));
+    emit(sync);
+    wait(2);
+    run(&h, &mut router, &mut ws);
+    assert_eq!(router.raw_value(patch), Some(0));
+    emit(&packet(255, 128, 31));
+    wait(3);
+    run(&h, &mut router, &mut ws);
+    assert_eq!(ws.clip_matrix.layer_opacity[1], initial);
+    emit(sync);
+    wait(4);
+    run(&h, &mut router, &mut ws);
+    let held = f32::from(0x801f_u16) / 65535.;
+    assert!((ws.clip_matrix.layer_opacity[1] - held).abs() < 0.00001);
+    assert_eq!(router.raw_value(patch), Some(0x801f));
+
+    // Master timecode shares the socket, but is not a DMX heartbeat,
+    // an ArtSync, or an instruction to change the show.
+    let sender = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut follower = Follower::default();
+    follower.select(Source::ArtNet, Instant::now());
+    follower.choose_art_sender(Some(sender), Instant::now());
+    let mut time = *b"Art-Net\0\0\x97\0\x0e\0\0\x00\x00\x00\x01\x01";
+    for n in 0..=11 {
+        time[14] = n;
+        emit(&time);
+        std::thread::sleep(Duration::from_millis(40));
+        let snap = h.snapshot(false);
+        assert_eq!((snap.artnet_packets, snap.dmx_events), (2, 4));
+        let sample = follower.art_sample(snap.art_timecode, &snap.art_senders);
+        follower.update(sample, Instant::now());
+        if follower.position(Instant::now()).is_some() {
+            break;
+        }
+    }
+    assert_eq!(follower.status(Instant::now()), Status::Locked);
+    assert_eq!(router.raw_value(patch), Some(0x801f));
+    // Release after receiving a pending DMX packet, before the sync edge.
+    emit(&packet(1, 255, 255));
+    wait(5);
+    run(&h, &mut router, &mut ws);
+    router.set_manual(true);
+    emit(sync);
+    wait(6);
+    run(&h, &mut router, &mut ws);
+    assert_eq!(router.raw_value(patch), Some(65535));
+    assert!((ws.clip_matrix.layer_opacity[1] - held).abs() < 0.00001);
+    std::thread::sleep(Duration::from_millis(270));
+    assert_eq!(follower.status(Instant::now()), Status::Lost);
+    assert!(follower.position(Instant::now()).is_none());
+}

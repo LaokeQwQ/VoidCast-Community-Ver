@@ -306,6 +306,7 @@ pub struct GpuPreviewPipeline {
     practice_pulse: Option<u16>,
     // Only a single source may hold the unsaved layer override.
     live_input: Option<LiveInputFrame>,
+    live_input_owned: bool,
     pub(crate) input_monitor: Option<Arc<RenderImage>>,
     live_input_dirty: bool,
     media_preview: Option<Key>,
@@ -362,6 +363,7 @@ impl GpuPreviewPipeline {
             source_history: program::SourceHistory::default(),
             practice_pulse: None,
             live_input: None,
+            live_input_owned: false,
             input_monitor: None,
             live_input_dirty: false,
             media_preview: None,
@@ -471,6 +473,13 @@ impl GpuPreviewPipeline {
         }
     }
 
+    /// A bridge reply transfers the allocation outright. Unlike NDI and
+    /// local capture, no producer will try to reclaim this frame on replacement.
+    pub(crate) fn set_owned_live_input(&mut self, layer: u16, w: u32, h: u32, pixels: Vec<u8>) {
+        self.set_live_input(Some((layer, w, h, Arc::new(pixels))));
+        self.live_input_owned = self.live_input.is_some();
+    }
+
     pub fn set_live_input(&mut self, frame: Option<LiveInputFrame>) {
         // A capture source may be polled more often than it produces frames.
         // Reusing the same immutable buffer must not upload a second UHD copy.
@@ -479,6 +488,7 @@ impl GpuPreviewPipeline {
                 return;
             }
         }
+        self.live_input_owned = false;
         self.live_input = frame.filter(|(layer, w, h, pixels)| {
             STAGE_LAYERS.contains(layer)
                 && (1..=8192).contains(w)
@@ -650,10 +660,15 @@ impl GpuPreviewPipeline {
                 if self.live_input_dirty || self.active_tex_slots[i] != Some(key) {
                     self.program_reuse.invalidate_layer(i);
                     self.texture_upload_pending = true;
-                    self.active_tex_slots[i] = self
-                        .renderer
-                        .try_upload_layer_texture(i, *w, *h, frame)
-                        .then_some(key);
+                    let uploaded = if self.live_input_owned {
+                        self.renderer
+                            .try_upload_decoded_layer_texture(i, *w, *h, frame)
+                    } else {
+                        // Capture and NDI recycle their previous Arc as soon as
+                        // set_live_input returns, before the following sync.
+                        self.renderer.try_upload_layer_texture(i, *w, *h, frame)
+                    };
+                    self.active_tex_slots[i] = uploaded.then_some(key);
                     self.live_input_dirty = false;
                     if self.active_tex_slots[i].is_none() {
                         self.media_notice = Some(format!("Live input rejected: {w}×{h}"));
@@ -1001,7 +1016,7 @@ impl GpuPreviewPipeline {
             // A hidden pad or an FX-only TAKE would dissolve it to an empty
             // scene and then snap back. The rescue needs a routed picture.
             let mut route = ws.picture_route();
-            route.columns[idx] = Some(key.1);
+            route.project_pad(idx, Some(key.1), 1.);
             if !route.visible_if(ws, idx, None, false) {
                 return false;
             }
@@ -2308,6 +2323,44 @@ mod tests {
             assert_eq!(Arc::strong_count(&pixels), 1);
             assert!(!pipe.renderer.layer_use_texture(0));
         }
+    }
+
+    #[test]
+    fn owned_bridge_shares_tight_pixels_without_delaying_capture_recycling() {
+        let mut pipe = GpuPreviewPipeline::new();
+        let mut ws = StudioWorkspace::new();
+        ws.trigger_clip_live(0, 0).unwrap();
+        let bgra = [7, 52, 190, 255];
+        let pixels = bgra.to_vec();
+        let ptr = pixels.as_ptr();
+        pipe.set_owned_live_input(0, 1, 1, pixels);
+        pipe.sync_workspace_media(&ws);
+        assert_eq!(pipe.active_tex_slots[0], Some((0, u16::MAX)));
+        let first = &pipe.live_input.as_ref().unwrap().3;
+        assert_eq!(first.as_ptr(), ptr);
+        assert_eq!(Arc::strong_count(first), 2); // pipeline and renderer
+        let mut scene = StageCompositeParams::default();
+        scene.layers[0].active = true;
+        let reference = pipe.renderer.render_composite(&scene, 8, 4);
+
+        // Retain no excess capacity in the renderer's CPU fallback.
+        let mut spare = Vec::with_capacity(256);
+        spare.extend_from_slice(&bgra);
+        pipe.set_owned_live_input(0, 1, 1, spare);
+        pipe.sync_workspace_media(&ws);
+        assert_eq!(Arc::strong_count(&pipe.live_input.as_ref().unwrap().3), 1);
+        assert!(pipe.renderer.render_composite(&scene, 8, 4) == reference);
+
+        // A camera or NDI session can replace the bridge on the same row.
+        // Its producer recycles the old Arc *before* the next sync_media.
+        let pooled = Arc::new(bgra.to_vec());
+        pipe.set_live_input(Some((0, 1, 1, pooled.clone())));
+        pipe.sync_workspace_media(&ws);
+        assert!(pipe.renderer.render_composite(&scene, 8, 4) == reference);
+        pipe.set_live_input(Some((0, 1, 1, Arc::new(vec![17, 50, 80, 255]))));
+        assert_eq!(Arc::try_unwrap(pooled).unwrap(), bgra);
+        pipe.sync_workspace_media(&ws);
+        assert!(pipe.renderer.render_composite(&scene, 8, 4) != reference);
     }
 
     #[test]

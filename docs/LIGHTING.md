@@ -50,6 +50,9 @@ Controls on the same fixture share a start and footprint but must not overlap. O
 
 ## 4. Follow timecode in AutoShow
 
+**Two senders?** In ArtTimeCode, choose a sender IP to follow just that clock. This does not change the DMX controller. If that clock stops, AutoShow holds its picture; it does not follow the other console. Select **Automatic** to release the pin. Selecting a sender requires three new, evenly timed frames to lock. Review and start following again; a signal alone never starts playback. The list shows up to eight recent senders and retains a selected address when offline. Pins last only for this desk session.
+
+
 On the unlocked desk, open **Lighting & timecode → Timecode**. **Choosing a source changes the readout. It does not open a device, start a show or play a song.** DMX need not be enabled.
 
 | Source | Setup |

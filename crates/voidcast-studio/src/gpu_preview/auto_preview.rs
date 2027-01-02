@@ -22,6 +22,7 @@ pub(crate) struct Identity {
     order: [u8; 4],
     rows: [Option<(u32, u64, u64)>; 4],
     routes: [(f32, bool, bool, CrossfaderBus); 4],
+    pad_gains: [f32; 4],
     master: f32,
     cross: f32,
     knobs: [f32; 8],
@@ -41,6 +42,7 @@ impl Identity {
                 ws.running_slot(layer)
                     .map(|s| (s.id, s.transport.generation, s.transport.media_epoch))
             }),
+            pad_gains: STAGE_LAYERS.map(|l| ws.auto_layer_gain(l)),
             routes: STAGE_LAYERS.map(|layer| {
                 let l = usize::from(layer);
                 let strip = &a.layer_strips[l];
@@ -83,11 +85,8 @@ impl Shot {
         if scene.blackout || scene.global_bypass {
             return;
         }
-        for (i, layer) in scene.layers.iter_mut().enumerate() {
-            if self.cue.columns[i].is_some() {
-                layer.opacity *= self.cue.opacity[i].clamp(0., 1.);
-            }
-        }
+        // Pad gains already belong to the committed mix. Only frame-local
+        // pulse FX run here; dropping Live must release them immediately.
         let pulse = (1. - self.bar.rem_euclid(1.)).powi(3);
         let wet = self.cue.intensity.clamp(0., 1.) * (0.65 + 0.35 * pulse);
         if wet <= 0. {
@@ -539,6 +538,7 @@ impl Desk {
         let prev = self.last_ms.unwrap_or(0);
         let mut since = [prev; 4];
         let mut restarted = [false; 4];
+        let mut inherited = [None; 4];
         // Seeking to a section or skipping a slow decode must preserve the
         // last assignments and their uninterrupted per-source playheads.
         if self.last_cue != Some(shot.cue.at_ms) {
@@ -548,6 +548,9 @@ impl Desk {
                         continue;
                     }
                     for i in 0..4 {
+                        if cue.columns[i].is_some() {
+                            inherited[i] = Some(cue.opacity[i]);
+                        }
                         if cue.columns[i].is_some() && targets[i] != cue.columns[i] {
                             targets[i] = cue.columns[i];
                             since[i] = cue.at_ms;
@@ -558,9 +561,9 @@ impl Desk {
             }
             let mut launch = shot.cue;
             for i in 0..4 {
-                if launch.columns[i].is_none() && targets[i] != before[i] {
+                if let (None, Some(gain)) = (launch.columns[i], inherited[i]) {
                     launch.columns[i] = targets[i];
-                    launch.opacity[i] = 1.;
+                    launch.opacity[i] = gain;
                 }
             }
             // Seeking across A -> B -> A must restart A at the most recent
@@ -569,10 +572,6 @@ impl Desk {
                 if restarted[i] && before[i] == targets[i] {
                     ws.eject_arena_layer(layer);
                     self.videos[i] = None;
-                    if launch.columns[i].is_none() {
-                        launch.columns[i] = targets[i];
-                        launch.opacity[i] = 1.;
-                    }
                 }
             }
             if !ws.commit_auto_cue(&launch, Default::default()) {
@@ -692,9 +691,10 @@ mod tests {
         assert!(params.layers[0].active && params.layers[1].active);
         assert!(!params.layers[1].fx.rack.is_empty());
         assert!((params.layers[0].playhead - 0.125).abs() < 0.001);
-        let opacity = params.layers[1].opacity;
+        let dry = program::scene(&preview.ws, 0.25, None, Some((1, 2)), None);
+        assert_eq!(params.layers[1].opacity, dry.layers[1].opacity * 0.65);
         shot(250).apply(&mut params);
-        assert_eq!(params.layers[1].opacity, opacity * 0.65);
+        assert_eq!(params.layers[1].opacity, dry.layers[1].opacity * 0.65);
         assert!(params.fx.glitch_tear > 0.);
         assert_eq!(params.beat_phase, 0.5);
         assert_eq!(
@@ -709,6 +709,73 @@ mod tests {
         assert!(preview
             .render(shot(500), Default::default(), [64, 36])
             .is_none());
+    }
+
+    #[test]
+    fn auto_release_drops_the_pulse_not_the_mix_or_cover() {
+        let mut ws = StudioWorkspace::new();
+        ws.eject_all_arena_layers();
+        let mut shot = shot(0);
+        shot.cue.opacity[1] = 0.;
+        assert!(ws.commit_auto_cue(&shot.cue, Default::default()));
+        let mut gpu = GpuPreviewPipeline::new();
+        gpu.auto_program(Identity::read(&ws), shot);
+        let dry = program::scene(&ws, 0., None, None, None);
+        let mut wet = program::timeline_scene(&ws, shot, Default::default(), &Default::default());
+        gpu.auto_program_shot(&ws).unwrap().apply(&mut wet);
+        assert!(wet.fx.glitch_tear > dry.fx.glitch_tear);
+        assert_eq!(wet.layers[1].opacity, 0.);
+        let sibling = program::scene(&ws, 0., None, Some((0, 0)), None);
+        assert_eq!(sibling.layers[1].opacity, 0.);
+        let preview = program::scene(&ws, 0., None, Some((1, 2)), None);
+        assert!(preview.layers[1].opacity > 0.);
+        let live = program::scene(&ws, 0., Some(1), None, None);
+        assert!(live.layers[1].opacity > 0.);
+        let mut moved = ws.clone();
+        moved.clip_matrix.set_layer_opacity(1, 1.).unwrap();
+        assert!(gpu.auto_program_shot(&moved).is_none());
+        let mut replaced = ws.clone();
+        replaced.assign_slot_shader(1, 2, 3, "Replacement").unwrap();
+        assert!(gpu.auto_program_shot(&replaced).is_none());
+        assert_eq!(
+            program::scene(&replaced, 0., None, None, None).layers[1].opacity,
+            0.
+        );
+        ws.arena.freeze_hold = true;
+        assert!(gpu.auto_program_shot(&ws).is_none());
+        ws.arena.blackout = true;
+        gpu.auto_release();
+        assert!(ws.arena.blackout && ws.arena.freeze_hold);
+        ws.arena.freeze_hold = false;
+        assert!(program::scene(&ws, 0., None, None, None).blackout);
+        ws.arena.blackout = false;
+        assert!(gpu.auto_program_shot(&ws).is_none());
+        let out = gpu.source_scene(&ws, 0., None, None, gpu.auto_program_shot(&ws));
+        assert_eq!(out.fx.glitch_tear, dry.fx.glitch_tear);
+        assert_eq!(out.layers[1].opacity, 0.);
+        assert_eq!(out.layers[0].opacity, dry.layers[0].opacity);
+    }
+
+    #[test]
+    fn auto_seek_replays_the_last_assigned_gain_even_when_the_column_did_not_change() {
+        use crate::autoshow::{SongAnalysis, Style};
+        let mut ws = StudioWorkspace::new();
+        ws.eject_all_arena_layers();
+        let mut score =
+            AutoShow::generate(&ws, SongAnalysis::preset(120., 30_000), Style::Techno).unwrap();
+        let mut first = shot(0);
+        first.cue.opacity[1] = 0.;
+        let mut next = shot(500);
+        next.cue.at_ms = 500;
+        next.cue.columns[1] = None;
+        score.sections[0].cues = vec![first.cue, next.cue];
+        ws.auto_show = Some(score);
+        ws.trigger_clip_live(1, 2).unwrap();
+        let mut desk = Desk::new(Box::new(ws.clone()), Arc::default());
+        desk.render(next, Default::default(), [64, 36]).unwrap();
+        assert_eq!(desk.ws.auto_layer_gain(1), 0.);
+        assert_eq!(ws.auto_layer_gain(1), 1.);
+        assert!(ws.running_slot(0).is_none());
     }
 
     #[test]
