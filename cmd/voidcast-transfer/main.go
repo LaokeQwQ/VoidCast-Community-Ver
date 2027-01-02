@@ -4,14 +4,15 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/transfer"
 )
@@ -35,10 +36,35 @@ func main() {
 	}
 }
 
+// Require one exact field. Go's default struct decoding would otherwise
+// accept repeated fields, aliases differing in case, or a legacy path field.
+func decodeJob(line string) ([]byte, bool) {
+	var job struct {
+		ManifestHex string `json:"manifest_hex"`
+	}
+	raw := []byte(line)
+	if json.Unmarshal(raw, &job) != nil || len(job.ManifestHex) < 2 ||
+		len(job.ManifestHex) > 2*transfer.MaxManifestBytes || len(job.ManifestHex)%2 != 0 {
+		return nil, false
+	}
+	canonical, _ := json.Marshal(job)
+	var compact bytes.Buffer
+	if json.Compact(&compact, raw) != nil || !bytes.Equal(compact.Bytes(), canonical) {
+		return nil, false
+	}
+	data, err := hex.DecodeString(job.ManifestHex)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 func run(args []string, in io.Reader, out io.Writer) error {
 	var cfg transfer.Config
 	fs := flag.NewFlagSet("voidcast-transfer", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	// Older helpers reject this switch before opening the cache or network.
+	inline := fs.Bool("require-inline-manifest", false, "require signed manifest bytes in the manifest_hex field")
 	key := fs.String("public-key", "", "trusted publisher's base64 Ed25519 public key file")
 	fs.StringVar(&cfg.Cache, "cache", "", "cache directory")
 	fs.IntVar(&cfg.Workers, "workers", 4, "parallel origin downloads 1-16")
@@ -47,6 +73,9 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	fs.BoolVar(&cfg.P2P, "p2p", false, "discover and serve signed cached media on the selected LAN")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if !*inline {
+		return errors.New("use --require-inline-manifest with a matching Studio build")
 	}
 	if fs.NArg() != 0 || *key == "" || cfg.Cache == "" {
 		return errors.New("supply --public-key and --cache")
@@ -70,9 +99,6 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		scanner := bufio.NewScanner(in)
 		for scanner.Scan() {
 			line := scanner.Text()
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
 			select {
 			case jobs <- line:
 			case <-ctx.Done():
@@ -111,17 +137,15 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		case err := <-finished:
 			return err
 		case line := <-jobs:
-			var job struct {
-				Manifest string `json:"manifest"`
-			}
-			if err := json.Unmarshal([]byte(line), &job); err != nil || job.Manifest == "" {
-				if err := emit(event{Event: "error", Message: "expected a local manifest path"}); err != nil {
+			data, ok := decodeJob(line)
+			if !ok {
+				if err := emit(event{Event: "error", Message: "expected manifest_hex containing 1 to 16384 bytes of signed manifest data"}); err != nil {
 					return err
 				}
 				continue
 			}
 			var writeErr error
-			result, err := s.Fetch(ctx, job.Manifest, func(source string, done, size int64) {
+			result, err := s.FetchManifest(ctx, data, func(source string, done, size int64) {
 				if writeErr == nil {
 					writeErr = emit(event{Event: "progress", Done: done, Size: size, Source: source})
 					if writeErr != nil {

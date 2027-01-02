@@ -193,8 +193,8 @@ pub(super) struct Style {
 }
 
 impl Motion {
-    pub fn vary(&mut self, salt: u32) {
-        self.director.vary(salt);
+    pub fn vary(&mut self, session_index: u32) {
+        self.director.vary(session_index);
     }
 
     pub fn activity(&mut self) {

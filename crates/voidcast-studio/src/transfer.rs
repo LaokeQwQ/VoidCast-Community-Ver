@@ -175,9 +175,68 @@ fn read_events(reader: impl Read, cache: &Path, tx: SyncSender<Event>) {
     }
 }
 
+const MANIFEST_LIMIT: usize = 16 * 1024;
+
+/// Read only the selected local document. The transfer process never receives a
+/// path from the job stream. Hex preserves the exact signed bytes, with bounded
+/// expansion even for malformed JSON, and never introduces a line break.
+fn manifest_job(path: &Path) -> Result<Vec<u8>, &'static str> {
+    const OPEN: &str = "Select a readable .voidasset.json file on a local drive";
+    const SIZE: &str = "Expected a signed asset manifest between 1 byte and 16 KiB";
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".voidasset.json"))
+    {
+        return Err(OPEN);
+    }
+
+    #[cfg(all(feature = "gpui-ui", any(windows, target_os = "macos")))]
+    let file =
+        crate::smart_assist::portable::open_local_checked(path, &|| false, |_| true).ok_or(OPEN)?;
+    #[cfg(not(all(feature = "gpui-ui", any(windows, target_os = "macos"))))]
+    let file = {
+        let meta = fs::symlink_metadata(path).map_err(|_| OPEN)?;
+        if !meta.is_file() {
+            return Err(OPEN);
+        }
+        fs::File::open(path).map_err(|_| OPEN)?
+    };
+    let before = file.metadata().map_err(|_| OPEN)?;
+    if !before.is_file() || !(1..=MANIFEST_LIMIT as u64).contains(&before.len()) {
+        return Err(SIZE);
+    }
+    let mut data = Vec::with_capacity(before.len() as usize);
+    (&file)
+        .take(MANIFEST_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| OPEN)?;
+    let after = file.metadata().map_err(|_| OPEN)?;
+    if data.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err("The manifest changed while reading it. Select the file again");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut line = Vec::with_capacity(2 * data.len() + 20);
+    line.extend_from_slice(b"{\"manifest_hex\":\"");
+    for byte in data {
+        line.push(HEX[usize::from(byte >> 4)]);
+        line.push(HEX[usize::from(byte & 15)]);
+    }
+    line.extend_from_slice(b"\"}\n");
+    Ok(line)
+}
+
 pub struct Transfer {
     child: Child,
-    jobs: Option<SyncSender<Vec<u8>>>,
+    jobs: Option<SyncSender<PathBuf>>,
+    read_errors: Receiver<Event>,
     events: Receiver<Event>,
     busy: bool,
     stopped: bool,
@@ -205,6 +264,7 @@ impl Transfer {
         let cache = std::path::absolute(config.home.join("cache")).map_err(|e| e.to_string())?;
         let mut command = Command::new(helper);
         command
+            .arg("--require-inline-manifest")
             .arg("--cache")
             .arg(&cache)
             .arg("--public-key")
@@ -231,11 +291,13 @@ impl Transfer {
             .spawn()
             .map_err(|e| format!("Cannot start voidcast-transfer: {e}"))?;
         let (tx, events) = mpsc::sync_channel(16);
-        let (jobs, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (jobs, rx) = mpsc::sync_channel::<PathBuf>(1);
+        let (fail, read_errors) = mpsc::sync_channel(1);
         // Construct the owner first so any thread startup failure also reaps the child.
         let mut service = Self {
             child,
             jobs: Some(jobs),
+            read_errors,
             events,
             busy: false,
             stopped: false,
@@ -253,7 +315,16 @@ impl Transfer {
         thread::Builder::new()
             .name("media-jobs".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Ok(path) = rx.recv() {
+                    let job = match manifest_job(&path) {
+                        Ok(bytes) => bytes,
+                        Err(message) => {
+                            if fail.send(Event::Error(message.into())).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     if writer.write_all(&job).is_err() {
                         break;
                     }
@@ -268,17 +339,10 @@ impl Transfer {
             return Err("A media download is already running".into());
         }
         let jobs = self.jobs.as_ref().ok_or("Transfer stopped")?;
-        let manifest = manifest
-            .to_str()
-            .filter(|s| !s.is_empty() && s.len() < MAX_LINE && !s.contains('\0'))
-            .ok_or("Expected a UTF-8 manifest path")?;
-        let mut line = serde_json::to_vec(&serde_json::json!({"manifest":manifest}))
-            .map_err(|e| e.to_string())?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE {
-            return Err("Manifest path too long".into());
+        if manifest.as_os_str().is_empty() || manifest.as_os_str().len() > 4096 {
+            return Err("Expected a local manifest path".into());
         }
-        jobs.try_send(line)
+        jobs.try_send(manifest.to_owned())
             .map_err(|_| "Cannot send a transfer request")?;
         self.busy = true;
         Ok(())
@@ -287,6 +351,12 @@ impl Transfer {
     pub fn poll(&mut self) -> Option<Event> {
         if self.stopped {
             return None;
+        }
+        // Keep local errors on their own channel: the writer must never keep
+        // the stdout channel alive after a helper startup failure or EOF.
+        if let Ok(error) = self.read_errors.try_recv() {
+            self.busy = false;
+            return Some(error);
         }
         match self.events.try_recv() {
             Ok(e) => {
@@ -302,7 +372,8 @@ impl Transfer {
                 if std::mem::take(&mut self.busy) {
                     // EOF after progress is not completion, even at 100%.
                     return Some(Event::Error(
-                        "Transfer interrupted before the file was verified. Retry the manifest.".into(),
+                        "Transfer interrupted before the file was verified. Retry the manifest."
+                            .into(),
                     ));
                 }
                 self.stopped = true;
@@ -388,6 +459,30 @@ mod tests {
     }
 
     #[test]
+    fn transfer_jobs_contain_only_bounded_document_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("媒体清单.voidasset.json");
+        fs::write(&path, b"{\r\n}\n").unwrap();
+        assert_eq!(
+            manifest_job(&path).unwrap(),
+            b"{\"manifest_hex\":\"7b0d0a7d0a\"}\n"
+        );
+        fs::write(&path, vec![0xff; MANIFEST_LIMIT]).unwrap();
+        let line = manifest_job(&path).unwrap();
+        assert_eq!(line.len(), MANIFEST_LIMIT * 2 + 20);
+        assert!(line.len() < 65536);
+        fs::write(&path, vec![b' '; MANIFEST_LIMIT + 1]).unwrap();
+        assert!(manifest_job(&path).is_err());
+        fs::write(&path, []).unwrap();
+        assert!(manifest_job(&path).is_err());
+        let other = home.path().join("notes.json");
+        fs::write(&other, "{}").unwrap();
+        assert!(manifest_job(&other).is_err());
+        assert!(manifest_job(Path::new("unnamed.voidasset.json")).is_err());
+        assert!(manifest_job(home.path()).is_err());
+    }
+
+    #[test]
     fn bounded_stream_drops_progress_and_rejects_truncation() {
         let (tx, rx) = mpsc::sync_channel(2);
         let line = b"{\"event\":\"progress\",\"source\":\"origin\",\"done\":10,\"size\":11}\n";
@@ -428,7 +523,11 @@ mod tests {
         }
         // A manifest error after startup is recoverable in the same helper.
         let (tx, rx) = mpsc::sync_channel(4);
-        read_events(&[ready.as_slice(), error, progress].concat()[..], Path::new("."), tx);
+        read_events(
+            &[ready.as_slice(), error, progress].concat()[..],
+            Path::new("."),
+            tx,
+        );
         assert!(matches!(rx.iter().last(), Some(Event::Progress { .. })));
     }
 

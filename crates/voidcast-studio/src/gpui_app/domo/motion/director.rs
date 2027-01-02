@@ -212,8 +212,9 @@ impl Director {
         self.phrase_beats = 0;
     }
 
-    pub fn vary(&mut self, salt: u32) {
-        self.variation = (salt % 4093) as usize;
+    /// Rotate the animation playlist without repeating a costume in the same cycle.
+    pub fn vary(&mut self, session_index: u32) {
+        self.variation = (session_index % 4093) as usize;
     }
 
     pub fn tempo_found(&mut self) {
@@ -666,9 +667,9 @@ mod tests {
     #[test]
     fn each_session_keeps_the_intro_and_visits_every_mood_before_repeating() {
         let mut next = Vec::new();
-        for salt in [0, 21, 232, u32::MAX] {
+        for session_index in [0, 21, 232, u32::MAX] {
             let mut d = Director::default();
-            d.vary(salt);
+            d.vary(session_index);
             d.dancing = true;
             let mut moods = Vec::new();
             for _ in 0..42 {

@@ -93,21 +93,59 @@ func verifyManifest(data []byte, key ed25519.PublicKey) (manifest, error) {
 	return m, m.Asset.validate()
 }
 
+// MaxManifestBytes is the decoded byte limit shared by the Studio pipe,
+// signed manifest verifier and local receipt reader.
+const MaxManifestBytes = manifestLimit
+
+// Only the explicit local API, configured publisher files and cache receipts
+// use paths. Pin the parent before looking up a single regular file, and check
+// the identity and size on the handle that will actually supply the bytes.
 func readFile(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	dir, name := filepath.Split(path)
+	if limit < 1 || limit > manifestLimit || !filepath.IsLocal(name) || name == "." ||
+		name != filepath.Base(name) || strings.ContainsAny(name, `/\:`) {
+		return nil, errors.New("expected a single local file name and bounded size")
+	}
+	// Split keeps the trailing separator. Remove it for Lstat without
+	// stripping the root separator of a Windows drive or UNC share.
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
+	parent, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !parent.IsDir() || parent.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("expected a regular parent directory")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	pinned, err := root.Stat(".")
+	if err != nil || !pinned.IsDir() || !os.SameFile(parent, pinned) {
+		return nil, errors.New("could not verify the parent directory")
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > limit {
 		return nil, errors.New("expected a regular file within the size limit")
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || opened.Size() != info.Size() || !os.SameFile(info, opened) {
+		return nil, errors.New("could not verify the opened file")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if err != nil || int64(len(data)) != opened.Size() {
 		return nil, errors.New("could not read bounded file")
 	}
 	return data, nil

@@ -87,9 +87,25 @@ func (s *Service) Close() {
 	}
 }
 
-// Fetch is called serially by the Studio child process. The peer may serve
-// previously verified assets while an unrelated download is in progress.
+// Fetch reads a manifest explicitly selected by the local caller. The Studio
+// control pipe uses FetchManifest instead and cannot select a filesystem path.
 func (s *Service) Fetch(ctx context.Context, path string, report Progress) (Result, error) {
+	if err := s.lifetime.Err(); err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	data, err := readFile(path, manifestLimit)
+	if err != nil {
+		return Result{}, fmt.Errorf("read asset manifest: %w", err)
+	}
+	return s.FetchManifest(ctx, data, report)
+}
+
+// FetchManifest verifies the exact signed bytes from Studio before consulting
+// the cache or contacting a source. Call fetch operations serially.
+func (s *Service) FetchManifest(ctx context.Context, data []byte, report Progress) (Result, error) {
 	if err := s.lifetime.Err(); err != nil {
 		return Result{}, err
 	}
@@ -99,10 +115,6 @@ func (s *Service) Fetch(ctx context.Context, path string, report Progress) (Resu
 	defer detach()
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
-	}
-	data, err := readFile(path, manifestLimit)
-	if err != nil {
-		return Result{}, fmt.Errorf("read asset manifest: %w", err)
 	}
 	m, err := verifyManifest(data, s.key)
 	if err != nil {
