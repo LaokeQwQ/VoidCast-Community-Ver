@@ -1,13 +1,12 @@
 //! Local four-beat **visual** gestures. Never serialize a transport, an output
 //! route or a pad assignment. The cached views are derived from the ticks.
-// The bar switch and pending buffers belong to the transport in every
-// build. Only the desktop editor and its tests construct shelf phrases.
+// The offline inspector validates the same authored ticks as Studio.
+// Editor commands and shelf playback remain desktop-only.
 use super::{DrumLoop, RecordedPad, LOOP_STEPS, PAD_COUNT};
 #[cfg(any(feature = "gpui-ui", test))]
-use super::{DrumLoopMode, DrumState, LOOP_TICKS, TICKS_PER_BEAT, TICKS_PER_STEP};
-#[cfg(any(feature = "gpui-ui", test))]
+use super::{DrumLoopMode, DrumState, TICKS_PER_BEAT};
+use super::{LOOP_TICKS, TICKS_PER_STEP};
 use serde::{de, Deserialize, Serialize};
-#[cfg(any(feature = "gpui-ui", test))]
 use std::sync::Arc;
 
 #[cfg(any(feature = "gpui-ui", test))]
@@ -15,10 +14,8 @@ mod groove;
 
 type Tick = [RecordedPad; PAD_COUNT];
 type Peaks = [u8; LOOP_STEPS];
-#[cfg(any(feature = "gpui-ui", test))]
 type Timing = [(u32, u32); LOOP_STEPS];
 
-#[cfg(any(feature = "gpui-ui", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaneTiming {
     events: Timing,
@@ -28,7 +25,6 @@ struct LaneTiming {
     glide: Option<Arc<[u8; LOOP_TICKS]>>,
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 fn glide_trace(hits: &[Tick], pad: usize) -> Arc<[u8; LOOP_TICKS]> {
     let mut levels: [u8; LOOP_TICKS] = std::array::from_fn(|i| {
         let [a, b] = hits[i][pad].held;
@@ -61,7 +57,6 @@ pub(crate) enum DrumVariation {
     HalfStrength,
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Stored")]
 pub(crate) struct DrumPhrase {
@@ -76,14 +71,12 @@ pub(crate) struct DrumPhrase {
     timing: Arc<[LaneTiming; PAD_COUNT]>,
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 impl Serialize for RecordedPad {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         [self.tap, self.held[0], self.held[1]].serialize(serializer)
     }
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 impl<'de> Deserialize<'de> for RecordedPad {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let [tap, keyboard, pointer] = <[u8; 3]>::deserialize(d)?;
@@ -94,7 +87,6 @@ impl<'de> Deserialize<'de> for RecordedPad {
     }
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -104,7 +96,6 @@ struct Stored {
 
 // Bound allocation while decoding, not only after a potentially large Vec
 // has been allocated. The nested arrays validate both remaining dimensions.
-#[cfg(any(feature = "gpui-ui", test))]
 fn read_ticks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Tick>, D::Error> {
     struct Ticks;
     impl<'de> de::Visitor<'de> for Ticks {
@@ -129,7 +120,6 @@ fn read_ticks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Tick>, D::Er
     d.deserialize_seq(Ticks)
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 impl TryFrom<Stored> for DrumPhrase {
     type Error = &'static str;
     fn try_from(raw: Stored) -> Result<Self, Self::Error> {
@@ -137,7 +127,6 @@ impl TryFrom<Stored> for DrumPhrase {
     }
 }
 
-#[cfg(any(feature = "gpui-ui", test))]
 impl DrumPhrase {
     pub(super) fn new(hits: Vec<Tick>) -> Option<Self> {
         if hits.len() != LOOP_TICKS {
@@ -204,7 +193,10 @@ impl DrumPhrase {
             timing,
         })
     }
+}
 
+#[cfg(any(feature = "gpui-ui", test))]
+impl DrumPhrase {
     pub(crate) fn pattern(&self) -> Peaks {
         self.peaks
     }

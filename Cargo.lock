@@ -6734,11 +6734,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voidcast-abi"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "voidcast-native"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "image",
  "tempfile",
@@ -6748,14 +6748,14 @@ dependencies = [
 
 [[package]]
 name = "voidcast-presenter"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "voidcast-abi",
 ]
 
 [[package]]
 name = "voidcast-studio"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cosmic-text",
  "gpui",

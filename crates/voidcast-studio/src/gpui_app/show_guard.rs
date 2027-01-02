@@ -35,7 +35,7 @@ impl<T: PartialEq> Confirmation<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Intent {
-    /// Snapshot of unsaved local phrase slots (A–D), not part of EditKey.
+    /// Unsaved phrase drafts in either bank (A–D), not part of EditKey.
     Quit(u8),
     Reset,
 }
@@ -104,6 +104,9 @@ impl ShowGuard {
     fn changed(&self, key: &Option<EditKey>) -> bool {
         key.is_none() || *key != self.saved
     }
+    pub(super) fn saved_key(&self, key: &EditKey) -> bool {
+        self.saved.as_ref() == Some(key)
+    }
     pub(super) fn dirty(&self) -> bool {
         self.dirty
     }
@@ -156,6 +159,8 @@ impl VoidCastStudioView {
             || self.show_guard.reviewing()
         {
             self.tr(crate::msg::show_guard::RETURN_STUDIO_FINISH_OPEN_CONFIRMATION_FIRST)
+        } else if replace && self.show_panel.bundle.active() {
+            self.tr(crate::msg::bundle::WAIT)
         } else if self.show_panel.busy() {
             self.tr(crate::msg::show_guard::WAIT_SHOW_OPERATION_FINISH)
         } else if self.conversions.pending_trim_update() {
@@ -177,12 +182,16 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn reset_show_transients(&mut self) {
+        self.auto_reset();
+        self.recovery.retire();
+        self.auto_editor = Default::default();
         self.lyric_editor.cancel_import();
         self.recommendations.reset_show();
         self.picture_guard.reset();
         self.stop_auto_drum();
         self.close_pad_editor();
         self.workspace.arena.drum.clear();
+        self.reset_show_phrases();
         self.workspace.arena.audio_reaction = None;
         // A partial import can keep unrelated layers. Eject their old audio
         // request too, otherwise unbypassing one would reopen a stale device.
@@ -224,7 +233,9 @@ impl VoidCastStudioView {
             cx.notify();
             return true;
         }
-        if !self.show_action_allowed(intent == Intent::Reset, cx) {
+        if !self.show_action_allowed(intent == Intent::Reset, cx)
+            || (intent == Intent::Reset && !self.can_replace_phrase_desk(cx))
+        {
             return true;
         }
         // Don't ask to discard a draft while it is still being saved.
@@ -240,7 +251,9 @@ impl VoidCastStudioView {
     }
 
     fn save_blocks_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        let message = if self.phrase_save_pending() {
+        let message = if self.show_panel.bundle.active() {
+            self.tr(crate::msg::bundle::WAIT)
+        } else if self.phrase_save_pending() {
             self.tr(crate::msg::show_guard::SAVING_PHRASE_TRY_AGAIN_MOMENT)
         } else if self.exchange.writing() {
             self.tr(crate::msg::show_guard::LIBRARY_SAVE_PROGRESS_QUIT_AFTER_FINISHES)
@@ -270,6 +283,7 @@ impl VoidCastStudioView {
         }
         self.stage_output.close();
         self.network_panel.stop_all_inputs(&mut self.gpu);
+        self.recovery.retire();
         true
     }
     pub(super) fn request_show_reset(&mut self, cx: &mut Context<Self>) {
@@ -281,7 +295,9 @@ impl VoidCastStudioView {
             return;
         };
         cx.notify();
-        if !self.show_action_allowed(review.intent == Intent::Reset, cx) {
+        if !self.show_action_allowed(review.intent == Intent::Reset, cx)
+            || (review.intent == Intent::Reset && !self.can_replace_phrase_desk(cx))
+        {
             return;
         }
         if !review.valid_for(&self.workspace, self.output_sessions())
@@ -305,6 +321,7 @@ impl VoidCastStudioView {
                 self.network_panel.emergency_stop_outputs();
                 self.stage_output.close();
                 self.network_panel.stop_all_inputs(&mut self.gpu);
+                self.recovery.retire();
                 window.remove_window();
             }
             Intent::Reset => {

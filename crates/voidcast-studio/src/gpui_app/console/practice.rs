@@ -17,7 +17,7 @@ struct Lesson {
 
 fn lessons(locale: Locale) -> [Lesson; 12] {
     let tr = |zh: &'static str, en: &'static str| if locale == Locale::ZhCn { zh } else { en };
-    let src = Some(ArenaBrowserTab::Sources);
+    let create = Some(ArenaBrowserTab::Generators);
     [
         Lesson {
             topic: crate::msg::with(crate::msg::desk::PLAY_CLIP, tr),
@@ -25,7 +25,7 @@ fn lessons(locale: Locale) -> [Lesson; 12] {
             watch: crate::msg::with(crate::msg::desk::LOOK_AT_PROGRAM_BOTTOM_LEFT_AT, tr),
             reply: crate::msg::with(crate::msg::desk::TRIANGLE_MARKS_PLAYING_PICTURE, tr),
             hint: crate::msg::with(crate::msg::desk::FIND_BOTTOM_ROW_L1_CLICK_INSIDE, tr),
-            tab: src,
+            tab: create,
         },
         Lesson {
             topic: crate::msg::with(crate::msg::shared::PREVIEW, tr),
@@ -33,7 +33,7 @@ fn lessons(locale: Locale) -> [Lesson; 12] {
             watch: crate::msg::with(crate::msg::desk::PREVIEW_JUST_YOU_PROGRAM_KEEPS_PLAYING, tr),
             reply: crate::msg::with(crate::msg::desk::NEXT_PICTURE_ONLY_PREVIEW, tr),
             hint: crate::msg::with(crate::msg::desk::CLICK_NARROW_STRIP_TEXT_BELOW_PICTURE, tr),
-            tab: src,
+            tab: create,
         },
         Lesson {
             topic: crate::msg::with(crate::msg::desk::SWITCH, tr),
@@ -57,7 +57,7 @@ fn lessons(locale: Locale) -> [Lesson; 12] {
             watch: crate::msg::with(crate::msg::desk::EACH_ROW_LAYER_L1_BACKDROP_L2, tr),
             reply: crate::msg::with(crate::msg::desk::BOTH_LAYERS_CAN_PLAY_AT_ONCE, tr),
             hint: crate::msg::with(crate::msg::desk::L2_SECOND_ROW_FROM_BOTTOM_WELL, tr),
-            tab: src,
+            tab: create,
         },
         Lesson {
             topic: crate::msg::with(crate::msg::desk::BLEND, tr),
@@ -97,7 +97,7 @@ fn lessons(locale: Locale) -> [Lesson; 12] {
             watch: crate::msg::with(crate::msg::desk::PICK_STYLE_CLICK_LYRIC_PAD_FIRST, tr),
             reply: crate::msg::with(crate::msg::desk::PLAY_ANOTHER_PAD_SAME_LAYER_HIDE, tr),
             hint: crate::msg::with(crate::msg::desk::CHOOSE_FILE_ENDING_LRC_PREVIEW_FONT, tr),
-            tab: src,
+            tab: create,
         },
         Lesson {
             topic: crate::msg::with(crate::msg::shared::FIND_CLIPS, tr),
@@ -1183,9 +1183,9 @@ mod tests {
         assert!(cn
             .iter()
             .any(|entry| entry.tab == Some(ArenaBrowserTab::Effects)));
-        assert!(cn
-            .iter()
-            .any(|entry| entry.tab == Some(ArenaBrowserTab::Sources)));
+        assert_eq!(cn[0].tab, Some(ArenaBrowserTab::Generators));
+        assert_eq!(cn[LYRICS].tab, Some(ArenaBrowserTab::Generators));
+        assert!(cn.iter().all(|entry| entry.tab != Some(ArenaBrowserTab::Sources)));
     }
 
     #[test]
@@ -1194,7 +1194,18 @@ mod tests {
         let en = lessons(Locale::EnUs);
         assert!(zh[0].watch.contains("主输出") && en[0].watch.contains("Program"));
         assert!(zh[1].watch.contains("预监") && en[1].watch.contains("Preview"));
-        assert!(zh[2].prompt.contains("上屏") && en[2].prompt.contains("TAKE"));
+        for (locale, lesson) in [(Locale::ZhCn, zh[2]), (Locale::EnUs, en[2])] {
+            let take = crate::i18n::strings(locale).trigger_btn;
+            assert!(lesson.prompt.contains(take));
+            for hint in [
+                crate::msg::desk::CLICK_PICTURE_SWITCH_CLICK_ITS_NAME,
+                crate::msg::desk::NAME_PREVIEW_TAKE_SWITCH_RELEASE_PAD,
+                crate::msg::desk::WAIT_TAKE_TURN_AMBER_STILL_DIM,
+                crate::msg::companion::PREVIEW_READY_TAP_TAKE_WHEN_MOMENT,
+            ] {
+                assert!(crate::msg::get(locale == Locale::EnUs, hint).contains(take));
+            }
+        }
         assert!(zh[3].prompt.contains("松开") && en[3].prompt.contains("let go"));
         for (english, lesson) in [(false, zh[3]), (true, en[3])] {
             let keyboard_hint = pad_hint(english, lesson.hint);

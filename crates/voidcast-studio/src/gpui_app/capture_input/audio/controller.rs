@@ -1,6 +1,7 @@
 //! Local audio is a single exclusive resource. Hardware is opened only after
 //! a deliberate press, never on scan, assignment, show load or preference restore.
 use super::*;
+mod switching;
 mod waits;
 use waits::Closing;
 
@@ -24,6 +25,12 @@ struct Request {
 pub(in crate::gpui_app) struct Panel {
     pub(in crate::gpui_app::capture_input) confirm_remove: Option<(AudioInputSource, Instant)>,
     scanner: Option<Scanner>,
+    // A user-requested transfer has its own receiver: the device list and
+    // the currently audible source remain untouched during validation.
+    pending_switch: Option<switching::Check>,
+    reconnect: Option<AudioInputSource>,
+    page_start: usize,
+    pub(in crate::gpui_app::capture_input) format_open: bool,
     scan_slots: Arc<AtomicU32>,
     // Keep the stable ID across failed scans, but never enable/update from it
     // until rediscovered or explicitly replaced. This is not a live request.
@@ -70,6 +77,10 @@ impl Default for Panel {
         Self {
             confirm_remove: None,
             scanner: None,
+            pending_switch: None,
+            reconnect: None,
+            page_start: 0,
+            format_open: false,
             scan_slots: Arc::default(),
             unresolved_device: false,
             devices: None,
@@ -122,6 +133,8 @@ impl Panel {
             self.draft.continuous = continuous;
             self.devices = None;
             self.selected = 0;
+            self.page_start = 0;
+            self.cancel_switch();
             self.issue = None;
         }
     }
@@ -135,6 +148,8 @@ impl Panel {
         self.scanner = None;
         self.devices = None;
         self.selected = 0;
+        self.page_start = 0;
+        self.cancel_switch();
         self.unresolved_device = false;
         self.draft = source.clone();
         self.issue = (!Self::available(source.backend)).then_some(BACKEND_UNAVAILABLE);
@@ -151,6 +166,8 @@ impl Panel {
         self.issue = None;
         self.devices = None;
         self.selected = 0;
+        self.page_start = 0;
+        self.cancel_switch();
         self.unresolved_device = true;
         match Scanner::start(self.draft.backend, &self.scan_slots) {
             Ok(scan) => self.scanner = Some(scan),
@@ -162,6 +179,7 @@ impl Panel {
         self.unresolved_device = true;
         self.devices = None;
         self.selected = 0;
+        self.page_start = 0;
         match result {
             Ok(devices) if devices.entries.iter().any(|d| d.backend != self.draft.backend) => {
                 self.issue = Some(DEVICE_FAILED);
@@ -210,15 +228,43 @@ impl Panel {
         self.unresolved_device = false;
         self.draft.device.clone_from(&device.name);
         self.selected = index;
+        self.page_start = index / Self::PAGE_SIZE * Self::PAGE_SIZE;
         self.issue = None;
     }
 
-    // Only on selection changes; do not overwrite an unsaved choice on rescan.
-    pub(in crate::gpui_app::capture_input) fn restore_gain(&mut self, saved: &[AudioInputSource]) {
-        self.draft.auto_gain = saved
-            .iter()
-            .find(|input| input.same_endpoint(&self.draft))
-            .is_some_and(|input| input.auto_gain);
+    pub(in crate::gpui_app::capture_input) const PAGE_SIZE: usize = 3;
+
+    pub(in crate::gpui_app::capture_input) fn page_start(&self) -> usize {
+        self.page_start
+    }
+
+    pub(in crate::gpui_app::capture_input) fn browse(&mut self, offset: usize) {
+        if self.devices.as_ref().is_some_and(|d| offset < d.entries.len()) {
+            self.page_start = offset / Self::PAGE_SIZE * Self::PAGE_SIZE;
+        }
+    }
+
+    // Only on a new selection, never on a refresh of the current draft. A
+    // running profile takes precedence over an older shelf copy. Preserve the
+    // newly discovered label (device renames do not change the routing ID).
+    pub(in crate::gpui_app::capture_input) fn restore_profile(
+        &mut self,
+        saved: &[AudioInputSource],
+        _explicit_pair: bool,
+    ) {
+        let draft = &self.draft;
+        let selected = self.source()
+            .filter(|source| source.same_endpoint(draft))
+            .or_else(|| saved.iter().find(|source| source.same_endpoint(draft)))
+            .filter(|source| source.valid())
+            .cloned();
+        if let Some(mut remembered) = selected {
+            remembered.host.clone_from(&draft.host);
+            remembered.device.clone_from(&draft.device);
+            self.draft = remembered;
+        } else {
+            self.draft.auto_gain = false;
+        }
     }
 
     pub(in crate::gpui_app::capture_input) fn profile(&self) -> Option<&AudioInputSource> {
@@ -240,22 +286,42 @@ impl Panel {
     pub(in crate::gpui_app::capture_input) fn releasing(&self) -> bool {
         self.retiring.is_some()
     }
+    pub(in crate::gpui_app) fn ltc_sample(&self, channel: Option<usize>) -> Option<crate::timecode::Sample> {
+        let active = self.active.as_ref()?;
+        let usable = !self.warm()
+            && !active.mailbox.stop.load(Ordering::Acquire);
+        let sample = active.mailbox.ltc.select(channel.filter(|_| usable));
+        self.current_signal()?;
+        sample
+    }
+
     fn current_signal(&self) -> Option<Signal> {
         self.latest.filter(|signal| signal.captured.elapsed() < signal.ttl)
     }
+    // Monitoring is independent of which visual band is being armed. Only
+    // fresh, timestamped PCM can update the meter; no synthetic silence.
+    pub(in crate::gpui_app::capture_input) fn input_levels(&self) -> Option<(f32, f32)> {
+        let signal = self.current_signal()?;
+        (signal.features.frames_processed > 0).then(|| gain::unpack_levels(signal.levels))
+    }
+
     pub(in crate::gpui_app) fn features(&self) -> Option<AudioFeatures> {
         self.current_signal().filter(|_| self.band_ready).map(|s| s.features)
     }
     // The clock reads the unscaled, timestamped snapshot. A retained but
     // bypassed input must not drive the live transport.
     pub(in crate::gpui_app) fn metronome_sample(&self) -> Option<(AudioFeatures, Instant)> {
+        self.metronome_with_ttl().map(|(f, at, _)| (f, at))
+    }
+
+    pub(in crate::gpui_app) fn metronome_with_ttl(&self) -> Option<(AudioFeatures, Instant, Duration)> {
         if self.warm() {
             return None;
         }
         let s = self.current_signal()?;
         // Only the sample-clocked grid is independent of visual selection.
         // Event-only legacy sources must wait for the matching snapshot.
-        (self.band_ready || s.features.tempo_frame.is_some()).then_some((s.features, s.captured))
+        (self.band_ready || s.features.tempo_frame.is_some()).then_some((s.features, s.captured, s.ttl))
     }
 
     pub(in crate::gpui_app) fn phrase_sample(&self) -> Option<(AudioFeatures, Instant)> {
@@ -308,17 +374,15 @@ impl Panel {
         source: &AudioInputSource,
         from_shelf: bool,
     ) {
-        let _ = self.request(
-            source,
-            if from_shelf {
-                Owner::Shelf
-            } else {
-                Owner::Monitor
-            },
-        );
+        let previous = self.source().filter(|s| self.active.is_some() && *s != source).cloned();
+        let owner = if from_shelf { Owner::Shelf } else { Owner::Monitor };
+        if self.request(source, owner).is_ok() && self.active.is_none() {
+            self.reconnect = previous;
+        }
     }
 
     fn request(&mut self, source: &AudioInputSource, owner: Owner) -> Result<(), Issue> {
+        self.cancel_switch();
         if let Some(issue) = self.blocked(source, owner == Owner::Pad) {
             if issue == DEVICE_FAILED || issue == BACKEND_UNAVAILABLE {
                 self.stop();
@@ -337,14 +401,18 @@ impl Panel {
         if let Some(existing) = &mut self.desired {
             // The operator explicitly reapplied the same input. A trim
             // change alone is not a format change or a new permission.
-            if existing.source.auto_gain != source.auto_gain && existing.source.same_endpoint(source) {
+            if existing.source != *source && existing.source.same_endpoint(source) {
                 let mut adjusted = existing.source.clone();
                 adjusted.auto_gain = source.auto_gain;
+                adjusted.continuous = source.continuous;
+                if source.backend.uses_display_name() {
+                    adjusted.host.clone_from(&source.host);
+                }
                 let reuse = adjusted == *source;
                 #[cfg(target_os = "macos")]
                 let reuse = reuse || is_output;
                 if reuse {
-                    existing.source.auto_gain = source.auto_gain;
+                    existing.source = adjusted;
                     if let Some(session) = &self.active {
                         session.mailbox.auto_gain.store(source.auto_gain, Ordering::Release);
                     }
@@ -375,6 +443,8 @@ impl Panel {
     }
 
     pub(in crate::gpui_app) fn stop(&mut self) {
+        self.cancel_switch();
+        self.reconnect = None;
         self.resume_on_unbypass = false;
         self.desired = None;
         self.latest = None;
@@ -397,11 +467,8 @@ impl Panel {
     /// Called on closing F8, not only when the next poll finds it hidden:
     /// closing and reopening the drawer can happen within a single tick.
     pub(in crate::gpui_app::capture_input) fn close_monitor(&mut self) -> bool {
-        if self
-            .desired
-            .as_ref()
-            .is_some_and(|r| r.owner == Owner::Monitor && !r.source.continuous)
-        {
+        self.close_pending_monitor();
+        if self.testing() {
             self.stop();
             return true;
         }
@@ -409,6 +476,7 @@ impl Panel {
     }
 
     fn suspend(&mut self) {
+        self.cancel_switch();
         if let Some(request) = &mut self.desired {
             if request.source.continuous && self.active.is_some() {
                 request.owner = Owner::Warm;
@@ -519,7 +587,7 @@ impl Panel {
             // The previous driver may have failed to close while we waited.
             // Never reopen its family automatically when a late reply arrives.
             if self.driver_busy(request.source.backend) {
-                self.stop();
+                self.stop_after_fault();
                 self.issue = Some(waits::BUSY);
                 return Some(waits::BUSY);
             }
@@ -530,7 +598,7 @@ impl Panel {
                     self.active = Some(session);
                 }
                 Err(issue) => {
-                    self.stop();
+                    self.stop_after_fault();
                     self.issue = Some(issue);
                     return Some(issue);
                 }
@@ -541,12 +609,13 @@ impl Panel {
         if let Some(result) = finished {
             let issue = result.err().unwrap_or(DEVICE_FAILED);
             self.active = None;
-            self.stop();
+            self.stop_after_fault();
             self.issue = Some(issue);
             return Some(issue);
         }
         let frame = session.poll();
         if let Some(frame) = frame {
+            self.reconnect = None;
             self.band_ready = frame.features.selection == self.selection;
             self.latest = Some(frame);
         }

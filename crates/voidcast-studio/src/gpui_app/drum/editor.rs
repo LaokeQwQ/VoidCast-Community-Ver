@@ -341,6 +341,7 @@ impl VoidCastStudioView {
     /// Both the desk and Stage use this stop path. No synthetic key event,
     /// focus move, dismissal or change to physical pad ownership.
     pub(in crate::gpui_app) fn stop_pad_performance_now(&mut self, cx: &mut Context<Self>) {
+        self.auto_stop();
         let busy = LoopAction::Stop.available(self.workspace.arena.drum.loop_mode(), false);
         self.fence_phrase_control();
         if !busy

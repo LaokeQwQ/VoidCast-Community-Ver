@@ -41,6 +41,16 @@ function Get-CommunityPackageLayout {
             "docs/EDITIONS.md", "docs/vj-live.md", "docs/vj-live.zh-CN.md",
             "docs/PLUGINS.md", "docs/PLUGINS.zh-CN.md", "docs/fx-catalog.md", "docs/transfers.md"
         )
+        GuideBundle = "show-guides-v1"
+        ShowGuides = @(
+            "docs/AUTOSHOW.md", "docs/AUTOSHOW.zh-CN.md",
+            "docs/LIGHTING.md", "docs/LIGHTING.zh-CN.md",
+            "docs/MOVE.md", "docs/MOVE.zh-CN.md",
+            "docs/RECOVERY.md", "docs/RECOVERY.zh-CN.md",
+            "docs/EDITIONS.zh-CN.md", "docs/dmx/README.md",
+            "docs/dmx/VoidCast-16.voiddmx.json", "docs/dmx/VoidCast-32.voiddmx.json",
+            "docs/architecture/OPEN_CORE_BOUNDARY.md", "docs/video-routing.zh-CN.pdf"
+        )
         Assets = @(
             "assets/brand/tokens.json", "assets/brand/voidcast-app-icon.png", "assets/brand/voidcast-icon.ico",
             "assets/brand/voidcast-logo-256.png", "assets/brand/voidcast-logo.png",
@@ -263,6 +273,13 @@ try {
         # Validate the exact release layout before processing binary payloads.
         # Extra files remain forbidden even if both hash lists mention them.
         $required = @($layout.Rust.Keys) + $layout.Docs + $layout.Assets + $layout.Marketplace
+        # Older source ZIPs predate the show guides, even at the same version.
+        if ($manifest.PSObject.Properties["guide_bundle"]) {
+            if ($manifest.guide_bundle -isnot [string] -or $manifest.guide_bundle -cne $layout.GuideBundle) {
+                throw "Unsupported Windows guide bundle."
+            }
+            $required += $layout.ShowGuides
+        }
         $components = $manifest.components
         if ($null -eq $components -or @($components.PSObject.Properties).Count -ne $layout.Components.Count) {
             throw "Expected an exact component declaration."

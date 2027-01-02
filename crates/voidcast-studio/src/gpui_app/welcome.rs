@@ -15,6 +15,7 @@ enum Page {
     Ask(Hint),
     Import,
     Mode,
+    Templates,
 }
 #[derive(Default)]
 pub(super) struct Welcome {
@@ -68,6 +69,8 @@ enum Choice {
     File,
     Continue,
     Practice,
+    Templates,
+    Simple,
     Studio,
     Skip,
 }
@@ -163,6 +166,13 @@ impl VoidCastStudioView {
                 if self.drawer == Some(Drawer::Resolume) {
                     self.prompt_resolume(false, cx);
                 }
+            }
+            Choice::Templates if self.welcome.page == Page::Mode => {
+                self.open_starter_styles(window, cx);
+            }
+            Choice::Simple if self.welcome.page == Page::Templates => {
+                self.show_drawer(None, window, cx);
+                self.layout(Layout::Beginner);
             }
             Choice::Studio if self.welcome.page == Page::Mode => {
                 self.show_drawer(None, window, cx);
@@ -291,7 +301,38 @@ impl VoidCastStudioView {
             .p(px(16.))
             .bg(to_gpui_hsla_alpha(Color::hex(0x040915), 0.78))
     }
+    pub(super) fn open_starter_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer != Some(Drawer::Welcome) {
+            self.show_drawer(Some(Drawer::Welcome), window, cx);
+        }
+        if self.drawer == Some(Drawer::Welcome) {
+            self.welcome.serial = self.welcome.serial.wrapping_add(1);
+            self.welcome.page = Page::Templates;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn starter_styles_current(&self, session: u64) -> bool {
+        self.drawer == Some(Drawer::Welcome)
+            && self.welcome.page == Page::Templates && self.welcome.serial == session
+    }
+
     pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        if self.welcome.page == Page::Templates {
+            let p = self.theme.palette;
+            let buttons = h_flex().w_full().items_center().flex_shrink_0()
+                .child(self.welcome_link("starter-back", self.tr(crate::msg::practice::TEMPLATE_BACK), Choice::Continue, cx))
+                .child(div().flex_1())
+                .child(self.welcome_link("starter-simple", self.tr(crate::msg::practice::TEMPLATE_EXIT), Choice::Simple, cx))
+                .child(self.welcome_link("starter-close", self.tr(crate::msg::shared::CLOSE_ESC), Choice::Skip, cx));
+            return self.welcome_shade().child(v_flex()
+                .id("starter-templates").overflow_y_scroll()
+                .w(px(652.)).max_w_full().max_h_full()
+                .gap(px(16.)).p(px(22.)).rounded(px(14.))
+                .bg(to_gpui_rgb(p.arena_panel())).border_1().border_color(to_gpui_rgb(p.hairline()))
+                .child(self.render_starter_styles(self.welcome.serial, cx))
+                .child(buttons));
+        }
         let p = self.theme.palette;
         let question = match self.welcome.page {
             Page::Ask(Hint::Installed) => self.tr(crate::msg::practice::I_FOUND_RESOLUME_BRING_COMPOSITION_OVER),
@@ -323,6 +364,14 @@ impl VoidCastStudioView {
         } else {
             choices = choices
                 .child(self.welcome_option(
+                    "welcome-start-template",
+                    "icons/generate.svg",
+                    self.tr(crate::msg::practice::START_TEMPLATE),
+                    self.tr(crate::msg::practice::TEMPLATE_WELCOME),
+                    Choice::Templates,
+                    cx,
+                ))
+                .child(self.welcome_option(
                     "welcome-practice",
                     "icons/play.svg",
                     self.tr(crate::msg::practice::SHOW_ME_BASICS),
@@ -333,8 +382,8 @@ impl VoidCastStudioView {
                 .child(self.welcome_option(
                     "welcome-studio",
                     "icons/sliders.svg",
-                    self.tr(crate::msg::practice::I_KNOW_MY_WAY_AROUND),
-                    self.tr(crate::msg::practice::OPEN_FULL_STUDIO_BUILD_OWN_SET),
+                    self.tr(crate::msg::practice::PROFESSIONAL),
+                    self.tr(crate::msg::practice::STARTER_EXPERT_WELCOME),
                     Choice::Studio,
                     cx,
                 ));

@@ -1,5 +1,5 @@
 //! Local timing and calibration shared by the desk, Domo and automatic FX.
-//! Only an explicit F8 action opens the chosen audio output.
+//! Only explicit F8 monitoring or a confirmed editor check can open headphones.
 //! Neither the selected hardware nor a running monitor is restored on launch.
 
 use super::*;
@@ -10,8 +10,11 @@ mod clock;
 mod compare;
 mod estimate;
 mod follow;
+pub(super) mod starter;
 #[cfg(any(windows, target_os = "macos"))]
 mod media;
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) use media::check;
 mod monitor;
 mod panel;
 mod preview;
@@ -371,6 +374,14 @@ impl VoidCastStudioView {
     }
 
     fn monitor_blocked(&self) -> Option<&'static str> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.song_check_route().is_some() || check::device_busy() {
+            return Some(self.tr(crate::msg::desk::AUTO_CHECK_BUSY));
+        }
+        self.monitor_base_blocked()
+    }
+
+    fn monitor_base_blocked(&self) -> Option<&'static str> {
         if !cfg!(any(windows, target_os = "macos")) {
             return Some(self.tr(crate::msg::audio::VISUAL_BEATS_ONLY_SYSTEM));
         }
@@ -420,7 +431,7 @@ impl VoidCastStudioView {
         #[cfg(any(windows, target_os = "macos"))]
         let (source, sample) = {
             let input = &self.network_panel.audio;
-            (input.source(), input.metronome_sample())
+            (input.source(), input.metronome_with_ttl())
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let (source, sample) = (None, None);

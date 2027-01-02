@@ -1,7 +1,12 @@
 //! Manual, local mapping banks. The audio/animation loop never touches the disk.
 //! All edits are scoped to Learn. Neither restoring nor undoing opens a port.
+mod preset_ui;
+mod profiles;
+mod reconnect;
+mod sharing;
 use super::midi_memory::{MemoryError, PhraseSave, SaveStep, Slot};
 use super::*;
+use crate::msg::desk as mp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Origin {
@@ -12,6 +17,7 @@ enum Origin {
 }
 
 enum Pending {
+    Profile(Box<profiles::Proposal>),
     Overwrite,
     Phrase(PhraseSave),
     Restore { json: String, count: usize },
@@ -21,6 +27,13 @@ enum Pending {
 
 #[derive(Clone, Copy)]
 enum Command {
+    Profiles,
+    Tune(profiles::Profile),
+    Calibrate,
+    Preview,
+    Merge,
+    Import,
+    Export,
     Select(Slot),
     Save,
     SaveAs(Slot),
@@ -67,6 +80,9 @@ impl DiskJob {
 
 #[derive(Default)]
 pub(super) struct Banks {
+    profiles_open: bool,
+    profile: profiles::Profile,
+    recovery: reconnect::Recovery,
     selected: Option<Slot>,
     origin: Origin,
     previous: Option<String>,
@@ -232,6 +248,7 @@ impl VoidCastStudioView {
         self.midi_banks.dismiss();
         self.midi_banks.busy = true;
         let revision = self.midi_banks.revision;
+        let project = self.workspace.arena.project_generation;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -239,7 +256,10 @@ impl VoidCastStudioView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 cx.notify();
-                if !view.midi_banks.finish(revision, view.midi_routing()) {
+                if !view.midi_banks.finish(revision, view.midi_routing())
+                    || view.workspace.arena.project_generation != project
+                    || view.workspace.arena.browser_tab != ArenaBrowserTab::MidiMap
+                {
                     return;
                 }
                 match result {
@@ -301,6 +321,22 @@ impl VoidCastStudioView {
             Command::Unbind(_) | Command::ReleaseConflict(_) => return,
             Command::Cancel => {}
             Command::Select(s) => self.midi_banks.selected = Some(s),
+            Command::Profiles => self.midi_banks.profiles_open = !self.midi_banks.profiles_open,
+            Command::Tune(profile) => self.midi_banks.profile = profile,
+            Command::Calibrate => self.read_first_controller(),
+            Command::Preview => self.make_controller_map(),
+            Command::Import | Command::Export => {
+                self.share_controller_map(matches!(cmd, Command::Export), cx);
+            }
+            Command::Merge => {
+                if let Some(Pending::Profile(plan)) = prompt {
+                    if plan.current(&self.workspace, &self.midi_router) {
+                        replacement = plan.merged.map(|json| (json, Origin::Edited));
+                    } else {
+                        self.flash(self.tr(mp::MP_STALE));
+                    }
+                }
+            }
             Command::Save => self.save_midi_map(false, cx),
             Command::SaveAs(dest) => {
                 if let Some(Pending::Phrase(save)) = prompt {
@@ -316,6 +352,13 @@ impl VoidCastStudioView {
                 replacement = self.midi_banks.previous.take().map(|s| (s, Origin::Edited))
             }
             Command::Confirm => match prompt {
+                Some(Pending::Profile(plan)) => {
+                    if plan.current(&self.workspace, &self.midi_router) {
+                        replacement = Some((plan.json, Origin::Edited));
+                    } else {
+                        self.flash(self.tr(mp::MP_STALE));
+                    }
+                }
                 Some(Pending::Overwrite) => self.save_midi_map(true, cx),
                 Some(Pending::Phrase(save)) => self.confirm_phrase_map(save, slot, cx),
                 Some(Pending::Restore { json, .. }) => {
@@ -356,11 +399,16 @@ impl VoidCastStudioView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let revision = self.midi_banks.revision;
+        let project = self.workspace.arena.project_generation;
         self.keycap(id, text, active)
-            .h(px(23.))
-            .px(px(5.))
-            .text_size(crate::theme::compact_px(10.5))
-            .on_click(cx.listener(move |view, _, _, cx| view.midi_command(cmd, revision, cx)))
+            .h(px(25.))
+            .px(px(6.))
+            .text_size(crate::theme::ui_px(11.))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if view.workspace.arena.project_generation == project {
+                    view.midi_command(cmd, revision, cx);
+                }
+            }))
     }
 
     pub(super) fn unbind_key(
@@ -388,7 +436,11 @@ impl VoidCastStudioView {
         let slot = selected.label();
         let label = match state.origin {
             Origin::Factory => self.tr(crate::msg::midi::LOCAL_DEFAULT).to_owned(),
-            Origin::Saved(s) => format!("{} · {}", self.tr(crate::msg::shared::LOCAL_BROWSE), s.label()),
+            Origin::Saved(s) => format!(
+                "{} · {}",
+                self.tr(crate::msg::shared::LOCAL_BROWSE),
+                s.label()
+            ),
             Origin::Edited => self.tr(crate::msg::midi::LOCAL_UNSAVED).to_owned(),
         };
         let mut head = h_flex().w_full().gap(px(4.)).items_center().child(
@@ -435,6 +487,7 @@ impl VoidCastStudioView {
         let row = h_flex().w_full().items_center().gap(px(4.));
         if let Some(ref question) = state.pending {
             let prompt = match question {
+                Pending::Profile(proposal) => return card.child(self.midi_proposal(proposal, cx)),
                 Pending::Overwrite => format!("{} {slot}?", self.tr(crate::msg::midi::OVERWRITE)),
                 Pending::Phrase(save) => {
                     let warning = if save.legacy {
@@ -491,7 +544,13 @@ impl VoidCastStudioView {
             };
             // Put the confirmation away from the initiating button: a double
             // tap on Reset, Blank, Save or Load must never confirm the action.
-            let ok = self.map_key("map-ok", self.tr(crate::msg::midi::YES), true, Command::Confirm, cx);
+            let ok = self.map_key(
+                "map-ok",
+                self.tr(crate::msg::midi::YES),
+                true,
+                Command::Confirm,
+                cx,
+            );
             let cancel = self.map_key(
                 "map-cancel",
                 self.tr(crate::msg::shared::CANCEL),
@@ -525,13 +584,26 @@ impl VoidCastStudioView {
             );
         }
         let mut row = row
+            .flex_wrap()
             .child(
-                self.map_key("map-save", self.tr(crate::msg::shared::SAVE), false, Command::Save, cx)
-                    .flex_1(),
+                self.map_key(
+                    "map-save",
+                    self.tr(crate::msg::shared::SAVE),
+                    false,
+                    Command::Save,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
-                self.map_key("map-load", self.tr(crate::msg::midi::LOAD), false, Command::Load, cx)
-                    .flex_1(),
+                self.map_key(
+                    "map-load",
+                    self.tr(crate::msg::midi::LOAD),
+                    false,
+                    Command::Load,
+                    cx,
+                )
+                .flex_1(),
             )
             .child(
                 self.map_key(
@@ -569,7 +641,7 @@ impl VoidCastStudioView {
                 .flex_1(),
             );
         }
-        card.child(row)
+        card.child(row).child(self.midi_layout_card(cx))
     }
 }
 
@@ -600,7 +672,13 @@ mod tests {
             }
             let mut router = default_user_midi_router();
             let mut banks = Banks::default();
-            banks.replace(&mut router, &UserMidiRouter::new().export_json(), Origin::Edited).unwrap();
+            banks
+                .replace(
+                    &mut router,
+                    &UserMidiRouter::new().export_json(),
+                    Origin::Edited,
+                )
+                .unwrap();
             drum.end_rehearsal();
             drum.end_rehearsal(); // switching ports can also enter Learn
             drum.advance_with_bpm(3., 120.);

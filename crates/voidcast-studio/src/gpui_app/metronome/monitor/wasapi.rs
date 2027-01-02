@@ -1,5 +1,5 @@
 //! A fixed WASAPI render endpoint on the metronome worker. No loopback, no
-//! exclusive access, no default endpoint lookup or automatic re-routing.
+//! exclusive access, no default endpoint fallback or automatic re-routing.
 
 use super::{waves, Channel, Device, Tone, Waves};
 use std::{marker::PhantomData, rc::Rc};
@@ -298,6 +298,57 @@ impl Drop for Output {
             }
         }
     }
+}
+
+// Defaults are rejection criteria only: none is ever opened as a route.
+// Recheck all three roles on the same COM apartment before every packet.
+pub(super) struct PrivateRoute {
+    enumerator: IMMDeviceEnumerator,
+    selected: String,
+    _com: Apartment,
+}
+impl PrivateRoute {
+    pub(super) fn new(device: &Device) -> Result<Self, ()> {
+        let com = Apartment::enter()?;
+        let route = Self {
+            enumerator: com.enumerator()?,
+            selected: device.id.clone(),
+            _com: com,
+        };
+        route.check()?;
+        Ok(route)
+    }
+    pub(super) fn check(&self) -> Result<(), ()> {
+        for role in [eConsole, eMultimedia, eCommunications] {
+            // SAFETY: the enumerator is bound to this playback worker. GetId
+            // transfers a single task-allocated string to take_string.
+            let id = unsafe {
+                let endpoint = self
+                    .enumerator
+                    .GetDefaultAudioEndpoint(eRender, role)
+                    .map_err(|_| ())?;
+                take_string(endpoint.GetId().map_err(|_| ())?).ok_or(())?
+            };
+            if !separate(&self.selected, &id) {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn separate(selected: &str, default: &str) -> bool {
+    !selected.trim().is_empty()
+        && !default.trim().is_empty()
+        && !selected.eq_ignore_ascii_case(default)
+}
+#[cfg(test)]
+#[test]
+fn a_default_device_is_never_a_private_output_even_if_its_id_changes_case() {
+    assert!(!separate("render:012A", "RENDER:012a"));
+    assert!(!separate("render:012A", ""));
+    assert!(!separate("", "render:012A"));
+    assert!(separate("render:012A", "render:012B"));
 }
 
 #[cfg(test)]

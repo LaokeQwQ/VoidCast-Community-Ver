@@ -15,6 +15,7 @@ use std::{
     thread,
 };
 
+pub(in crate::gpui_app) mod check;
 mod decode;
 mod mix;
 

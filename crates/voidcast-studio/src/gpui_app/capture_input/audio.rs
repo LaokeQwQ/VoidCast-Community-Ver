@@ -315,7 +315,7 @@ fn scan_devices(backend: AudioInputBackend) -> Result<Devices, Issue> {
         AudioInputBackend::SystemOutput | AudioInputBackend::Microphone => return wasapi::scan(backend),
         AudioInputBackend::AppOutput => return app_output::scan(),
         AudioInputBackend::DirectShow => {}
-        _ => return scan_pro_devices(backend),
+        _ => return Err(BACKEND_UNAVAILABLE),
     }
     scan_dshow(None)
 }
@@ -351,16 +351,10 @@ fn scan_dshow(stop: Option<&AtomicBool>) -> Result<Devices, Issue> {
     reader.join().map_err(|_| UNAVAILABLE)?
 }
 
-#[cfg(windows)]
-fn scan_pro_devices(backend: AudioInputBackend) -> Result<Devices, Issue> {
-    match backend {
-        _ => Err(BACKEND_UNAVAILABLE),
-    }
-}
-
-// A server period change applies only to new audio.
 #[derive(Clone, Copy)]
 struct Signal {
+    // Pre-trim RMS and sample peak, paired with the feature timestamp.
+    levels: u64,
     features: AudioFeatures,
     captured: Instant,
     ttl: Duration,
@@ -368,6 +362,9 @@ struct Signal {
 
 #[derive(Default)]
 struct Mailbox {
+    ltc: crate::timecode::LtcPort,
+    // Single producer scratch. Read only by publish_at on the same worker.
+    pcm_levels: AtomicU64,
     auto_gain: AtomicBool,
     stop: AtomicBool,
     latest: Mutex<Option<Signal>>,
@@ -407,6 +404,15 @@ impl Mailbox {
         captured: Instant,
         ttl: Duration,
     ) -> Result<(), Issue> {
+        self.publish_signal(Signal {
+            levels: self.pcm_levels.load(Ordering::Relaxed),
+            features,
+            captured,
+            ttl,
+        })
+    }
+
+    fn publish_signal(&self, signal: Signal) -> Result<(), Issue> {
         if self.stop.load(Ordering::Acquire) {
             return Err(DEVICE_FAILED);
         }
@@ -414,11 +420,7 @@ impl Mailbox {
             // No waiting behind the UI; next PCM block will publish the latest.
             return Ok(());
         };
-        *latest = Some(Signal {
-            features,
-            captured,
-            ttl,
-        });
+        *latest = Some(signal);
         Ok(())
     }
 }

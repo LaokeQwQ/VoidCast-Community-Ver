@@ -1117,7 +1117,7 @@ impl StageOutputChannel {
                 } else {
                     "VoidCast · Virtual Screen"
                 });
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !fullscreen {
                     level::enable_resize(window);
                 }

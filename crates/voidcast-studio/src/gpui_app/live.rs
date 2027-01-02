@@ -4,12 +4,44 @@
 use super::*;
 use crate::workspace::ON_AIR_MIN_HIT_TARGET_PX as TOUCH;
 
+const LIVE_TAB_GAP: f32 = 4.;
+const LIVE_TAB_PADDING: f32 = 4.;
+const LIVE_TAB_MARKER: f32 = 4.;
+const LIVE_TAB_TEXT: f32 = 12.;
+// Both states reserve the same two-pixel border and marker slot.
+const LIVE_TAB_INSETS: f32 =
+    2. * (2. + LIVE_TAB_PADDING) + LIVE_TAB_MARKER + LIVE_TAB_GAP;
+
 // Keep every deck directly reachable on the locked desk. Never trade away
 // the minimum touch area just because the operator has added another page.
 fn live_deck_width(window: f32, count: usize) -> f32 {
     let budget = if window < 1160. { 256. } else { (window * 0.32).max(304.) };
     let n = count.max(1) as f32;
-    ((budget - (n - 1.) * 4.) / n).floor().clamp(TOUCH, 150.)
+    ((budget - (n - 1.) * LIVE_TAB_GAP) / n)
+        .floor()
+        .clamp(TOUCH, 150.)
+}
+
+// A clipped name is ambiguous on stage. Use the complete name or its
+// one-based address, never a fragment. The tooltip retains the full name.
+// Budget for the bold state, so the label cannot change on selection.
+fn live_deck_caption(title: &str, page: &str, index: usize, width: f32) -> String {
+    let text = deck_tabs::bare_deck_title(title, page).trim();
+    let ems: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            ' ' => 0.4,
+            '0'..='9' => 0.7,
+            'a'..='z' if ch != 'w' && ch != 'm' => 0.65,
+            'A'..='Z' if ch != 'W' && ch != 'M' => 0.9,
+            _ => 1.1,
+        })
+        .sum();
+    if width < 64. || text.is_empty() || ems * LIVE_TAB_TEXT > width - LIVE_TAB_INSETS {
+        (index + 1).to_string()
+    } else {
+        text.to_owned()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -140,7 +172,7 @@ impl VoidCastStudioView {
     pub(super) fn render_on_air_tally_strip(&self, _cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let arena = &self.workspace.arena;
-        let tc = format_smpte(arena.pro_link.smpte_frames_total, arena.pro_link.smpte_fps);
+        let tc = self.timecode_readout();
         let m = self.live_metrics();
         let delay = match self.prefs.output_delay_ms {
             0 => self.tr(crate::msg::live::NO_DELAY).to_owned(),
@@ -244,8 +276,7 @@ impl VoidCastStudioView {
                             .child(self.output_tally()),
                     )
                     .child(div().text_size(crate::theme::compact_px(11.5)).flex_shrink_0().child(format!(
-                        "{}  {tc}    ·    {warp}    ·    {delay}",
-                        self.tr(crate::msg::live::LOCAL_CLOCK)
+                        "{tc}    ·    {warp}    ·    {delay}"
                     )))
                     .child(div().flex_1().min_w_0())
                     .child(
@@ -469,40 +500,70 @@ impl VoidCastStudioView {
         let arena = &self.workspace.arena;
         let count = self.workspace.deck_count();
         let width = live_deck_width(self.window_size.0, count);
-        let mut decks = h_flex().flex_shrink_0().items_center().gap(px(4.));
+        let mut decks = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(LIVE_TAB_GAP));
         for index in 0..count {
-            let name = self.workspace.deck_name(index);
-            let number = index + 1;
-            let title = if count == 2 {
-                name.unwrap_or(if index == 0 {
-                    self.desk_copy().starter_deck_name
-                } else {
-                    self.desk_copy().deck_2_name
-                }).chars().take(10).collect::<String>()
-            } else if width < 72. {
-                format!("D{number}")
-            } else if let Some(name) = name {
-                let limit = ((width - 34.) / 14.) as usize;
-                format!("D{number} {}", name.chars().take(limit).collect::<String>())
-            } else {
-                format!("Deck {number}")
-            };
-            let tint = self.workspace.deck_color(index)
-                .and_then(|id| TRACK_COLOR_PALETTE.get(usize::from(id)).copied());
+            let active = arena.active_deck == index;
+            let tint = deck_tabs::tab_tint(self.workspace.deck_color(index), self.theme);
+            let name = self.deck_title(index);
+            let caption = live_deck_caption(&name, &self.deck_page_label(index), index, width);
+            let owner = cx.weak_entity();
             decks = decks.child(
-                self.keycap(format!("live-deck-{index}"), title, arena.active_deck == index)
-                .h(px(TOUCH))
-                .w(px(width))
-                .px(px(3.))
-                .when_some(tint, |key, tint| {
-                    key.border_b_2().border_color(to_gpui_rgb(Color::hex(tint)))
-                })
-                .text_size(px(12.))
-                .truncate()
-                .stage_control(press::Hit::Deck(index), cx, move |this, _, _, cx| {
-                    this.select_desk_deck(index);
-                    cx.notify();
-                }),
+                h_flex()
+                    .id(SharedString::from(format!("live-deck-{index}")))
+                    .flex_shrink_0()
+                    .h(px(TOUCH))
+                    .w(px(width))
+                    .items_center()
+                    .px(px(LIVE_TAB_PADDING))
+                    .gap(px(LIVE_TAB_GAP))
+                    .rounded(px(7.))
+                    .border_2()
+                    .border_color(to_gpui_hsla_alpha(tint, if active { 1. } else { 0.22 }))
+                    .bg(to_gpui_hsla_alpha(tint, deck_tabs::tab_fill(active, false)))
+                    .hover(move |el| {
+                        el.bg(to_gpui_hsla_alpha(tint, deck_tabs::tab_fill(active, true)))
+                            .border_color(to_gpui_hsla_alpha(tint, if active { 1. } else { 0.6 }))
+                    })
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(LIVE_TAB_MARKER))
+                            .h(px(if active { 30. } else { 18. }))
+                            .rounded(px(LIVE_TAB_MARKER / 2.))
+                            .bg(to_gpui_rgb(tint)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_center()
+                            .whitespace_nowrap()
+                            .text_size(px(LIVE_TAB_TEXT))
+                            .line_height(px(16.))
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(to_gpui_rgb(p.arena_text()))
+                            .child(caption),
+                    )
+                    .tooltip(move |window, cx| {
+                        let text = owner
+                            .upgrade()
+                            .map(|view| view.read(cx).deck_tab_hint(index))
+                            .unwrap_or_else(|| name.clone());
+                        gpui_component::tooltip::Tooltip::new(text).build(window, cx)
+                    })
+                    .stage_control(press::Hit::Deck(index), cx, move |this, _, _, cx| {
+                        this.select_desk_deck(index);
+                        cx.notify();
+                    }),
             );
         }
         h_flex()
@@ -585,6 +646,69 @@ mod tests {
             assert!(w * count as f32 + 4. * (count - 1) as f32 <= 308.);
         }
         assert!(live_deck_width(1920., 6) >= 72.);
+    }
+
+    #[test]
+    fn live_deck_colors_follow_metadata_and_return_to_the_theme_default() {
+        let mut ws = StudioWorkspace::new();
+        let dark = StudioTheme::dark_studio();
+        let light = StudioTheme::warm_light();
+        ws.set_deck_metadata(1, Some("Encore"), Some(4)).unwrap();
+        assert_eq!(
+            deck_tabs::tab_tint(ws.deck_color(1), dark),
+            Color::hex(TRACK_COLOR_PALETTE[4])
+        );
+        assert_ne!(
+            deck_tabs::tab_tint(ws.deck_color(1), light),
+            light.palette.arena_teal_bright()
+        );
+        ws.set_deck_metadata(1, None, None).unwrap();
+        for theme in [dark, light] {
+            assert_eq!(
+                deck_tabs::tab_tint(ws.deck_color(1), theme),
+                theme.palette.arena_teal_bright()
+            );
+        }
+        assert!(deck_tabs::tab_fill(true, false) > deck_tabs::tab_fill(false, true));
+    }
+
+    #[test]
+    fn live_deck_names_are_complete_or_use_the_page_address() {
+        let wide = live_deck_width(1600., 2);
+        assert_eq!(live_deck_caption("Deck 1 · Main", "Deck 1", 0, wide), "Main");
+        assert_eq!(live_deck_caption("Deck 2 · Spare", "Deck 2", 1, wide), "Spare");
+        assert_eq!(live_deck_caption("主舞台", "素材页 1", 0, wide), "主舞台");
+        assert_eq!(live_deck_caption("备用", "素材页 2", 1, wide), "备用");
+        assert_eq!(live_deck_caption("终场返场", "素材页 3", 2, wide), "终场返场");
+        assert_eq!(live_deck_caption("Encore", "Deck 4", 3, wide), "Encore");
+        assert_eq!(live_deck_caption("素材页 6", "素材页 6", 5, wide), "素材页 6");
+        assert_eq!(live_deck_caption("WWWWWWWWWWWW", "Deck 4", 3, wide), "4");
+        assert_eq!(live_deck_caption("  ", "Deck 5", 4, wide), "5");
+    }
+
+    #[test]
+    fn live_decks_keep_six_distinct_addresses_and_stable_touch_bounds() {
+        for window in [960., 1024., 1159., 1160., 1280., 1366., 1600., 1920., 3840.] {
+            let width = live_deck_width(window, 6);
+            let span = width * 6. + LIVE_TAB_GAP * 5.;
+            assert!(width >= TOUCH && width - LIVE_TAB_INSETS >= 2. * LIVE_TAB_TEXT);
+            assert!(span <= (window * 0.32).max(308.));
+            for index in 0..6 {
+                let page = format!("素材页 {}", index + 1);
+                let number = (index + 1).to_string();
+                let title = "同名开场素材的第二版及舞台过渡";
+                assert_eq!(live_deck_caption(title, &page, index, width), number);
+                let default = live_deck_caption(&page, &page, index, width);
+                assert!(default == number || default == page);
+                if window <= 1159. {
+                    assert_eq!(default, number);
+                    assert_eq!(live_deck_caption("Main", "Deck 1", index, width), number);
+                } else if window >= 1600. {
+                    assert_eq!(default, page);
+                    assert_eq!(live_deck_caption("Encore", &page, index, width), "Encore");
+                }
+            }
+        }
     }
 
     #[test]

@@ -252,7 +252,7 @@ foreach ($tree in @("assets", "docs", "marketplace")) {
         throw "Choose an -OutputDir outside the public source directory: $source"
     }
 }
-$publicFiles = $layout.Docs + $layout.Assets + $layout.Marketplace
+$publicFiles = $layout.Docs + $layout.Assets + $layout.Marketplace + $layout.ShowGuides
 foreach ($relative in $publicFiles) {
     $src = Join-Path $repo $relative
     Assert-PlainPath $src
@@ -475,6 +475,7 @@ $manifest = [ordered]@{
     components = [ordered]@{ go = -not $SkipGo; spout = -not $SkipSpout }
     product = $layout.Product
     audio_backends = $layout.AudioBackends
+    guide_bundle = $layout.GuideBundle
     version = $version
     commit = $commit
     generated_utc = [DateTime]::UtcNow.ToString("o")

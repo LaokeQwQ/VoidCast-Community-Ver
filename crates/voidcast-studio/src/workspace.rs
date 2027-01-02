@@ -748,11 +748,12 @@ pub enum ArenaInspectorTab {
     NodeGraph,
 }
 
-/// Bottom-right Browser dock tabs (`Files` | `Effects` | `Sources` | `MIDI Map` | `Advanced Output`).
+/// Bottom-right Browser dock tabs (`Files` | `Effects` | `Generators` | `Sources` | `MIDI Map` | `Advanced Output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArenaBrowserTab {
     Files,
     Effects,
+    Generators,
     Sources,
     MidiMap,
     Outputs,
@@ -1661,10 +1662,10 @@ impl Default for ArenaDeckState {
                     mod_source: ModSource::None,
                 },
             ],
-            edge_blend_pct: 0.18,
-            slice_corners: [[0.09, 0.11], [0.92, 0.04], [0.96, 0.93], [0.04, 0.89]],
+            edge_blend_pct: 0.,
+            slice_corners: [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
             slice_warp_enabled: false,
-            edge_blend_4: [0.14, 0.14, 0.04, 0.04],
+            edge_blend_4: [0.; 4],
             edge_blend_gamma: 2.2,
             show_dj_booth: true,
             sec_dashboard: true,
@@ -1704,6 +1705,9 @@ pub struct StudioWorkspace {
     pub inspector: InspectorState,
     pub slices: Vec<OutputSlice>,
     pub arena: ArenaDeckState,
+    /// Editable project data, not the transport or machine-local favorites.
+    pub(crate) auto_show: Option<crate::autoshow::AutoShow>,
+    pub(crate) drum_phrases: Option<[Option<crate::real_midi::DrumPhrase>; 4]>,
 }
 
 impl Default for StudioWorkspace {
@@ -1739,6 +1743,8 @@ impl StudioWorkspace {
                 height_px: 2160.0,
             }],
             arena: ArenaDeckState::default(),
+            auto_show: None,
+            drum_phrases: None,
         }
     }
 
@@ -2741,7 +2747,7 @@ impl StudioWorkspace {
         Ok(())
     }
 
-    fn set_slot_shader(
+    pub(crate) fn set_slot_shader(
         &mut self,
         layer: u16,
         column: u16,
@@ -3249,9 +3255,9 @@ impl StudioWorkspace {
             slice.offset_x_px = 0.0;
             slice.offset_y_px = 0.0;
         }
-        self.arena.slice_corners = [[0.09, 0.11], [0.92, 0.04], [0.96, 0.93], [0.04, 0.89]];
-        self.arena.edge_blend_pct = 0.18;
-        self.arena.edge_blend_4 = [0.14, 0.14, 0.04, 0.04];
+        self.arena.slice_corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        self.arena.edge_blend_pct = 0.;
+        self.arena.edge_blend_4 = [0.; 4];
         Ok(())
     }
 
@@ -3313,6 +3319,23 @@ impl StudioWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_projection_clears_all_four_edges_and_offsets() {
+        let mut ws = super::StudioWorkspace::new();
+        let unit = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        assert_eq!(ws.arena.slice_corners, unit);
+        ws.arena.slice_corners[0] = [0.1, 0.2];
+        ws.arena.edge_blend_4 = [0.15; 4];
+        ws.arena.edge_blend_pct = 0.2;
+        ws.slices[0].offset_x_px = 26.;
+        ws.slices[0].offset_y_px = -54.;
+        ws.reset_slice_warp().unwrap();
+        assert_eq!(ws.arena.slice_corners, unit);
+        assert_eq!(ws.arena.edge_blend_4, [0.; 4]);
+        assert_eq!(ws.arena.edge_blend_pct, 0.);
+        assert_eq!([ws.slices[0].offset_x_px, ws.slices[0].offset_y_px], [0., 0.]);
+    }
+
     use super::*;
 
     #[test]

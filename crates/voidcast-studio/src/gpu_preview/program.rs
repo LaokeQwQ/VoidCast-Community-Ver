@@ -284,6 +284,7 @@ struct Review<'a> {
 
 enum Sources<'a> {
     Desk { live: Option<u16>, cue: Option<Key> },
+    Timeline(f32),
     Review(&'a Review<'a>),
 }
 
@@ -388,6 +389,7 @@ struct View<'a> {
     time: f32,
     beat: f32,
     low: f32,
+    sequence_clock: f32,
     mid: f32,
     high: f32,
     fft: f32,
@@ -461,7 +463,7 @@ impl View<'_> {
             } else {
                 self.fx_audio.trigger_level(slot.trigger).unwrap_or(0.)
             };
-            let gate = gate * slot.sequence.sample(self.ws.arena.fx_clock.unwrap_or(self.beat));
+            let gate = gate * slot.sequence.sample(self.sequence_clock);
             if gate <= 0. {
                 continue;
             }
@@ -865,6 +867,16 @@ pub(super) fn base_scene(
     )
 }
 
+// Only the explicitly confirmed Program route receives a song clock.
+pub(super) fn timeline_scene(
+    ws: &StudioWorkspace,
+    shot: auto_preview::Shot,
+    audio: AudioSignal,
+    motion: &AudioMotion,
+) -> StageCompositeParams {
+    compose(ws, shot.ms as f32 * 0.001, Sources::Timeline(shot.bar), None, audio, None, Some(motion))
+}
+
 fn compose(
     ws: &StudioWorkspace,
     time: f32,
@@ -875,12 +887,13 @@ fn compose(
     motion_state: Option<&AudioMotion>,
 ) -> StageCompositeParams {
     let arena = &ws.arena;
-    let (live, cue, review) = match sources {
-        Sources::Desk { live, cue } => (live, cue, None),
-        Sources::Review(review) => (None, None, Some(review)),
+    let (live, cue, review, clock) = match sources {
+        Sources::Desk { live, cue } => (live, cue, None, arena.fx_clock),
+        Sources::Review(review) => (None, None, Some(review), arena.fx_clock),
+        Sources::Timeline(bar) => (None, None, None, Some(bar)),
     };
     let live = live.filter(|&layer| ws.track_role(layer) != Some(TrackRole::Audio));
-    let beat = arena.fx_clock.filter(|time|time.is_finite())
+    let beat = clock.filter(|time| time.is_finite())
         .map_or(arena.beat_phase, |time| time.rem_euclid(1.));
     let global_bypass = arena.global_bypass && draft.is_none();
     let generator_demo = matches!(audio, AudioSignal::Demo)
@@ -913,6 +926,7 @@ fn compose(
     };
     let view = View {
         ws,
+        sequence_clock: clock.unwrap_or(beat),
         review,
         fx_audio: audio,
         time,

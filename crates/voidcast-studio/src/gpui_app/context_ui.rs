@@ -201,6 +201,18 @@ pub(super) fn icon(path: &'static str) -> Icon {
     Icon::empty().path(path)
 }
 
+// PopupMenu already supplies the icon slot, the leading gap, text_sm and
+// the 26px minimum row height for both ElementItem and Submenu. Only lay
+// out the two columns after the icon, using the native submenu's gap.
+fn menu_columns() -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .items_center()
+        .justify_between()
+}
+
 pub(super) fn panel(
     menu: PopupMenu,
     p: StudioPalette,
@@ -215,12 +227,7 @@ pub(super) fn panel(
         .check_side(Side::Right)
         .item(
             PopupMenuItem::element(move |_, _| {
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(32.))
-                    .gap(px(9.))
-                    .items_center()
+                menu_columns()
                     .child(
                         div()
                             .min_w_0()
@@ -276,6 +283,30 @@ fn key_legend(hint: &str) -> bool {
     }
 }
 
+// A caller can disable an item after constructing it. Resolve semantic
+// colors inside the native menu row, after it has applied its text style.
+#[derive(gpui::IntoElement)]
+struct MenuCaption {
+    label: SharedString,
+    ink: Option<Color>,
+}
+
+impl gpui::RenderOnce for MenuCaption {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_component::ActiveTheme as _;
+
+        let ink = self
+            .ink
+            .filter(|_| window.text_style().color == cx.theme().foreground);
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when_some(ink, |caption, color| caption.text_color(to_gpui_rgb(color)))
+            .child(self.label)
+    }
+}
+
 fn row(
     p: StudioPalette,
     path: &'static str,
@@ -290,23 +321,11 @@ fn row(
         hint
     };
     PopupMenuItem::element(move |_, _| {
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(11.))
-            .pl(px(4.))
-            .h(px(29.))
-            .items_center()
-            .text_size(crate::theme::ui_px(12.5))
-            .when_some(ink, |r, color| r.text_color(to_gpui_rgb(color)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(label.clone()),
-            )
+        menu_columns()
+            .child(MenuCaption {
+                label: label.clone(),
+                ink,
+            })
             .when(!hint.is_empty(), |r| {
                 r.child(
                     h_flex()
@@ -314,15 +333,13 @@ fn row(
                         .items_center()
                         .text_size(crate::theme::compact_px(11.5))
                         .whitespace_nowrap()
-                        .when(!keycap, |hint| {
-                            hint.text_color(to_gpui_rgb(p.arena_muted()))
-                        })
-                        // Inherit the menu's text color for keyboard hints:
-                        // callers can still disable an item after building it.
+                        // Keep the native selected/disabled foreground for both
+                        // value hints and key legends.
+                        .when(!keycap, |hint| hint.opacity(0.84))
                         .when(keycap, |key| {
                             key.justify_center()
                                 .min_w(px(24.))
-                                .h(px(21.))
+                                .h(px(20.))
                                 .px(px(5.))
                                 .rounded(px(5.))
                                 .bg(to_gpui_rgb(p.arena_well()))
@@ -377,14 +394,7 @@ pub(super) fn unavailable(
     label: impl Into<SharedString>,
     reason: impl Into<SharedString>,
 ) -> PopupMenuItem {
-    row(
-        p,
-        "icons/lock.svg",
-        label.into(),
-        reason.into(),
-        Some(p.arena_dim()),
-    )
-    .disabled(true)
+    row(p, "icons/lock.svg", label.into(), reason.into(), None).disabled(true)
 }
 
 impl VoidCastStudioView {
@@ -473,6 +483,29 @@ mod tests {
             "", "A", "B", "C", "D", "F0", "F13", "L2 · 03", "128 BPM", "50%", "双击", "On air",
         ] {
             assert!(!key_legend(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn menu_actions_keep_the_native_icon_check_and_disabled_slots() {
+        let p = StudioPalette::DARK_STUDIO;
+        for item in [
+            action(p, "icons/grid.svg", "Grid", ""),
+            action(p, "icons/copy.svg", "Copy", "Ctrl+C"),
+            trigger(p, "Play", "A"),
+            danger(p, "icons/stop.svg", "Stop", ""),
+        ] {
+            assert!(matches!(
+                item.checked(true).disabled(true),
+                PopupMenuItem::ElementItem {
+                    icon: Some(_),
+                    checked: true,
+                    disabled: true,
+                    handler: None,
+                    action: None,
+                    ..
+                }
+            ));
         }
     }
 

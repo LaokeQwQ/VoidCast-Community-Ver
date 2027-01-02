@@ -1,7 +1,8 @@
 //! Real OS Local Filesystem Media Browser (`std::fs::read_dir`).
 //!
 //! Shows local media, projects and lyrics. Only picture and video assets
-//! enter bulk imports; lyric files open in the manual pad editor.
+//! enter bulk imports; lyrics open in the manual pad editor, and standalone
+//! audio opens a local rhythm analysis, never a video pad or a live input.
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,6 +15,7 @@ pub enum FileEntryKind {
     Video,
     Image,
     Hap,
+    Audio,
     Project,
     Lyrics,
 }
@@ -247,6 +249,9 @@ pub fn classify_media_extension(path: &Path) -> Option<FileEntryKind> {
     match ext.as_str() {
         "avc" | "avc6" | "avc7" | "voidshow" => Some(FileEntryKind::Project),
         "lrc" => Some(FileEntryKind::Lyrics),
+        "wav" | "mp3" | "m4a" | "flac" | "aac" | "aif" | "aiff" | "ogg" => {
+            Some(FileEntryKind::Audio)
+        }
         "hap" | "dxv" => Some(FileEntryKind::Hap),
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "mpg" | "mpeg" | "mxf" | "wmv" => {
             let stem = path
@@ -472,6 +477,37 @@ mod tests {
         assert_eq!(entry.kind, FileEntryKind::Lyrics);
         assert_eq!(crate::lyrics::read_lrc(&entry.path).unwrap().lines.len(), 1);
         assert!(!crate::resolume::allowed_file(&lyric));
+        assert_eq!(collect_media_files_recursive(root), [picture]);
+    }
+
+    #[test]
+    fn standalone_audio_is_listed_individually_but_never_imported_as_visual_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let audio = ["WAV", "Mp3", "m4a", "flac", "aac", "aif", "AIFF", "ogg"];
+        for ext in audio {
+            let path = root.join(format!("节奏.{ext}"));
+            fs::write(&path, [1, 2]).unwrap();
+            assert!(!crate::resolume::allowed_file(&path));
+            #[cfg(all(feature = "gpui-ui", any(windows, target_os = "macos")))]
+            assert!(crate::smart_assist::portable::GROOVE_EXTENSIONS
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(ext)));
+        }
+        let picture = root.join("frame.png");
+        fs::write(&picture, []).unwrap();
+        fs::write(root.join(".voidcast-audio.partial.wav"), []).unwrap();
+        fs::write(root.join("mix.wav.bak"), []).unwrap();
+        let browser = LocalFileBrowser::new(root);
+        assert_eq!(browser.entries().len(), audio.len() + 1);
+        assert_eq!(
+            browser
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == FileEntryKind::Audio && entry.size_bytes == 2)
+                .count(),
+            audio.len()
+        );
         assert_eq!(collect_media_files_recursive(root), [picture]);
     }
 

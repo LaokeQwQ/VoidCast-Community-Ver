@@ -1,5 +1,6 @@
 //! Network controls keep unsaved edits separate from active listeners.
 use super::*;
+mod art_discovery;
 use crate::network::{self, Inventory, NetworkSettings, Route};
 use crate::transfer::{Event, Failure, Transfer, TransferConfig};
 use std::net::Ipv4Addr;
@@ -300,6 +301,8 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn toggle_ndi_sender(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.wait_for_phones() { return; }
         self.network_panel.confirm_send = None;
         if self.workspace.mode == StudioMode::OnAir {
             self.flash(self.tr(crate::msg::routing::UNLOCK_AIR_FIRST));
@@ -1343,6 +1346,20 @@ impl VoidCastStudioView {
             .gap(px(12.))
             .text_size(crate::theme::ui_px(13.));
         if page.audio() {
+            if self.starter_mode() && page == Section::Audio {
+                use metronome::starter::Beat;
+                // Do not claim an audio input exists when a DJ deck or timecode
+                // owns the clock, or instruct the user to re-arm a running follower.
+                let hint = match self.starter_clock().beat {
+                    Beat::Setup => Some(crate::msg::practice::STARTER_AUDIO_GUIDE),
+                    Beat::Ready => Some(crate::msg::practice::STARTER_AUDIO_READY),
+                    Beat::Timecode => Some(crate::msg::practice::STARTER_EXTERNAL_HINT),
+                    Beat::Dj | Beat::Listening | Beat::Holding | Beat::Audio => None,
+                };
+                if let Some(hint) = hint {
+                    rows = rows.child(self.body_text(self.tr(hint)).w_full());
+                }
+            }
             rows = rows.child(self.render_metronome(cx));
             #[cfg(any(windows, target_os = "macos"))]
             {

@@ -10,6 +10,7 @@
 
 mod lyrics;
 mod phrase_preview;
+pub(crate) mod auto_preview;
 mod preview_stamp;
 mod program;
 #[cfg(any(windows, target_os = "macos"))]
@@ -283,6 +284,7 @@ pub struct GpuPreviewPipeline {
     pub(crate) monitors: quality::Monitors,
     scene_gate: scene_gate::Gate,
     storyboard: storyboard::Desk,
+    auto_bus: auto_preview::Bus,
     poster_epochs: HashMap<Key, u64>,
     pub preview_image: Option<Arc<RenderImage>>,
     ordinary_preview: Option<preview_stamp::Stamp>,
@@ -342,6 +344,7 @@ impl GpuPreviewPipeline {
             monitors: quality::Monitors::default(),
             scene_gate: scene_gate::Gate::default(),
             storyboard: Default::default(),
+            auto_bus: Default::default(),
             poster_epochs: HashMap::new(),
             preview_image: None,
             ordinary_preview: None,
@@ -526,6 +529,7 @@ impl GpuPreviewPipeline {
     }
 
     pub fn reset_media(&mut self) {
+        self.auto_release();
         self.stop_sketch();
         self.storyboard.clear_history();
         self.poster_epochs.clear();
@@ -813,6 +817,7 @@ impl GpuPreviewPipeline {
             .flatten()
             .chain(self.custom_thumbs.values())
             .chain(self.storyboard.visible())
+            .chain(self.auto_bus.image.as_ref())
             .map(|image| image.id),
         );
     }
@@ -922,17 +927,28 @@ impl GpuPreviewPipeline {
         cue: Option<Key>,
         draft: Option<&[crate::workspace::ArenaEffectSlot]>,
     ) -> StageCompositeParams {
+        self.source_scene(ws, time, cue, draft, None)
+    }
+
+    fn source_scene(
+        &self,
+        ws: &StudioWorkspace,
+        time: f32,
+        cue: Option<Key>,
+        draft: Option<&[crate::workspace::ArenaEffectSlot]>,
+        shot: Option<auto_preview::Shot>,
+    ) -> StageCompositeParams {
         let live = self.live_stage_layer(ws);
-        let mut scene = program::base_scene(
-            ws,
-            time,
-            live,
-            cue,
-            draft,
-            self.audio_signal,
-            self.practice_pulse,
-            Some(&self.audio_motion),
-        );
+        let mut scene = if let Some(shot) = shot {
+            let mut scene = program::timeline_scene(ws, shot, self.audio_signal, &self.audio_motion);
+            shot.apply(&mut scene);
+            scene
+        } else {
+            program::base_scene(
+                ws, time, live, cue, draft, self.audio_signal, self.practice_pulse,
+                Some(&self.audio_motion),
+            )
+        };
         if ws.arena.show_test_card {
             return scene;
         }
@@ -1346,7 +1362,9 @@ impl GpuPreviewPipeline {
         self.sync_media(ws, visible, output);
         // Advance once, not once per Preview/Program/transition render.
         self.audio_motion.advance(self.audio_signal, time_sec, ws.arena.beat_response.sensitivity);
-        let mut params = self.base_scene(ws, time_sec, None, None);
+        let shot = self.auto_program_shot(ws);
+        let auto_fade = shot.is_some() && self.auto_fading() && !freeze_program;
+        let mut params = self.source_scene(ws, time_sec, None, None, shot);
         self.source_history.apply(ws, None, &mut params);
         let dry_fx = if self.phrase_auditioning() { Some(params.fx) } else { None };
         program::apply_live_drums(ws, &mut params);
@@ -1424,12 +1442,13 @@ impl GpuPreviewPipeline {
         };
         // During a TAKE only the GPU blend can provide a final monitor.
         // Never use the pre-mix proxy from the ordinary two-scene path.
-        let mut monitor = if visible && draw_program {
+        let mut monitor = if visible && draw_program && !auto_fade {
             self.monitors.request(size)
         } else {
             None
         };
         let mirror = draw_program
+            && !auto_fade
             && !freeze_program
             && !loading
             && plan
@@ -1438,6 +1457,7 @@ impl GpuPreviewPipeline {
         // Keep the ordinary delivery clock, but don't draw, map and upload
         // another UHD image for a repeated texture. B is still independent.
         let reusable = draw_program
+            && !auto_fade
             && !freeze_program
             && !loading
             && !ws.arena.take_active
@@ -1527,6 +1547,9 @@ impl GpuPreviewPipeline {
         }
         let published = program.is_some() || reused;
         if let Some(mut frame) = program {
+            if auto_fade && !loading && !rescuing {
+                self.auto_fade(&mut frame);
+            }
             if let Some(candidate) = preview.as_ref().filter(|_| {
                 !rescuing && !gpu_mixed && ws.arena.take_active && !freeze_program
                     && ws.arena.audition.draft.is_none()

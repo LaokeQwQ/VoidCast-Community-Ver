@@ -6,7 +6,6 @@ use crate::fx::{ids, pads};
 mod loop_break;
 mod phrases;
 mod recall;
-#[cfg(any(feature = "gpui-ui", test))]
 pub(crate) use phrases::DrumPhrase;
 #[cfg(feature = "gpui-ui")]
 pub(crate) use phrases::DrumVariation;

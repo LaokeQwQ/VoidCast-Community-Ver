@@ -242,6 +242,7 @@ impl VoidCastStudioView {
             save.cursor_default().opacity(0.42)
         };
         let tally = Tally::read(&self.workspace, page.index).label(self.locale == Locale::EnUs);
+        let tint = tab_tint(edit.tint, self.theme);
         let card = v_flex()
             .w(px(440.))
             .max_w(px((self.window_size.0 - 32.).max(260.)))
@@ -258,7 +259,7 @@ impl VoidCastStudioView {
                     .items_center()
                     .gap(px(10.))
                     .child(icon_svg("icons/grid.svg", px(18.), p.arena_teal_bright()))
-                    .child(self.heading(format!("Deck {}", page.index + 1)))
+                    .child(self.heading(self.deck_page_label(page.index)))
                     .child(div().flex_1())
                     .child(self.body_text(tally)),
             )
@@ -270,13 +271,17 @@ impl VoidCastStudioView {
                     .gap(px(10.))
                     .px(px(14.))
                     .rounded(px(8.))
-                    .bg(to_gpui_rgb(p.arena_well()))
+                    .bg(to_gpui_hsla_alpha(
+                        tint,
+                        tab_fill(page.active == page.index, false),
+                    ))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(5.))
                             .h(px(23.))
                             .rounded(px(3.))
-                            .bg(to_gpui_rgb(color(edit.tint, p.arena_teal_bright()))),
+                            .bg(to_gpui_rgb(tint)),
                     )
                     .child(
                         div()

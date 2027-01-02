@@ -23,7 +23,7 @@ import (
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/pkg/protocol"
 )
 
-var daemonVersion = "0.3.1"
+var daemonVersion = "0.3.2"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))

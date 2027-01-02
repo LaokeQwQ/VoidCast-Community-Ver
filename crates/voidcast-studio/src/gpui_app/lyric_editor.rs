@@ -402,7 +402,7 @@ impl VoidCastStudioView {
             || target.selection.clip != Some((target.layer, target.column))
         {
             self.lyric_editor.propose(target, path);
-            self.reveal_browser(ArenaBrowserTab::Sources);
+            self.reveal_browser(ArenaBrowserTab::Generators);
             self.flash(self.tr(crate::msg::lyric_editor::CONFIRM_LYRIC_PAD_SOURCES_PROGRAM_UNCHANGED));
             cx.notify();
         } else {
@@ -486,16 +486,9 @@ impl VoidCastStudioView {
         .detach();
     }
 
-    pub(super) fn render_lyric_sources(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_lyric_generator(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let editor = &self.lyric_editor;
-        let query = self.search_input.read(cx).value();
-        if !editor.pending() && !self.coach.ready(Spot::ImportLyrics)
-            && !"歌词视效 歌词层 叠加层 字幕 lrc lyric visual lyrics overlay subtitles"
-                .contains(&query.trim().to_lowercase())
-        {
-            return div();
-        }
         let mut panel = v_flex()
             .w_full()
             .flex_shrink_0()

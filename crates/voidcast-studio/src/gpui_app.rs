@@ -15,9 +15,11 @@ mod capture_input;
 #[path = "gpui_app/capture_input/mac.rs"]
 mod capture_input;
 mod audio_meter;
+mod auto_editor;
 #[cfg(any(windows, target_os = "macos"))]
 mod reaction;
 mod clip_inspector;
+mod inspector_controls;
 mod placement;
 mod pad_actions;
 mod context_ui;
@@ -34,12 +36,15 @@ mod link;
 mod console;
 mod deck_strip;
 mod welcome;
+mod beginner;
 mod settings;
+mod lighting;
 mod output_settings;
 mod audio_processing;
 mod conversion;
 mod domo;
 mod metronome;
+mod auto_runtime;
 mod guide;
 mod keymap;
 use guide::Spot;
@@ -54,17 +59,23 @@ mod inputs;
 mod layer_strip;
 mod last_picture;
 mod live;
+mod timecode_sync;
 mod lyric_editor;
 mod midi_banks;
 mod midi_feedback;
 mod midi_memory;
 mod practice_launch;
+mod startup;
 
 use practice_launch::PracticeLaunch;
 mod recommendations;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use recommendations::audio::stream_song;
 mod file_shelf;
+mod audio_file;
 mod about;
 mod hardware_meter;
+mod performance_report;
 mod deck_tabs;
 mod monitors;
 mod ndi_rate;
@@ -76,8 +87,10 @@ pub(crate) use ndi_input::check_discovery;
 mod on_air;
 mod resolume_import;
 mod routing;
+mod recovery;
 mod show_guard;
 mod show_library;
+mod project_bundle;
 mod spout;
 mod still_bank;
 mod user_files;
@@ -118,7 +131,8 @@ use crate::real_midi::{
 };
 use crate::real_net_sync::{LiveNetSyncSnapshot, NetDeckProtocol, RealNetSyncHub, ReceiveState};
 use crate::smart_assist::TrackRole;
-use crate::stage_output::{DisplayTarget, StageOutputChannel, enumerate_displays};
+use crate::stage_output::{DisplayTarget, enumerate_displays};
+use crate::stage_output::StageOutputChannel;
 use crate::telemetry::TelemetryBank;
 use crate::theme::{
     Color, StudioPalette, StudioTheme, sync_gpui_component_theme, to_gpui_hsla_alpha, to_gpui_rgb,
@@ -216,7 +230,6 @@ mod mac_window {
 const VISIBLE_COLS: usize = DECK_COLUMNS as usize;
 const LAYER_STRIP_WIDTH_PX: f32 = 220.0;
 const STOP_COLUMN_PX: f32 = crate::workspace::ON_AIR_MIN_HIT_TARGET_PX;
-const SPLASH_DURATION_SECS: f32 = 2.0;
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/brand/voidcast-logo.png");
 
 /// Controls whether the application boots through the animated GPU Splash Screen.
@@ -718,6 +731,7 @@ fn next_fx_name(base: &str, entries: &[crate::fx::library::Entry]) -> String {
 
 #[derive(Default)]
 struct MidiPorts {
+    signal: inspector_controls::MidiReadout,
     inputs: Vec<String>,
     outputs: Vec<String>,
     scanning: bool,
@@ -1044,8 +1058,10 @@ pub struct VoidCastStudioView {
     gpu: GpuPreviewPipeline,
     file_browser: LocalFileBrowser,
     shelf: file_shelf::Shelf,
+    audio_file: audio_file::AudioFile,
     file_search: Entity<InputState>,
     midi_host: RealMidiHost,
+    timecode: crate::timecode::Follower,
     midi_ports: MidiPorts,
     midi_router: UserMidiRouter,
     midi_banks: midi_banks::Banks,
@@ -1053,9 +1069,11 @@ pub struct VoidCastStudioView {
     prefs: Preferences,
     prefs_warning: Option<String>,
     drawer: Option<Drawer>,
+    auto_editor: auto_editor::Editor,
     welcome: welcome::Welcome,
     settings_page: settings::Page,
     settings_ui: settings::State,
+    lighting: lighting::State,
     settings_tool: bool,
     output_settings: output_settings::OutputSettings,
     /// Guard used only during the local-only first-run exercise; never persisted as an active session.
@@ -1076,6 +1094,7 @@ pub struct VoidCastStudioView {
     audio_processing: audio_processing::AudioProcessing,
     show_panel: show_library::ShowPanel,
     show_guard: show_guard::ShowGuard,
+    recovery: recovery::Recovery,
     #[cfg(windows)]
     local_status: tally::Link,
     fx_library: crate::fx::library::Library,
@@ -1095,6 +1114,7 @@ pub struct VoidCastStudioView {
     pad_properties: Option<pad_properties::Editor>,
     column_rename: Option<column_menu::Rename>,
     net_snapshot: LiveNetSyncSnapshot,
+    dmx: crate::dmx::DmxRouter,
     dj_coach: DjCoach,
     lyric_editor: lyric_editor::LyricEditor,
     recommendations: recommendations::Recommendations,
@@ -1103,16 +1123,17 @@ pub struct VoidCastStudioView {
     stage_disconnected: bool,
     logo_image: Option<Arc<RenderImage>>,
     search_input: Entity<InputState>,
+    generator_search: Entity<InputState>,
     settings_search: Entity<InputState>,
     track_rename_index: Option<layer_strip::Rename>,
     focus_handle: FocusHandle,
     show_splash: bool,
-    splash_frozen_demo: bool,
     splash_progress: f32,
     live_cue_only: bool,
     launch: monitors::Launch,
     lab: about::Lab,
     hardware_meter: hardware_meter::Meter,
+    performance_report: performance_report::State,
     deck_editor: Option<deck_tabs::Editor>,
     monitor_focus: monitors::MonitorFocus,
     hover_preview: monitors::HoverPreview,
@@ -1124,6 +1145,7 @@ pub struct VoidCastStudioView {
     pad_desk: drum::PadDesk,
     phrases: drum::PhraseDesk,
     metronome: metronome::Metronome,
+    auto_runtime: auto_runtime::Runtime,
     auto_drum: drum::auto::AutoDrum,
     live_drum_bank: bool,
     // Studio can audition the same pads without changing the locked desk.
@@ -1214,11 +1236,15 @@ impl VoidCastStudioView {
         workspace.arena.show_dj_booth = prefs.arrangement().booth;
         let logo_image = load_png_as_render_image(LOGO_PNG_BYTES);
 
-        let s = strings(locale);
         let settings_search = settings::search_input(locale, window, cx);
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(s.search_placeholder)
+                .placeholder(crate::msg::get(prefs.english, crate::msg::inputs::FIND_SIGNALS))
+                .clean_on_escape()
+        });
+        let generator_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::msg::get(prefs.english, crate::msg::inputs::FIND_GENERATORS))
                 .clean_on_escape()
         });
         let fx_search = cx.new(|cx| InputState::new(window, cx)
@@ -1267,16 +1293,17 @@ impl VoidCastStudioView {
         let mut dj_coach = DjCoach::default();
         dj_coach.prime(&net_snapshot.decks);
 
-        let (show_splash, splash_frozen_demo, splash_progress) = match startup {
-            StartupMode::AnimatedSplash => (true, false, 0.04),
-            StartupMode::DemoSplash72 => (true, true, 0.76),
-            StartupMode::NoSplash => (false, false, 1.0),
-        };
+        // A live startup has already finished preloading in its own window.
+        // Only the deterministic demo/capture renders the frozen GPU showcase.
+        let show_splash = startup == StartupMode::DemoSplash72;
+        let splash_progress = if show_splash { 0.76 } else { 1.0 };
 
         let launch_args = std::env::args().skip(1).filter(|_| !local_practice).collect::<Vec<_>>();
         let launch = launch_args.iter().find_map(|arg| match arg.as_str() {
             "--community" => Some(Drawer::Community),
             "--beginner" => Some(Drawer::Beginner),
+            "--quick-start" if is_capture => Some(Drawer::Welcome),
+            "--autoshow" => Some(Drawer::AutoShow),
             "--customize" => Some(Drawer::Layout),
             "--network" => Some(Drawer::Network),
             "--resolume" => Some(Drawer::Resolume),
@@ -1300,9 +1327,11 @@ impl VoidCastStudioView {
             prefs,
             prefs_warning,
             drawer: initial_drawer,
+            auto_editor: Default::default(),
             welcome: Default::default(),
             settings_page: Default::default(),
             settings_ui: Default::default(),
+            lighting: lighting::State::new(window, cx),
             settings_tool: false,
             output_settings: output_settings::OutputSettings::new(window, cx),
             beginner_practice: false,
@@ -1320,6 +1349,7 @@ impl VoidCastStudioView {
             audio_processing: Default::default(),
             show_panel: Default::default(),
             show_guard: Default::default(),
+            recovery: Default::default(),
             #[cfg(windows)]
             local_status: Default::default(),
             fx_library: crate::fx::library::Library::open(studio_dir().join("fx-library.json")),
@@ -1344,12 +1374,15 @@ impl VoidCastStudioView {
             file_browser,
             file_search,
             shelf: Default::default(),
+            audio_file: Default::default(),
             midi_host,
+            timecode: Default::default(),
             midi_ports: MidiPorts::default(),
             midi_router,
             midi_banks: Default::default(),
             net_sync,
             net_snapshot,
+            dmx: Default::default(),
             dj_coach,
             lyric_editor: lyric_editor::LyricEditor::default(),
             recommendations: recommendations::Recommendations::new(is_capture),
@@ -1358,16 +1391,17 @@ impl VoidCastStudioView {
             stage_disconnected: false,
             logo_image,
             search_input,
+            generator_search,
             settings_search,
             track_rename_index: None,
             focus_handle: cx.focus_handle(),
             show_splash,
-            splash_frozen_demo,
             splash_progress,
             live_cue_only: false,
             launch: Default::default(),
             lab: Default::default(),
             hardware_meter: Default::default(),
+            performance_report: Default::default(),
             deck_editor: None,
             monitor_focus: Default::default(),
             hover_preview: Default::default(),
@@ -1379,6 +1413,7 @@ impl VoidCastStudioView {
             pad_desk: Default::default(),
             phrases: Default::default(),
             metronome: Default::default(),
+            auto_runtime: Default::default(),
             auto_drum: Default::default(),
             live_drum_bank: !std::env::args().any(|arg| arg == "--decks"),
             studio_drum_bank: !std::env::args().any(|arg| arg == "--decks"),
@@ -1422,14 +1457,24 @@ impl VoidCastStudioView {
         }).detach();
         cx.on_focus(&view.focus_handle, window, |this, _, _| this.phrase_focus(true)).detach();
         if view.drawer == Some(Drawer::Welcome) {
-            view.begin_welcome(cx);
+            if is_capture && launch_args.iter().any(|a| a == "--quick-start") {
+                view.open_starter_styles(window, cx);
+            } else {
+                view.begin_welcome(cx);
+            }
         }
         view.gpu.set_monitor_quality(view.prefs.monitor_quality);
         cx.observe_window_activation(window, |this, window, cx| {
             this.domo.activity();
             this.desk_active = window.is_window_active();
             if !this.desk_active {
+                #[cfg(any(windows, target_os = "macos"))]
+                this.cancel_song_check();
+                if this.auto_live() || this.auto_live_armed() {
+                    this.auto_stop();
+                }
                 this.stage_output.cancel_console_exit();
+                this.gpu.stop_sketch();
                 this.launch.clear();
                 this.stage_press = Default::default();
                 this.button_press = Default::default();
@@ -1440,6 +1485,7 @@ impl VoidCastStudioView {
                 this.phrase_focus_lost();
                 this.close_pad_editor();
                 this.output_settings.cancel();
+                this.lighting_blur();
                 this.stop_auto_drum();
                 this.workspace.arena.drum.end_rehearsal();
                 this.picture_guard.reset();
@@ -1481,6 +1527,8 @@ impl VoidCastStudioView {
             view.workspace.arena.inspector_tab = ArenaInspectorTab::Effects;
             view.beginner_tools_for = MediaTarget::current(&view.workspace);
             view.workspace.arena.browser_tab = ArenaBrowserTab::Effects;
+        } else if launch_args.iter().any(|arg| arg == "--generators") {
+            view.workspace.arena.browser_tab = ArenaBrowserTab::Generators;
         } else if launch_args.iter().any(|arg| arg == "--sources") {
             view.workspace.arena.browser_tab = ArenaBrowserTab::Sources;
         }
@@ -1523,6 +1571,9 @@ impl VoidCastStudioView {
             // another preference is edited during this session.
             view.flash(view.tr(crate::msg::desk::GPU_UNAVAILABLE_SAVED_SIZE_USING_768432));
         }
+        if !is_capture && !local_practice && !show_splash {
+            view.start_recovery(welcome::normal_launch(&launch_args), window, cx);
+        }
         view.start_animation_loop(cx);
         view
     }
@@ -1558,6 +1609,7 @@ impl VoidCastStudioView {
             && self.network_panel.ndi_between_heartbeats(now)
             && self.gpu.rest_unused_program(&self.workspace, self.elapsed_sec)
         {
+            self.record_ndi_idle();
             // Never dispatch a cached frame here. Feedback is sampled again
             // next tick, before composing the first newly subscribed frame.
             return;
@@ -1620,15 +1672,6 @@ impl VoidCastStudioView {
                             cx.notify();
                         }
                         view.elapsed_sec += dt;
-                        if view.show_splash && !view.splash_frozen_demo {
-                            view.splash_progress += dt / SPLASH_DURATION_SECS;
-                            if view.splash_progress >= 1.0 {
-                                view.splash_progress = 1.0;
-                                view.show_splash = false;
-                                view.domo.hello();
-                            }
-                        }
-
                         if !view.show_splash {
                             // Freeze holds Program pixels, not clocks. Advance the
                             // decoder and transport together, cancelling queued
@@ -1680,9 +1723,13 @@ impl VoidCastStudioView {
                             // Consume the newest audio snapshot before driving the grid and FX.
                             #[cfg(any(windows, target_os = "macos"))]
                             view.poll_audio_input(view.drawer == Some(Drawer::Network));
+                            view.poll_timecode();
+                            view.auto_editor_tick();
                             let beat = view.step_metronome(cx);
                             view.poll_quantized_changes(beat, Instant::now());
+                            view.auto_runtime_tick(beat);
                             view.pump_external_outputs(elapsed, beat);
+                            view.tick_performance_report();
                             view.tick_ndi_meter(cx);
                             view.stage_output.notify_pending(cx);
                             view.step_domo(elapsed, cx);
@@ -1776,10 +1823,12 @@ impl VoidCastStudioView {
                 if view.midi_ports.next_scan.is_none() {
                     return;
                 }
+                view.midi_banks.monitor_midi_ports(&view.midi_host, &inputs, &outputs);
                 let (lost_in, lost_out) = view.midi_host.reconcile_ports(&inputs, &outputs);
                 view.midi_ports.inputs = inputs;
                 view.midi_ports.outputs = outputs;
                 if lost_in {
+                    view.midi_ports.signal.clear();
                     view.midi_banks.dismiss();
                     view.midi_router.reset_input_state();
                     view.pause_midi_transport();
@@ -1803,6 +1852,7 @@ impl VoidCastStudioView {
             if input {
                 self.midi_host.close_input();
                 self.midi_banks.dismiss();
+                self.midi_ports.signal.clear();
                 self.midi_router.reset_input_state();
                 self.pause_midi_transport();
             } else {
@@ -1824,6 +1874,7 @@ impl VoidCastStudioView {
             let result = self.midi_host.open_input_port_checked(index, name);
             if result.is_ok() || self.midi_host.active_input_name().is_none() {
                 self.midi_banks.dismiss();
+                self.midi_ports.signal.clear();
                 self.midi_router.reset_input_state();
                 self.pause_midi_transport();
             }
@@ -1833,6 +1884,7 @@ impl VoidCastStudioView {
         };
         match opened {
             Ok(actual) if actual == name && input => {
+                self.midi_banks.reconnected(true);
                 // A controller may emit its entire state at connect. Let the
                 // VJ inspect the map before deliberately enabling live input.
                 if !self.workspace.arena.show_midi_map {
@@ -1841,6 +1893,7 @@ impl VoidCastStudioView {
                 self.flash(format!("{} · {name}", self.tr(crate::msg::desk::CONNECTED_LEARN_M_PLAY)));
             }
             Ok(actual) if actual == name => {
+                self.midi_banks.reconnected(false);
                 self.flash(format!(
                     "{}: {name}",
                     self.tr(crate::msg::desk::MIDI_CONNECTED)
@@ -1903,6 +1956,7 @@ impl VoidCastStudioView {
         self.midi_host.drain_packets(&mut queued);
         self.midi_router.cancel_learn();
         for packet in queued {
+            self.midi_ports.signal.observe(packet);
             self.midi_router.ingest_packet(packet, MidiRouting::Suspended, self.editing_phrases());
         }
     }
@@ -1914,6 +1968,7 @@ impl VoidCastStudioView {
         self.drain_midi_before_mapping_change();
         if let Some(net) = self.net_sync.as_ref() {
             let mut snap = net.poll_snapshot();
+            snap.observe_blocked_dmx(&mut self.dmx, self.workspace.arena.project_generation);
             let _rejected = snap.discard_controls();
             #[cfg(windows)]
             self.local_status.count_rejected(_rejected);
@@ -1932,6 +1987,7 @@ impl VoidCastStudioView {
     }
 
     fn poll_real_io(&mut self) {
+        self.refresh_dmx_discovery();
         // 1. Route a complete batch together. Learn must never turn into live
         // control halfway through a burst, even when the first packet binds.
         let route = performance_batch(self.midi_routing(), &mut self.performance_queue_ready);
@@ -1947,6 +2003,7 @@ impl VoidCastStudioView {
         }
         let mut phrase_notes = self.phrase_notes(route);
         for pkt in midi_pkts {
+            self.midi_ports.signal.observe(pkt);
             let actions = self.midi_router.ingest_packet(pkt, route, self.editing_phrases());
             let mut reject_phrase_light = false;
             for act in actions {
@@ -2030,6 +2087,7 @@ impl VoidCastStudioView {
 
         // 2. Poll real UDP Network Sync Hub (`Pro DJ Link`, `StageLinQ`, `OSC`, `Art-Net`)
         let Some(net) = self.net_sync.as_ref() else {
+            self.dmx.disconnect();
             return;
         };
         let mut snap = net.poll_snapshot();
@@ -2057,18 +2115,21 @@ impl VoidCastStudioView {
         if route == MidiRouting::Perform {
             let outputs_active = self.has_outputs();
             let signals = if snap.commands.is_empty() { Default::default() } else { self.picture_signals() };
-            let rejected = snap.apply_controls_with_media(
+            let (rejected, dmx_rejected) = snap.apply_controls_with_dmx(
                 &mut self.workspace, outputs_active, signals,
-                |key| self.gpu.media_retry_error(key).is_some(),
+                |key| self.gpu.media_retry_error(key).is_some(), &mut self.dmx,
             );
             #[cfg(windows)]
             self.local_status.count_rejected(rejected);
             if rejected > 0 {
                 self.flash(self.tr(crate::msg::desk::OSC_GROUP_SKIPPED_UNAVAILABLE_PAD_NO));
+            } else if dmx_rejected > 0 {
+                self.flash(self.tr(crate::msg::desk::DMX_PACKET_SKIPPED));
             } else if snap.osc_dropped != self.net_snapshot.osc_dropped {
                 self.flash(self.tr(crate::msg::desk::OSC_GROUP_SKIPPED_INVALID_PACKET_FULL));
             }
         } else {
+            snap.observe_blocked_dmx(&mut self.dmx, self.workspace.arena.project_generation);
             let _rejected = snap.discard_controls();
             #[cfg(windows)]
             self.local_status.count_rejected(_rejected);
@@ -2111,7 +2172,11 @@ impl VoidCastStudioView {
         self.file_search.update(cx, |input, cx| input.set_placeholder(file_hint, window, cx));
         self.update_settings_search_locale(window, cx);
         self.exchange.localize(self.prefs.english, window, cx);
-        let placeholder = self.desk_copy().search_placeholder;
+        let generator_hint = self.tr(crate::msg::inputs::FIND_GENERATORS);
+        self.generator_search.update(cx, |input, cx| {
+            input.set_placeholder(generator_hint, window, cx);
+        });
+        let placeholder = self.tr(crate::msg::inputs::FIND_SIGNALS);
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
         });
@@ -2268,6 +2333,8 @@ impl VoidCastStudioView {
             self.open_resolume(path.to_owned(), cx);
         } else if ext == "lrc" {
             self.import_lyric_path(path.to_owned(), cx);
+        } else if crate::file_browser::classify_media_extension(path) == Some(crate::file_browser::FileEntryKind::Audio) {
+            self.open_audio_file(path, cx);
         } else {
             self.load_file_into_slot(path);
         }
@@ -2484,6 +2551,13 @@ impl VoidCastStudioView {
             self.cancel_take_on_press();
             self.picture_guard.reset();
             self.cancel_safety_gesture();
+            let cancelled_folder = self.cancel_auto_folder();
+            if self.auto_strip_escape() || cancelled_folder {
+                self.hover_preview.suspend();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if self.hover_preview.showing() {
                 self.hover_preview.suspend();
                 cx.stop_propagation();
@@ -2565,7 +2639,7 @@ impl VoidCastStudioView {
             cx.stop_propagation();
             return;
         }
-        if self.track_rename_key(ev, window, cx) {
+        if self.track_rename_key(ev, window, cx) || self.place_alias_key(ev, window, cx) {
             return;
         }
         if key == "escape" && (self.domo.close() || self.coach.pause()) {
@@ -2582,10 +2656,11 @@ impl VoidCastStudioView {
         if self.ndi_filter_key(ev, window, cx) {
             return;
         }
-        if self.settings_search_key(ev, window, cx) {
+        if self.lighting_key(ev, window, cx) || self.settings_search_key(ev, window, cx) {
             return;
         }
         if self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.generator_search.read(cx).focus_handle(cx).is_focused(window)
             || self.fx_search.read(cx).focus_handle(cx).is_focused(window)
             || self.fx_shelf.is_typing(window, cx)
             || (self.workspace.arena.browser_tab == ArenaBrowserTab::Files
@@ -2612,7 +2687,27 @@ impl VoidCastStudioView {
         } else {
             ev.keystroke.modifiers.control && !ev.keystroke.modifiers.platform
         };
+        if self.auto_editor_key(ev, command, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.deck_shortcut(ev, command, window, cx) {
+            return;
+        }
+        if key == "a"
+            && command
+            && ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.alt
+            && !ev.is_held
+            && self.focus_handle.is_focused(window)
+            && self.context_editable()
+            && !self.workspace.arena.show_midi_map
+            && !self.workspace.arena.show_shortcuts
+            && self.drawer.is_none()
+            && !self.show_splash
+        {
+            self.show_drawer(Some(Drawer::AutoShow), window, cx);
+            cx.stop_propagation();
             return;
         }
         if matches!(key, "," | "comma")
@@ -2800,7 +2895,7 @@ impl VoidCastStudioView {
     }
 
     // =========================================================================
-    // 1. COMMERCIAL SPLASH SCREEN (760x430)
+    // 1. FROZEN DEMO AND SCREENSHOT (760x430)
     // =========================================================================
     fn render_splash_screen(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
@@ -3111,6 +3206,8 @@ impl VoidCastStudioView {
     }
 
     fn open_stage(&mut self, display: Option<&DisplayTarget>, cx: &mut App) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.wait_for_phones() { return; }
         if beginner_blocks_external_output(self.beginner_practice) {
             self.flash(self.tr(crate::msg::desk::STAGE_OUTPUT_LOCKED_DURING_SAFE_PRACTICE));
             return;
@@ -3119,6 +3216,7 @@ impl VoidCastStudioView {
             self.flash(self.tr(crate::msg::desk::UNLOCK_AIR_RESET_CUT_BEFORE_STARTING));
             return;
         }
+        self.cancel_auto_folder();
         self.network_panel.meter.stop_local_test();
         let result = match display {
             Some(target) => self.stage_output.open_window_on(target, true, cx),
@@ -3146,17 +3244,8 @@ impl VoidCastStudioView {
 
         let make_menu_btn = |idx: usize, label: &'static str| {
             let v = view.clone();
-            Button::new(SharedString::from(format!("arena-menu-{idx}")))
-                .label(label)
-                .xsmall()
-                .compact()
-                .custom(Self::button_variant(
-                    cx,
-                    p.arena_menu_bar(),
-                    p.arena_text(),
-                    None,
-                ))
-                .dropdown_menu(move |menu, window, cx| {
+            self.title_tool(format!("arena-menu-{idx}"), label)
+                .studio_choice(cx, move |menu, window, cx| {
                     let menu = menu.min_w(px(230.)).check_side(gpui_component::Side::Right);
                     let editable = v.read(cx).context_editable();
                     let v0 = v.clone();
@@ -3402,11 +3491,11 @@ impl VoidCastStudioView {
                 })
         };
 
-        let mut left_group = h_flex().items_center().gap(px(4.0));
+        let mut left_group = h_flex().items_center().gap(px(1.));
         if let Some(logo) = self.logo_image.clone() {
             left_group = left_group.child(
                 img(ImageSource::Render(logo))
-                    .w(px(13.0))
+                    .mr(px(4.)).w(px(13.0))
                     .h(px(13.0))
                     .object_fit(ObjectFit::Contain),
             );
@@ -3421,105 +3510,21 @@ impl VoidCastStudioView {
             .child(self.title_layout(cx))
             .child(self.render_global_tools(cx));
 
-        // Honest live hardware/protocol indicators
-        let midi_live = self.midi_host.active_input_name().is_some()
-            || self.midi_host.active_output_name().is_some();
-
-        // Keep the LED strip and all buttons anchored while a message is visible.
         let compact_lights = console::compact_title_lights(self.window_size.0, feedback.is_some());
-        let proto_indicator = |label: &'static str, active: bool, has_traffic: bool, valid: Color| {
-            console::title_region(h_flex())
-                .items_center()
-                .gap(px(3.0))
-                .px(px(4.0))
-                .child(led_dot(
-                    active,
-                    if has_traffic { valid } else { p.arena_amber() },
-                    p,
-                ))
-                .when(!compact_lights, |indicator| {
-                    indicator.child(
-                        div()
-                            .font_family(crate::theme::mono_family())
-                            .text_size(crate::theme::compact_px(9.5))
-                            .text_color(to_gpui_rgb(if has_traffic {
-                                p.arena_text()
-                            } else {
-                                p.arena_muted()
-                            }))
-                            .child(label),
-                    )
-                })
-        };
 
-        let network_light = |label: &'static str, state: ReceiveState| {
-            let legend = self.tr(crate::msg::desk::GREEN_RECENT_VALID_DATA_AMBER_LISTENING);
-            let status = match state {
-                ReceiveState::Off => self.tr(crate::msg::desk::NOT_LISTENING),
-                ReceiveState::Listening => self.tr(crate::msg::desk::WAITING_DATA),
-                ReceiveState::Receiving => self.tr(crate::msg::desk::DATA_RECEIVED),
-            };
-            proto_indicator(
-                label,
-                state != ReceiveState::Off,
-                state == ReceiveState::Receiving,
-                p.signal_ok,
-            )
-            .id(label)
-            .tooltip(move |w, cx| {
-                gpui_component::tooltip::Tooltip::new(format!("{label} · {status}\n{legend}"))
-                    .build(w, cx)
-            })
-        };
-
-        let show_preflight = !self.beginner_practice
-            && (self.has_outputs() || self.prefs.layout == Layout::Perform
-                || self.emergency_cut_latched || self.preflight.is_some());
+        // Layout and connected devices do not decide whether the operator can
+        // rehearse the live transition. Only the isolated practice locks it.
+        let show_preflight = !self.beginner_practice;
+        let mode_tip = self.tr(if self.emergency_cut_latched {
+            crate::msg::desk::RESET_CUT
+        } else {
+            crate::msg::desk::ENTER_SHOW_HINT
+        });
 
         let right_group = h_flex()
             .items_center()
-            .gap(px(5.0))
-            .child(proto_indicator(
-                "MIDI",
-                midi_live,
-                self.midi_host.active_input_name().is_some(),
-                p.arena_teal_bright(),
-            ))
-            .when_some(self.net_sync.as_ref(), |group, hub| {
-                let [prolink, stage, osc, dmx] = hub.indicators(&self.net_snapshot, Instant::now());
-                group
-                    .child(network_light("ProLink", prolink))
-                    .child(network_light("StageLinQ", stage))
-                    .child(network_light("OSC", osc))
-                    .child(network_light("DMX", dmx))
-            })
-            .child(div().w(px(1.0)).h(px(12.0)).bg(to_gpui_rgb(p.arena_seam())))
-            .child(
-                flat_btn(
-                    "top-midi-overlay",
-                    s.midi_map_btn,
-                    if arena.show_midi_map {
-                        p.arena_teal()
-                    } else {
-                        p.arena_control()
-                    },
-                    if arena.show_midi_map {
-                        p.arena_active_clip_text()
-                    } else {
-                        p.arena_text()
-                    },
-                    if arena.show_midi_map {
-                        p.arena_teal_bright()
-                    } else {
-                        p.arena_seam()
-                    },
-                )
-                .h(px(17.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_midi_map();
-                    cx.notify();
-                })),
-            )
+            .gap(px(5.))
+            .child(self.title_devices(compact_lights, cx))
             .when(self.beginner_practice, |group| {
                 let label = if self.emergency_cut_latched {
                     self.tr(crate::msg::desk::END_PRACTICE_RESET)
@@ -3537,14 +3542,17 @@ impl VoidCastStudioView {
                         self.hold_caption(if self.emergency_cut_latched {
                             self.tr(crate::msg::desk::RESET_CUT)
                         } else {
-                            self.tr(crate::msg::desk::PREFLIGHT)
+                            self.tr(crate::msg::desk::ENTER_SHOW)
                         }),
-                        p.arena_control(),
-                        p.arena_text(),
-                        p.arena_seam(),
+                        if self.emergency_cut_latched { p.arena_amber() } else { p.arena_teal() },
+                        p.arena_active_clip_text(),
+                        if self.emergency_cut_latched { p.arena_amber() } else { p.arena_teal_bright() },
                     )
                     .h(px(28.))
                     .w(px(132.))
+                    .px_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(mode_tip).build(w, cx))
                     .text_size(crate::theme::compact_px(11.)),
                     cx,
                 ),
@@ -3913,6 +3921,7 @@ impl VoidCastStudioView {
     }
 
     fn fire_live_column(&mut self, col: u16) {
+        self.auto_stop();
         if col >= self.workspace.stage_columns() || self.midi_routing() != MidiRouting::Perform {
             return;
         }
@@ -3956,6 +3965,7 @@ impl VoidCastStudioView {
     // Pointer and mapped MIDI pads share this gate. In particular, restoring
     // an unbound show placeholder must not open a default input.
     fn fire_live_pad(&mut self, layer: u16, col: u16) {
+        self.auto_stop();
         if col >= self.workspace.stage_columns()
             || !STAGE_LAYERS.contains(&layer)
             || self.midi_routing() != MidiRouting::Perform
@@ -4389,9 +4399,6 @@ impl VoidCastStudioView {
                     })),
             );
         }
-        if let Some(order) = self.fx_order(key, kind, cx) {
-            choices = choices.child(div().flex_1()).child(order);
-        }
         let mut panel = v_flex().w_full().gap(px(3.)).pb(px(3.)).child(choices);
         if trigger != Off {
             let meter = match self.gpu.fx_trigger_level(trigger) {
@@ -4446,147 +4453,8 @@ impl VoidCastStudioView {
         }
 
         let body: AnyElement = match arena.inspector_tab {
-            ArenaInspectorTab::Composition => {
-                let (mst_midi, mst_armed) = self.midi_badge_for(MidiTarget::MasterOpacity);
-                let (xf_midi, xf_armed) = self.midi_badge_for(MidiTarget::Crossfader);
-                let v1 = view.clone();
-                let v1r = view.clone();
-                let v2 = view.clone();
-                let v2r = view.clone();
-                v_flex()
-                    .w_full()
-                    .p(px(6.0))
-                    .gap(px(4.0))
-                    .child(recessed_slider(
-                        RecessedSliderSpec {
-                            elem_id: "comp-mst-op",
-                            drag_id: ParamDragId::MasterOpacity,
-                            label: s.comp_master_opacity.into(),
-                            value_text: format!(
-                                "{}%",
-                                (arena.master_opacity * 100.0).round() as u32
-                            )
-                            .into(),
-                            norm: arena.master_opacity,
-                            fill_color: p.arena_teal(),
-                            danger_mode: arena.master_opacity < 0.995,
-                            bipolar: false,
-                            mod_source: ModSource::None,
-                            mod_level: 0.0,
-                            track_height_px: 17.0,
-                            label_width_px: 82.0,
-                            value_width_px: 48.0,
-                            show_mod_badge: false,
-                            midi_badge: mst_midi,
-                            midi_armed: mst_armed,
-                        },
-                        p,
-                        s,
-                        move |val, _, cx| {
-                            v1.update(cx, |this, cx| {
-                                if !this.maybe_arm_midi(MidiTarget::MasterOpacity) {
-                                    this.workspace.arena.master_opacity = val;
-                                }
-                                cx.notify();
-                            });
-                        },
-                        move |_, cx| {
-                            v1r.update(cx, |this, cx| {
-                                this.workspace.arena.master_opacity = 1.0;
-                                cx.notify();
-                            });
-                        },
-                        None,
-                    ))
-                    .child(recessed_slider(
-                        RecessedSliderSpec {
-                            elem_id: "comp-xfader",
-                            drag_id: ParamDragId::Crossfader,
-                            label: s.crossfader_label.into(),
-                            value_text: format!("{}%", (arena.crossfader * 100.0).round() as u32)
-                                .into(),
-                            norm: arena.crossfader,
-                            fill_color: p.arena_teal(),
-                            danger_mode: false,
-                            bipolar: true,
-                            mod_source: ModSource::None,
-                            mod_level: 0.0,
-                            track_height_px: 17.0,
-                            label_width_px: 82.0,
-                            value_width_px: 48.0,
-                            show_mod_badge: false,
-                            midi_badge: xf_midi,
-                            midi_armed: xf_armed,
-                        },
-                        p,
-                        s,
-                        move |val, _, cx| {
-                            v2.update(cx, |this, cx| {
-                                if !this.maybe_arm_midi(MidiTarget::Crossfader) {
-                                    this.workspace.arena.crossfader = val;
-                                }
-                                cx.notify();
-                            });
-                        },
-                        move |_, cx| {
-                            v2r.update(cx, |this, cx| {
-                                this.workspace.arena.crossfader = 0.5;
-                                cx.notify();
-                            });
-                        },
-                        None,
-                    ))
-                    .child(self.render_program_settings("composition", cx))
-                    .into_any_element()
-            }
-            ArenaInspectorTab::Knobs => {
-                let mut grid = v_flex().w_full().p(px(6.0)).gap(px(6.0));
-                for row_idx in 0..2usize {
-                    let mut row = h_flex().w_full().gap(px(6.0));
-                    for col_idx in 0..4usize {
-                        let k_idx = row_idx * 4 + col_idx;
-                        let knob = &arena.knobs[k_idx];
-                        let vk = view.clone();
-                        let vkr = view.clone();
-                        let (k_midi, _) = self.midi_badge_for(MidiTarget::DashboardKnob(k_idx));
-                        row = row.child(
-                            rotary_knob_widget(
-                                RotaryKnobSpec {
-                                    elem_id: &format!("dial-{k_idx}"),
-                                    idx: k_idx,
-                                    label: s.knob_names[k_idx].into(),
-                                    show_midi_badge: k_midi.is_some(),
-                                    cc_tag: k_midi.unwrap_or_default(),
-                                    value: knob.value,
-                                    mod_source: knob.mod_source,
-                                    mod_level: self.audio_mod_level(knob.mod_source),
-                                    accent: p.arena_teal_bright(),
-                                },
-                                p,
-                                move |val, _, cx| {
-                                    vk.update(cx, |this, cx| {
-                                        if !this.maybe_arm_midi(MidiTarget::DashboardKnob(k_idx)) {
-                                            this.workspace.arena.knobs[k_idx].value = val;
-                                        }
-                                        cx.notify();
-                                    });
-                                },
-                                move |_, cx| {
-                                    vkr.update(cx, |this, cx| {
-                                        let def = this.workspace.arena.knobs[k_idx].default_value;
-                                        this.workspace.arena.knobs[k_idx].value = def;
-                                        cx.notify();
-                                    });
-                                },
-                            )
-                            .flex_1()
-                            .h(px(86.0)),
-                        );
-                    }
-                    grid = grid.child(row);
-                }
-                grid.into_any_element()
-            }
+            ArenaInspectorTab::Composition => self.render_mix_control(cx).into_any_element(),
+            ArenaInspectorTab::Knobs => self.render_visual_controls(cx).into_any_element(),
             #[cfg(any(windows, target_os = "macos"))]
             ArenaInspectorTab::Layer | ArenaInspectorTab::NodeGraph
                 if self.workspace.track_role(sel_layer as u16) == Some(TrackRole::Audio) =>
@@ -4595,78 +4463,6 @@ impl VoidCastStudioView {
             }
             ArenaInspectorTab::Layer | ArenaInspectorTab::NodeGraph => {
                 let mut tree = v_flex().w_full();
-
-                // 1. Dashboard (4 compact full-bar sliders)
-                tree = tree.child(
-                    arena_section_header(
-                        "sec-hdr-dash",
-                        s.layer_section_dashboard,
-                        arena.sec_dashboard,
-                        Some("D1–D4".into()),
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.arena.sec_dashboard = !this.workspace.arena.sec_dashboard;
-                        cx.notify();
-                    })),
-                );
-                if arena.sec_dashboard {
-                    let mut dash_box = v_flex().w_full().px(px(6.0)).py(px(4.0)).gap(px(2.0));
-                    for k_idx in 0..4usize {
-                        let knob = &arena.knobs[k_idx];
-                        let (k_midi, k_armed) =
-                            self.midi_badge_for(MidiTarget::DashboardKnob(k_idx));
-                        let vk = view.clone();
-                        let vkr = view.clone();
-                        let vkm = view.clone();
-                        dash_box = dash_box.child(recessed_slider(
-                            RecessedSliderSpec {
-                                elem_id: &format!("dash-dial-{k_idx}"),
-                                drag_id: ParamDragId::Knob(k_idx),
-                                label: s.knob_names[k_idx].into(),
-                                value_text: format!("{}%", (knob.value * 100.0).round() as u32)
-                                    .into(),
-                                norm: knob.value,
-                                fill_color: p.arena_teal(),
-                                danger_mode: false,
-                                bipolar: false,
-                                mod_source: knob.mod_source,
-                                mod_level: self.audio_mod_level(knob.mod_source),
-                                track_height_px: 17.0,
-                                label_width_px: 82.0,
-                                value_width_px: 48.0,
-                                show_mod_badge: false,
-                                midi_badge: k_midi,
-                                midi_armed: k_armed,
-                            },
-                            p,
-                            s,
-                            move |val, _, cx| {
-                                vk.update(cx, |this, cx| {
-                                    if !this.maybe_arm_midi(MidiTarget::DashboardKnob(k_idx)) {
-                                        this.workspace.arena.knobs[k_idx].value = val;
-                                    }
-                                    cx.notify();
-                                });
-                            },
-                            move |_, cx| {
-                                vkr.update(cx, |this, cx| {
-                                    let def = this.workspace.arena.knobs[k_idx].default_value;
-                                    this.workspace.arena.knobs[k_idx].value = def;
-                                    cx.notify();
-                                });
-                            },
-                            Some(Box::new(move |_, cx| {
-                                vkm.update(cx, |this, cx| {
-                                    let m = this.workspace.arena.knobs[k_idx].mod_source;
-                                    this.workspace.arena.knobs[k_idx].mod_source = m.cycle();
-                                    cx.notify();
-                                });
-                            })),
-                        ));
-                    }
-                    tree = tree.child(dash_box);
-                }
 
                 #[cfg(any(windows, target_os = "macos"))]
                 {
@@ -4724,64 +4520,12 @@ impl VoidCastStudioView {
                         )
                         .child(self.layer_blend_menu(sel_layer, "inspector", cx));
 
-                    let wh_row = h_flex()
-                        .w_full()
-                        .h(px(17.0))
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(div().w(px(11.0)))
-                        .child(
-                            div()
-                                .w(px(82.0))
-                                .text_size(crate::theme::compact_px(10.5))
-                                .text_color(to_gpui_rgb(p.arena_text()))
-                                .child(format!("{} / {}", s.comp_width_label, s.comp_height_label)),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(16.0))
-                                        .bg(to_gpui_rgb(p.arena_well()))
-                                        .border_1()
-                                        .border_color(to_gpui_rgb(Color::hex(0x0c0c0c)))
-                                        .px(px(5.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .font_family(crate::theme::mono_family())
-                                        .text_size(crate::theme::compact_px(9.5))
-                                        .text_color(to_gpui_rgb(p.arena_text()))
-                                        .child(format!("{}", arena.program_size()[0])),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(16.0))
-                                        .bg(to_gpui_rgb(p.arena_well()))
-                                        .border_1()
-                                        .border_color(to_gpui_rgb(Color::hex(0x0c0c0c)))
-                                        .px(px(5.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .font_family(crate::theme::mono_family())
-                                        .text_size(crate::theme::compact_px(9.5))
-                                        .text_color(to_gpui_rgb(p.arena_text()))
-                                        .child(format!("{}", arena.program_size()[1])),
-                                ),
-                        );
-
                     let xform_box = v_flex()
                         .w_full()
                         .px(px(6.0))
                         .py(px(2.5))
                         .gap(px(1.5))
                         .child(blend_row)
-                        .child(wh_row)
                         .child(recessed_slider(
                             RecessedSliderSpec {
                                 elem_id: "lyr-xform-op",
@@ -5119,7 +4863,7 @@ impl VoidCastStudioView {
                     let expanded = self.fx_browser.open
                         .filter(|(owner, which)| *owner == key && which.is_none_or(|id| rack.iter().any(|fx| fx.kind_id == id)))
                         .map_or_else(|| rack.first().map(|fx| fx.kind_id), |(_, which)| which);
-                    for fx in rack {
+                    for (position, fx) in rack.iter().enumerate() {
                         let kind = fx.kind_id;
                         // Drag handlers are looked up again on redraw, so include the rack and kind.
                         let fx_idx = fx_identity((key, kind)) as usize;
@@ -5130,117 +4874,15 @@ impl VoidCastStudioView {
                         let control_value = control.display(fx.param_value, self.locale);
                         let control_norm = control.norm(fx.param_value);
                         let control_reset = control.reset;
-                        let fx_title = s
-                            .browser_effects
-                            .get(fx.kind_id as usize)
-                            .map(|row| row.0)
-                            .unwrap_or(fx.name);
                         let v_mod = view.clone();
-                        let v_tog = view.clone();
                         let v_op = view.clone();
                         let v_opr = view.clone();
                         let v_par = view.clone();
                         let v_parr = view.clone();
-                        let v_blend = view.clone();
-                        let blend_label: SharedString =
-                            format!("{} {}", self.tr(crate::msg::shared::BLEND), fx.blend_mode.label()).into();
                         let open = expanded == Some(kind);
-                        let menu_owner = view.clone();
-                        let fx_hdr = h_flex()
-                            .id(SharedString::from(format!("fx-row-{fx_idx}")))
-                            .w_full()
-                            .h(px(30.))
-                            .rounded(px(4.))
-                            .items_center()
-                            .justify_between()
-                            .bg(to_gpui_rgb(p.arena_header()))
-                            .px(px(4.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .id(SharedString::from(format!("fx-fold-{fx_idx}")))
-                                    .cursor_pointer()
-                                    .text_size(crate::theme::ui_px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgb(if fx.bypassed {
-                                        p.arena_muted()
-                                    } else {
-                                        p.arena_text()
-                                    }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if key.matches(this.fx_scope, &this.workspace) {
-                                            this.fx_browser.open = Some((key, (!open).then_some(kind)));
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(format!("{}  {fx_title}", if open { "▾" } else { "▸" })),
-                            )
-                            .when(open, |row| row.child(
-                                self.keycap(format!("fx-blend-{fx_idx}"), blend_label, false)
-                                    .h(px(19.0))
-                                    .on_click(move |_, _, cx| {
-                                        v_blend.update(cx, |this, cx| {
-                                            this.edit_fx(key, kind, FxEdit::Blend);
-                                            cx.notify();
-                                        });
-                                    }),
-                            ))
-                            .child(
-                                flat_btn(
-                                    format!("fx-tog-{fx_idx}"),
-                                    if fx.bypassed {
-                                        s.fx_bypassed_label
-                                    } else {
-                                        s.fx_active_label
-                                    },
-                                    if fx.bypassed {
-                                        p.arena_control()
-                                    } else {
-                                        p.arena_teal()
-                                    },
-                                    if fx.bypassed {
-                                        p.arena_muted()
-                                    } else {
-                                        p.arena_active_clip_text()
-                                    },
-                                    p.arena_seam(),
-                                )
-                                .h(px(19.0))
-                                .on_click(move |_, _, cx| {
-                                    v_tog.update(cx, |this, cx| {
-                                        this.edit_fx(key, kind, FxEdit::Bypass);
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(
-                                flat_btn(
-                                    format!("fx-remove-{fx_idx}"),
-                                    "×",
-                                    p.arena_control(),
-                                    p.arena_muted(),
-                                    p.arena_seam(),
-                                )
-                                .ml(px(4.))
-                                .h(px(19.))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if !this.edit_fx(key, kind, FxEdit::Remove) {
-                                            this.flash(this.tr(crate::msg::desk::FX_TARGET_CHANGED_LOCKED));
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .on_drag(FxDrag { kind, project: arena.project_generation }, move |_,_,_,cx| {
-                                cx.new(|_| fx_browser::DragLabel { label: fx_title, p })
-                            })
-                            .studio_menu(cx, move |menu, window, cx| {
-                                Self::fx_menu(menu, window, cx, &menu_owner, kind)
-                            });
-                        fx_box = fx_box.child(fx_hdr);
+                        fx_box = fx_box.child(
+                            self.fx_rack_header(key, position, fx, expanded, width, cx),
+                        );
                         if !open { continue; }
                         fx_box = fx_box
                             .child(recessed_slider(
@@ -5345,7 +4987,18 @@ impl VoidCastStudioView {
             )
     }
 
-    // ---- Col 4: Files | Effects | Sources | MIDI | Advanced Output Browser ----
+    // ---- Col 4: Files | Effects | Generators | Sources | MIDI | Advanced Output Browser ----
+    // Space below the browser tab rail. Sharing this estimate between
+    // media and FX avoids jumping the matrix when switching libraries.
+    fn library_height(&self) -> f32 {
+        let extra = if self.beginner_practice || self.starter_mode() { 40. } else { 0. };
+        let top = crate::preferences::DESK_HEADER + extra;
+        if self.expanded_page().is_some() {
+            return (self.window_size.1 - top - 40.).max(0.);
+        }
+        (self.window_size.1 - top - self.desk_matrix_height() - self.strip_height() - 28.).max(0.)
+    }
+
     fn render_col4_browser(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let arena = &self.workspace.arena;
@@ -5353,16 +5006,27 @@ impl VoidCastStudioView {
         let body: AnyElement = match arena.browser_tab {
             ArenaBrowserTab::Files => self.render_browser_files(width, cx),
             ArenaBrowserTab::Effects => self.render_browser_effects(cx),
+            ArenaBrowserTab::Generators => self.render_browser_generators(cx),
             ArenaBrowserTab::Sources => self.render_browser_sources(cx),
             ArenaBrowserTab::MidiMap => self.render_browser_midi(cx),
             ArenaBrowserTab::Outputs => self.render_browser_outputs(cx),
         };
 
+        let effects = arena.browser_tab == ArenaBrowserTab::Effects;
+        // On a very short screen, let the toolbar scroll with its cards:
+        // pinning three tool rows leaves the catalogue a few pixels high.
+        let scroll_tools = effects && self.fx_scroll_tools();
+        let body = if scroll_tools {
+            v_flex().w_full()
+                .children(self.fx_drop_strip(cx))
+                .children(self.fx_browser_toolbar(cx))
+                .child(body).into_any_element()
+        } else { body };
         v_flex()
             .size_full()
             .bg(to_gpui_rgb(p.arena_panel()))
             .children(tab_bar)
-            .when(arena.browser_tab == ArenaBrowserTab::Effects, |browser| {
+            .when(effects && !scroll_tools, |browser| {
                 browser.children(self.fx_drop_strip(cx))
                     .children(self.fx_browser_toolbar(cx))
             })
@@ -5372,6 +5036,8 @@ impl VoidCastStudioView {
                     // scrolled far down. Keep the operator's own scroll position.
                     .id(SharedString::from(if self.coach.active {
                         format!("lesson-scroll-{:?}-{:?}", arena.browser_tab, self.coach.spot())
+                    } else if arena.browser_tab == ArenaBrowserTab::Generators && self.lyric_editor.pending() {
+                        "browser-lyric-confirm".to_owned()
                     } else if arena.browser_tab == ArenaBrowserTab::Effects {
                         self.fx_scroll_id(cx)
                     } else {
@@ -5386,35 +5052,8 @@ impl VoidCastStudioView {
     }
 
     fn render_browser_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.theme.palette;
-        let compact = width < 450. || self.window_size.1 < 740.;
-        let files_first = self.window_size.1 < 700. && self.quiet_suggestions();
-
-        let mut root_bar = h_flex().w_full().flex_shrink_0().gap(px(3.0)).flex_wrap();
-        root_bar = root_bar
-            .child(self.file_import_button(compact, cx))
-            .child(
-                flat_btn(
-                    "fb-import-folder",
-                    self.tr(if compact {
-                        crate::msg::clips::FOLDER_COMPACT
-                    } else {
-                        crate::msg::clips::IMPORT_FOLDER
-                    }),
-                    p.arena_control(),
-                    p.arena_text(),
-                    p.arena_seam(),
-                )
-                .h(px(19.0))
-                .text_size(crate::theme::ui_px(10.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.prompt_import_media(true, cx);
-                })),
-            );
-        root_bar = self.add_folder_shortcuts(root_bar, compact, width, cx);
-
-        let nav_bar = self.folder_nav_bar(cx);
-
+        let files_first = self.library_height() < 196. && self.quiet_suggestions();
+        let root_bar = self.file_shelf_toolbar(width, cx);
         let wrap = v_flex()
             // The scroll wrapper can measure a wrapped root bar with an
             // indefinite cross size. Supply the same width as the dock.
@@ -5428,9 +5067,9 @@ impl VoidCastStudioView {
             .child(root_bar)
             .when_some(self.media_warning(width, cx), |el, row| el.child(row))
             .when(!files_first, |el| el.child(self.render_recommendations(cx)))
-            .child(nav_bar)
+            .children(self.audio_file_panel(cx))
             .when(self.shelf.search_visible(), |el| el.child(self.browser_filter_for(&self.file_search)))
-            .child(self.visible_files(cx))
+            .child(self.visible_files(width, files_first, cx))
             .when(files_first, |el| el.child(self.render_recommendations(cx)));
 
         wrap.into_any_element()
@@ -5440,284 +5079,7 @@ impl VoidCastStudioView {
         self.render_input_catalog(cx)
     }
 
-    fn render_browser_midi(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.theme.palette;
-        let s = self.desk_copy();
-        let mapping = midi_mapping_active(&self.workspace, self.preflight.is_some());
-        let in_ports = &self.midi_ports.inputs;
-        let out_ports = &self.midi_ports.outputs;
-
-        let learn_bar = h_flex()
-            .w_full()
-            .gap(px(4.0))
-            .items_center()
-            .child(
-                flat_btn(
-                    "midi-panel-learn",
-                    s.midi_map_btn,
-                    if mapping {
-                        p.arena_teal()
-                    } else {
-                        p.arena_control()
-                    },
-                    if mapping {
-                        p.arena_active_clip_text()
-                    } else {
-                        p.arena_text()
-                    },
-                    p.arena_seam(),
-                )
-                .flex_1()
-                .h(px(18.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_midi_map();
-                    cx.notify();
-                })),
-            )
-            .when(
-                mapping && self.midi_router.armed_target().is_some(),
-                |row| {
-                    row.child(
-                        flat_btn(
-                            "midi-panel-clear",
-                            self.tr(crate::msg::desk::CANCEL_LEARN),
-                            p.arena_control(),
-                            p.arena_text(),
-                            p.arena_seam(),
-                        )
-                        .h(px(18.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.midi_router.cancel_learn();
-                            cx.notify();
-                        })),
-                    )
-                },
-            );
-
-        let mut in_list = v_flex()
-            .w_full()
-            .bg(to_gpui_rgb(p.arena_well()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.arena_seam()))
-            .child(
-                div()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .bg(to_gpui_rgb(p.arena_header()))
-                    .text_size(crate::theme::ui_px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(p.arena_text()))
-                    .child(s.midi_in_ports_label),
-            );
-        if in_ports.is_empty() {
-            in_list = in_list.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(3.0))
-                    .text_size(crate::theme::ui_px(9.5))
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .child(s.midi_no_ports),
-            );
-        } else {
-            for (idx, name) in in_ports.iter().cloned().enumerate() {
-                let expected = name.clone();
-                let connected = self.midi_host.active_input_name() == Some(name.as_str());
-                in_list = in_list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("midi-in-{idx}")))
-                        .px(px(5.0))
-                        .h(px(18.0))
-                        .justify_between()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_midi_port(true, idx, &expected);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(9.5))
-                                .text_color(to_gpui_rgb(if connected {
-                                    p.arena_teal_bright()
-                                } else {
-                                    p.arena_text()
-                                }))
-                                .truncate()
-                                .child(name),
-                        )
-                        .child(led_dot(connected, p.arena_teal_bright(), p)),
-                );
-            }
-        }
-
-        let mut out_list = v_flex()
-            .w_full()
-            .bg(to_gpui_rgb(p.arena_well()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.arena_seam()))
-            .child(
-                div()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .bg(to_gpui_rgb(p.arena_header()))
-                    .text_size(crate::theme::ui_px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(p.arena_text()))
-                    .child(s.midi_out_ports_label),
-            );
-        if out_ports.is_empty() {
-            out_list = out_list.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(3.0))
-                    .text_size(crate::theme::ui_px(9.5))
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .child(s.midi_no_ports),
-            );
-        } else {
-            for (idx, name) in out_ports.iter().cloned().enumerate() {
-                let expected = name.clone();
-                let connected = self.midi_host.active_output_name() == Some(name.as_str());
-                out_list = out_list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("midi-out-{idx}")))
-                        .px(px(5.0))
-                        .h(px(18.0))
-                        .justify_between()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_midi_port(false, idx, &expected);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(9.5))
-                                .text_color(to_gpui_rgb(if connected {
-                                    p.arena_teal_bright()
-                                } else {
-                                    p.arena_text()
-                                }))
-                                .truncate()
-                                .child(name),
-                        )
-                        .child(led_dot(connected, p.arena_teal_bright(), p)),
-                );
-            }
-        }
-
-        let panel = v_flex().w_full().p(px(5.)).gap(px(4.)).child(learn_bar);
-        if !mapping {
-            return panel
-                .child(self.body_text(self.tr(crate::msg::desk::INPUT_OPENS_LEARN_M_PLAY_CLICK)).text_size(crate::theme::ui_px(11.)))
-                .child(in_list).child(out_list).into_any_element();
-        }
-        let hint = if let Some(conflict) = self.midi_router.learn_issue_hint(self.prefs.english) {
-            conflict
-        } else if let Some(target) = self.midi_router.armed_target() {
-            let action = midi_learn_gesture(target, self.prefs.english);
-            format!("{} · {action}", target.label_ui(self.prefs.english))
-        } else {
-            self.tr(crate::msg::desk::NO_LIVE_TRIGGERS_CHOOSE_CONTROL_M).to_owned()
-        };
-        let panel = panel
-            .child(self.body_text(hint).text_size(crate::theme::ui_px(11.)))
-            .child(self.render_midi_memory(cx))
-            .child(in_list)
-            .child(out_list);
-
-        // Keep the panel compact without hiding bindings beyond the first six.
-        let binds_box = v_flex()
-            .w_full()
-            .bg(to_gpui_rgb(p.arena_well()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.arena_seam()))
-            .child(
-                div()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .bg(to_gpui_rgb(p.arena_header()))
-                    .font_family(crate::theme::mono_family())
-                    .text_size(crate::theme::ui_px(9.0))
-                    .text_color(to_gpui_rgb(p.arena_text()))
-                    .child(format!(
-                        "{} ({})",
-                        self.tr(crate::msg::desk::ACTIVE_BINDINGS),
-                        self.midi_router.bindings().len()
-                    )),
-            );
-        let mut bindings = v_flex()
-            .w_full()
-            .id("midi-binding-list")
-            .max_h(px(102.))
-            .overflow_y_scrollbar();
-        for b in self.midi_router.bindings() {
-            let tag = self
-                .midi_router
-                .describe_binding_ui(&b.target, self.prefs.english)
-                .unwrap_or_default();
-            bindings = bindings.child(
-                h_flex()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .h(px(22.0))
-                    .border_b_1()
-                    .border_color(to_gpui_rgb(p.arena_seam()))
-                    .gap(px(5.0))
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family(crate::theme::mono_family())
-                            .text_size(crate::theme::ui_px(9.0))
-                            .text_color(to_gpui_rgb(p.arena_text()))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(b.target.label_ui(self.prefs.english)),
-                    )
-                    .child(
-                        div()
-                            .font_family(crate::theme::mono_family())
-                            .text_size(crate::theme::ui_px(9.0))
-                            .text_color(to_gpui_rgb(p.arena_teal_bright()))
-                            .child(tag),
-                    )
-                    .child(self.unbind_key(b, cx)),
-            );
-        }
-
-        // Live MIDI Log
-        let mut log_box = v_flex()
-            .w_full()
-            .bg(to_gpui_rgb(p.arena_well()))
-            .border_1()
-            .border_color(to_gpui_rgb(p.arena_seam()))
-            .p(px(4.0))
-            .gap(px(1.0))
-            .child(
-                div()
-                    .text_size(crate::theme::ui_px(9.0))
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .child(s.midi_live_log_label),
-            );
-        for line in self.midi_router.recent_log().iter().rev().take(4) {
-            log_box = log_box.child(
-                div()
-                    .font_family(crate::theme::mono_family())
-                    .text_size(crate::theme::ui_px(9.0))
-                    .text_color(to_gpui_rgb(p.arena_teal_bright()))
-                    .child(UserMidiRouter::format_log_ui(line, self.prefs.english)),
-            );
-        }
-
-        panel
-            .child(self.phrase_midi_targets(cx))
-            .child(binds_box.child(bindings))
-            .child(log_box)
-            .into_any_element()
-    }
-
-    fn render_browser_outputs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_warp_surface(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = self.desk_copy();
         let arena = &self.workspace.arena;
@@ -5734,56 +5096,8 @@ impl VoidCastStudioView {
                 height_px: 1080.0,
             });
         let view = cx.entity().clone();
-        let displays = enumerate_displays(cx);
-
-        let top_controls = h_flex()
-            .w_full()
-            .gap(px(4.0))
-            .child(
-                flat_btn(
-                    "adv-warp-toggle",
-                    s.adv_warp_enable,
-                    if arena.slice_warp_enabled {
-                        p.arena_teal()
-                    } else {
-                        p.arena_control()
-                    },
-                    if arena.slice_warp_enabled {
-                        p.arena_active_clip_text()
-                    } else {
-                        p.arena_text()
-                    },
-                    if arena.slice_warp_enabled {
-                        p.arena_teal_bright()
-                    } else {
-                        p.arena_seam()
-                    },
-                )
-                .flex_1()
-                .h(px(18.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.workspace.mode == StudioMode::OnAir {
-                        return;
-                    }
-                    this.workspace.arena.slice_warp_enabled =
-                        !this.workspace.arena.slice_warp_enabled;
-                    cx.notify();
-                })),
-            )
-            .child(
-                flat_btn(
-                    "adv-warp-reset",
-                    s.adv_warp_reset,
-                    p.arena_control(),
-                    p.arena_text(),
-                    p.arena_seam(),
-                )
-                .h(px(18.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let _ = this.workspace.reset_slice_warp();
-                    cx.notify();
-                })),
-            );
+        let project = arena.project_generation;
+        let top_controls = self.warp_buttons(cx);
 
         let vw = view.clone();
         let warp_canvas = div()
@@ -5795,7 +5109,7 @@ impl VoidCastStudioView {
                 p,
                 move |corner_idx, pos, _, cx| {
                     vw.update(cx, |this, cx| {
-                        if corner_idx < 4 && this.workspace.mode == StudioMode::Authoring {
+                        if corner_idx < 4 && this.inspector_editable() && this.workspace.arena.project_generation == project {
                             this.workspace.arena.slice_corners[corner_idx] = pos;
                             this.workspace.arena.slice_warp_enabled = true;
                         }
@@ -5827,8 +5141,8 @@ impl VoidCastStudioView {
                     bipolar: false,
                     mod_source: ModSource::None,
                     mod_level: 0.0,
-                    track_height_px: 17.0,
-                    label_width_px: 76.0,
+                    track_height_px: 23.0,
+                    label_width_px: 0.0,
                     value_width_px: 44.0,
                     show_mod_badge: false,
                     midi_badge: None,
@@ -5838,7 +5152,7 @@ impl VoidCastStudioView {
                 s,
                 move |n, _, cx| {
                     ve.update(cx, |this, cx| {
-                        if this.workspace.mode == StudioMode::OnAir {
+                        if !this.inspector_editable() || this.workspace.arena.project_generation != project {
                             return;
                         }
                         this.workspace.arena.edge_blend_4[idx] = n * 0.45;
@@ -5848,7 +5162,7 @@ impl VoidCastStudioView {
                 },
                 move |_, cx| {
                     ver.update(cx, |this, cx| {
-                        if this.workspace.mode == StudioMode::OnAir {
+                        if !this.inspector_editable() || this.workspace.arena.project_generation != project {
                             return;
                         }
                         this.workspace.arena.edge_blend_4[idx] = 0.0;
@@ -5859,24 +5173,11 @@ impl VoidCastStudioView {
             ));
         }
 
-        let targets_row = self.render_mapping_targets(displays, cx);
         v_flex()
-            .w_full()
-            .p(px(5.0))
-            .gap(px(4.0))
-            .child(self.render_program_settings("mapping", cx))
+            .w_full().min_w_0().gap(px(6.)).flex_shrink_0()
             .child(top_controls)
             .child(warp_canvas)
             .child(blend_sliders)
-            .child(
-                div()
-                    .pt(px(2.0))
-                    .text_size(crate::theme::ui_px(9.5))
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .child(s.adv_targets_label),
-            )
-            .child(targets_row)
-            .into_any_element()
     }
 
     // =========================================================================
@@ -5918,7 +5219,7 @@ impl VoidCastStudioView {
             self.prefs.arrangement().density
         };
         density.matrix_height(
-            self.window_size.1 - if self.beginner_practice { 40. } else { 0. },
+            self.window_size.1 - if self.beginner_practice || self.starter_mode() { 40. } else { 0. },
             self.strip_height(),
             on_air,
         )
@@ -6350,7 +5651,7 @@ impl VoidCastStudioView {
     }
 
 
-    fn render_workspace(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_workspace(&self, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
         let is_on_air = self.workspace.mode == StudioMode::OnAir;
 
@@ -6389,7 +5690,7 @@ impl VoidCastStudioView {
             v_flex()
                 .w_full()
                 .child(self.render_top_menu_bar(caption_visible.then(|| self.desk_feedback()).flatten(), cx))
-                .child(self.render_console_bar(cx))
+                .child(self.render_console_bar(fullscreen, cx))
         };
         root = root.child(
             div()
@@ -6419,6 +5720,18 @@ impl VoidCastStudioView {
             root = root.child(self.render_on_air_tally_strip(cx));
         } else if self.beginner_practice {
             root = root.child(self.render_beginner_practice_banner(cx));
+        } else if self.starter_mode() {
+            // Keep the matrix stationary behind an open tool. Only the
+            // foreground editor may own interactive quick-start controls.
+            root = if self.drawer.is_none() {
+                root.child(self.starter_bar(cx))
+            } else {
+                root.child(div().w_full().h(px(40.)).flex_shrink_0())
+            };
+        }
+
+        if let Some(transport) = self.render_auto_live_strip(cx) {
+            root = root.child(transport);
         }
 
         if self.expanded_monitor() {
@@ -6448,7 +5761,6 @@ impl VoidCastStudioView {
             root = root.child(self.render_phrase_live(cx));
         }
 
-        root = root.children(self.diagnostics_overlay());
         if let Some(guide) = self.render_guide_mask(cx) {
             root = root.child(guide);
         }
@@ -6512,7 +5824,7 @@ impl Render for VoidCastStudioView {
         }
 
         if self.show_splash {
-            if self.gpu.splash_hero_image.is_none() || !self.splash_frozen_demo {
+            if self.gpu.splash_hero_image.is_none() {
                 self.gpu.render_splash_assets(self.elapsed_sec);
             }
         } else {
@@ -6549,10 +5861,10 @@ impl Render for VoidCastStudioView {
             self.gpu.prime_capture_thumbnails(&self.workspace, self.elapsed_sec);
         }
         self.refresh_audio_meters();
-        self.files_ready(cx);
+        self.files_ready(window, cx);
         self.prepare_guide();
         self.prepare_domo(window);
-        let mut workspace = self.render_workspace(cx);
+        let mut workspace = self.render_workspace(window.is_fullscreen(), cx);
         if self.preflight.is_some() {
             workspace = workspace.child(self.render_on_air_preflight(cx));
         } else if self.show_guard.reviewing() {
@@ -6633,41 +5945,6 @@ pub fn launch_native_studio(
     let launch = move |cx: &mut App| {
         let practice = practicing.then(|| PracticeLaunch::prepare(&mut workspace, &args));
         let launch_time = Instant::now();
-        let mut gpu = GpuPreviewPipeline::new();
-        if capture_path.is_some() {
-            eprintln!(
-                "GPU init {:?} · {} / {}",
-                launch_time.elapsed(),
-                gpu.adapter_name(),
-                gpu.backend_name()
-            );
-        }
-        // Only new operator profiles opt into 720p. Leave captures, practice,
-        // demos and legacy profiles at their authored or compatibility size.
-        let startup_size = if fresh_profile
-            && !practicing
-            && !demo_on_air
-            && capture_path.is_none()
-            && gpu.prepare_program_size(crate::workspace::PROGRAM_SIZES[1])
-        {
-            prefs.program_size = crate::workspace::PROGRAM_SIZES[1];
-            Some(prefs.program_size)
-        } else {
-            gpu.prepare_program_size(prefs.program_size)
-                .then_some(prefs.program_size)
-        };
-        if !prepare_startup_workspace(&mut workspace, startup_size, demo_on_air) {
-            eprintln!("Cannot enter On-Air demo: preflight failed");
-            cx.quit();
-            return;
-        }
-        if startup != StartupMode::NoSplash {
-            gpu.render_splash_assets(0.42);
-        }
-        gpu.render_tick(&workspace, &telemetry, 0.42, false);
-        if capture_path.is_some() {
-            eprintln!("First composite {:?}", launch_time.elapsed());
-        }
         let mut dims = size(px(1600.), px(960.));
         if let Some((width, height)) = args.iter().find_map(|arg| {
             let (w, h) = arg.strip_prefix("--size=")?.split_once('x')?;
@@ -6678,71 +5955,107 @@ pub fn launch_native_studio(
                 px(height.clamp(600, 4320) as f32),
             );
         }
-        if let Some(display) = cx.primary_display() {
-            let screen = display.bounds().size;
-            dims.width = dims.width.min((screen.width - px(24.)).max(px(960.)));
-            dims.height = dims.height.min((screen.height - px(96.)).max(px(600.)));
-        }
-        let bounds = WindowBounds::Windowed(gpui::Bounds::centered(None, dims, cx));
-        let capturing = capture_path.is_some();
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                focus: !capturing,
-                window_min_size: Some(size(px(960.), px(600.))),
-                // AppKit uses the native title bar for dragging and resizing.
-                #[cfg(not(target_os = "macos"))]
-                titlebar: None,
-                #[cfg(not(target_os = "macos"))]
-                window_decorations: Some(WindowDecorations::Client),
-                ..Default::default()
-            },
-            move |window, cx| {
-                win_icon::apply_current_thread_window_icons();
-                // A custom title bar does not populate the native Alt+Tab label.
-                // Keep a lesson distinguishable from the operator's live desk.
-                if practicing {
-                    let suffix = crate::msg::get(prefs.english, crate::msg::shared::PRACTICE);
-                    window.set_window_title(&format!("{window_title} · {suffix}"));
-                } else {
-                    window.set_window_title(&window_title);
-                }
-                if !capturing {
-                    window.activate_window();
-                }
-                #[cfg(target_os = "windows")]
-                if capturing {
-                    win_icon::prepare_studio_capture();
-                }
-                let view = cx.new(|cx| {
-                    VoidCastStudioView::new(
-                        StudioLaunchConfig {
-                            prefs: prefs.clone(),
-                            prefs_warning: prefs_warning.clone(),
-                            workspace: workspace.clone(),
-                            telemetry: telemetry.clone(),
-                            gpu,
-                            startup,
-                            practice: practice.clone(),
-                            capture_path: capture_path.clone(),
-                        },
-                        window,
-                        cx,
-                    )
-                });
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        );
-        if let Err(err) = opened {
-            eprintln!("无法创建 Studio 窗口 · {err}");
-            cx.quit();
-        } else if capturing {
-            eprintln!("Window ready {:?}", launch_time.elapsed());
-        } else {
-            #[cfg(target_os = "macos")]
-            cx.activate(true);
-            status.store(true, std::sync::atomic::Ordering::Release);
-        }
+        let launch_locale = prefs.locale();
+        let prepare = move |progress: &startup::Progress| {
+            let mut gpu = GpuPreviewPipeline::new();
+            progress.device_ready(gpu.adapter_name(), gpu.backend_name());
+            if capture_path.is_some() {
+                eprintln!(
+                    "GPU init {:?} · {} / {}",
+                    launch_time.elapsed(),
+                    gpu.adapter_name(),
+                    gpu.backend_name()
+                );
+            }
+            // Only new operator profiles opt into 720p. Leave captures, practice,
+            // demos and legacy profiles at their authored or compatibility size.
+            let startup_size = if fresh_profile
+                && !practicing
+                && !demo_on_air
+                && capture_path.is_none()
+                && gpu.prepare_program_size(crate::workspace::PROGRAM_SIZES[1])
+            {
+                prefs.program_size = crate::workspace::PROGRAM_SIZES[1];
+                Some(prefs.program_size)
+            } else {
+                gpu.prepare_program_size(prefs.program_size)
+                    .then_some(prefs.program_size)
+            };
+            if !prepare_startup_workspace(&mut workspace, startup_size, demo_on_air) {
+                return Err("Cannot enter On-Air demo: preflight failed".to_owned());
+            }
+            progress.canvas_ready();
+            if startup == StartupMode::DemoSplash72 {
+                gpu.render_splash_assets(0.42);
+            }
+            gpu.render_tick(&workspace, &telemetry, 0.42, false);
+            if capture_path.is_some() {
+                eprintln!("First composite {:?}", launch_time.elapsed());
+            }
+            Ok(Box::new(StudioLaunchConfig {
+                prefs,
+                prefs_warning,
+                workspace,
+                telemetry,
+                gpu,
+                startup,
+                practice,
+                capture_path,
+            }))
+        };
+        let present = move |config: Box<StudioLaunchConfig>, cx: &mut App| {
+            if let Some(display) = cx.primary_display() {
+                let screen = display.bounds().size;
+                dims.width = dims.width.min((screen.width - px(24.)).max(px(960.)));
+                dims.height = dims.height.min((screen.height - px(96.)).max(px(600.)));
+            }
+            let bounds = WindowBounds::Windowed(gpui::Bounds::centered(None, dims, cx));
+            let capturing = config.capture_path.is_some();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(bounds),
+                    focus: !capturing,
+                    window_min_size: Some(size(px(960.), px(600.))),
+                    // AppKit uses the native title bar for dragging and resizing.
+                    #[cfg(not(target_os = "macos"))]
+                    titlebar: None,
+                    #[cfg(not(target_os = "macos"))]
+                    window_decorations: Some(WindowDecorations::Client),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    win_icon::apply_current_thread_window_icons();
+                    // A custom title bar does not populate the native Alt+Tab label.
+                    // Keep a lesson distinguishable from the operator's live desk.
+                    if practicing {
+                        let suffix = crate::msg::get(config.prefs.english, crate::msg::shared::PRACTICE);
+                        window.set_window_title(&format!("{window_title} · {suffix}"));
+                    } else {
+                        window.set_window_title(&window_title);
+                    }
+                    if !capturing {
+                        window.activate_window();
+                    }
+                    #[cfg(target_os = "windows")]
+                    if capturing {
+                        win_icon::prepare_studio_capture();
+                    }
+                    let view = cx.new(|cx| VoidCastStudioView::new(*config, window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            );
+            if let Err(err) = opened {
+                eprintln!("无法创建 Studio 窗口 · {err}");
+                cx.quit();
+            } else if capturing {
+                eprintln!("Window ready {:?}", launch_time.elapsed());
+            } else {
+                #[cfg(target_os = "macos")]
+                cx.activate(true);
+                status.store(true, std::sync::atomic::Ordering::Release);
+            }
+        };
+        startup::launch(startup, launch_locale, prepare, present, cx);
     };
     gpui::Application::new()
         .with_assets(StudioAssets)

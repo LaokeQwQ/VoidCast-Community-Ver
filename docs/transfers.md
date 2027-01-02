@@ -2,7 +2,7 @@
 
 ## 从 0.3.0 升级
 
-0.3.1 使用 **ML-DSA-65** 校验 v2 素材清单。从本机导入的文件、工程和插件不需要转换。
+0.3.2 使用 **ML-DSA-65** 校验 v2 素材清单。从本机导入的文件、工程和插件不需要转换。
 
 - **操作员**：演出前向素材发行方领取新版 `transfer.pub` 和配套的 `.voidasset.json`。保留旧版本的安装包和公钥备份，退出软件，换好新公钥再打开。按 **F8** 选择新清单。缓存内容一致时，软件会核对大小和 SHA-256，更新凭据，不会重新下载。旧凭据不能用于局域网分享。
 - **发行方**：在新的受限目录生成独立密钥。用确认过来源的原始媒体和下载地址重新签发清单，分发前先离线核验。旧密钥和清单不能靠改名、改版本号或添加前缀升级。分发目录中只放公钥和清单，私钥留在签发机。
@@ -27,6 +27,6 @@ New-Item -ItemType Directory -Path $keys -ErrorAction Stop | Out-Null
 
 ## Upgrading from 0.3.0
 
-The 0.3.1 client accepts ML-DSA-65 v2 manifests. For shared media, obtain a fresh `transfer.pub` and matching manifests from the publisher. Keep the old files separately until the show machines have been checked. Exit Studio, install the public key in the settings directory and restart. Select a new manifest in **F8** before the show. Matching cached bytes are reused after verification. Old receipts cannot authorize LAN sharing. Local projects and imports need no changes.
+The 0.3.2 client accepts ML-DSA-65 v2 manifests. For shared media, obtain a fresh `transfer.pub` and matching manifests from the publisher. Keep the old files separately until the show machines have been checked. Exit Studio, install the public key in the settings directory and restart. Select a new manifest in **F8** before the show. Matching cached bytes are reused after verification. Old receipts cannot authorize LAN sharing. Local projects and imports need no changes.
 
 Publishers: create a new pair once, sign verified original files and check the public key, manifest and local file with `voidcast-sign verify` as above. Keep the seed private. Never re-label a legacy key or embed long-lived credentials in the URL. Distribute the public key over a trusted channel. LAN sharing is off by default and uses plain HTTP on your trusted subnet.

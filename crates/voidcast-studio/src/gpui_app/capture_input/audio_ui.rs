@@ -1,9 +1,9 @@
 //! Sources, F8 and the inspector all control the same local analysis bus.
 //! Editing a profile, binding a pad and opening a device are separate actions.
 use super::*;
-use crate::preferences::{AudioInputBackend as Backend, AudioInputSource as Profile};
 #[cfg(test)]
 use crate::gpui_app::reaction::picture_layer;
+use crate::preferences::{AudioInputBackend as Backend, AudioInputSource as Profile};
 use voidcast_native::audio_analysis::{AudioFeatures, BandSelection};
 
 mod bands;
@@ -60,42 +60,105 @@ fn requested_samples(source: &Profile, clock: Option<u32>) -> Option<u32> {
 }
 
 fn source_details(source: &Profile, english: bool) -> String {
-    let auto = crate::msg::get(english, crate::msg::shared::AUTO);
-    let rate = if source.sample_rate_hz == 0 || controls::follows_device(source.backend) {
-        auto.to_owned()
-    } else {
-        format!("{} kHz", source.sample_rate_hz as f32 / 1000.)
-    };
-    let buffer = match requested_samples(source, None) {
-        // A saved duration has a real value, but cannot be expressed as
-        // samples until this particular device provides its clock.
+    source_details_at(source, english, None)
+}
+
+fn buffer_caption(source: &Profile, english: bool, clock: Option<u32>) -> String {
+    match requested_samples(source, clock) {
         None => crate::msg::get(english, crate::msg::inputs::SAVED_BUFFER_PENDING_CLOCK).to_owned(),
         Some(0) => crate::msg::get(english, crate::msg::inputs::DRIVER_BUFFER_AUTO).to_owned(),
         Some(n) => format!("{n} samples"),
-    };
-    let mode = crate::msg::get(english, if source.continuous {
-        crate::msg::inputs::CONTINUOUS
+    }
+}
+
+// This line describes the edit, not the live driver. Never apply the
+// sample rate of a different endpoint to an old duration-based preference.
+fn draft_format(source: &Profile, english: bool, clock: Option<u32>) -> String {
+    let buffer = buffer_caption(source, english, clock);
+    let rate = if controls::follows_device(source.backend) {
+        crate::msg::get(english, crate::msg::audio::CLOCK_DEVICE).to_owned()
+    } else if source.sample_rate_hz == 0 {
+        crate::msg::get(english, crate::msg::shared::AUTO).to_owned()
     } else {
-        crate::msg::inputs::DEMAND
-    });
-    let value = match source.backend {
-        Backend::DirectShow => format!("DirectShow · {rate} · {buffer}"),
-        #[cfg(windows)]
-        Backend::Microphone => format!("WASAPI · {buffer}"),
-        #[cfg(windows)]
-        Backend::AppOutput => format!("{} · {rate} · {buffer}", source.backend.label(english)),
-        #[cfg(windows)]
-        Backend::SystemOutput => format!("{} · WASAPI · {buffer}", source.backend.label(english)),
-        #[cfg(target_os = "macos")]
-        Backend::SystemOutput | Backend::AppOutput => format!("{} · Core Audio", source.backend.label(english)),
-        #[cfg(target_os = "macos")]
-        Backend::CoreAudio => format!("CoreAudio · {rate} · {buffer}"),
-        Backend::Asio => {
-            let first = source.channel_pair * 2 + 1;
-            format!("ASIO {first}/{} · {rate} · {buffer}", first + 1)
+        format!("{} kHz", source.sample_rate_hz as f32 / 1000.)
+    };
+    if source.backend == Backend::Asio {
+        let first = source.channel_pair * 2 + 1;
+        format!("{first}/{} · {rate} · {buffer}", first + 1)
+    } else {
+        format!("{rate} · {buffer}")
+    }
+}
+
+/// Use the driver's published stream format, never the draft's clock. A
+/// DirectShow period of zero means unreported, not zero samples of latency.
+fn source_details_at(source: &Profile, english: bool, format: Option<(u32, u32)>) -> String {
+    let live = format.filter(|(rate, _)| *rate > 0);
+    let mode = crate::msg::get(
+        english,
+        if source.continuous {
+            crate::msg::inputs::CONTINUOUS
+        } else {
+            crate::msg::inputs::DEMAND
+        },
+    );
+    let value = if let Some((hz, samples)) = live {
+        let backend = match source.backend {
+            Backend::DirectShow => "DirectShow".to_owned(),
+            Backend::Asio => {
+                let first = source.channel_pair * 2 + 1;
+                format!("ASIO {first}/{}", first + 1)
+            }
+            Backend::Jack => "JACK".to_owned(),
+            #[cfg(windows)]
+            Backend::Microphone => "WASAPI".to_owned(),
+            #[cfg(target_os = "macos")]
+            Backend::CoreAudio => "CoreAudio".to_owned(),
+            _ => source.backend.label(english).to_owned(),
+        };
+        let label = if matches!(source.backend, Backend::AppOutput | Backend::DirectShow)
+            || cfg!(target_os = "macos")
+        {
+            crate::msg::get(english, crate::msg::inputs::ANALYSIS)
+        } else {
+            crate::msg::get(english, crate::msg::shared::ACTUAL)
+        };
+        let mut line = format!("{backend} · {label} {hz} Hz");
+        if samples > 0 {
+            line.push_str(&format!(" · {samples} samples"));
         }
-        Backend::Jack => crate::msg::get(english, crate::msg::inputs::JACK_SERVER_CLOCK)
-        .to_owned(),
+        line
+    } else {
+        let rate = if source.sample_rate_hz == 0 || controls::follows_device(source.backend) {
+            crate::msg::get(english, crate::msg::shared::AUTO).to_owned()
+        } else {
+            format!("{} kHz", source.sample_rate_hz as f32 / 1000.)
+        };
+        let buffer = buffer_caption(source, english, None);
+        match source.backend {
+            Backend::DirectShow => format!("DirectShow · {rate} · {buffer}"),
+            #[cfg(windows)]
+            Backend::Microphone => format!("WASAPI · {buffer}"),
+            #[cfg(windows)]
+            Backend::AppOutput => format!("{} · {rate} · {buffer}", source.backend.label(english)),
+            #[cfg(windows)]
+            Backend::SystemOutput => {
+                format!("{} · WASAPI · {buffer}", source.backend.label(english))
+            }
+            #[cfg(target_os = "macos")]
+            Backend::SystemOutput | Backend::AppOutput => {
+                format!("{} · Core Audio", source.backend.label(english))
+            }
+            #[cfg(target_os = "macos")]
+            Backend::CoreAudio => format!("CoreAudio · {rate} · {buffer}"),
+            Backend::Asio => {
+                let first = source.channel_pair * 2 + 1;
+                format!("ASIO {first}/{} · {rate} · {buffer}", first + 1)
+            }
+            Backend::Jack => {
+                crate::msg::get(english, crate::msg::inputs::JACK_SERVER_CLOCK).to_owned()
+            }
+        }
     };
     if source.auto_gain {
         let gain = crate::msg::get(english, crate::msg::inputs::AUTO_GAIN);
@@ -106,6 +169,15 @@ fn source_details(source: &Profile, english: bool) -> String {
 }
 
 impl VoidCastStudioView {
+    fn input_details(&self, source: &Profile) -> String {
+        let panel = &self.network_panel.audio;
+        let format = panel
+            .source()
+            .filter(|s| **s == *source)
+            .and_then(|_| panel.driver_format());
+        source_details_at(source, self.prefs.english, format)
+    }
+
     fn can_edit_audio(&self) -> bool {
         self.workspace.mode == StudioMode::Authoring && self.midi_routing() == MidiRouting::Perform
     }
@@ -226,7 +298,11 @@ impl VoidCastStudioView {
             col - self.workspace.deck_start() + 1,
             if cfg!(target_os = "macos")
                 && matches!(source.backend, Backend::SystemOutput | Backend::AppOutput)
-                && !self.network_panel.audio.source().is_some_and(|s| s.same_endpoint(source))
+                && !self
+                    .network_panel
+                    .audio
+                    .source()
+                    .is_some_and(|s| s.same_endpoint(source))
             {
                 self.tr(crate::msg::inputs::ENABLE_INPUT_SOURCES_INSPECTOR_BEFORE_TAPPING)
             } else {
@@ -249,11 +325,22 @@ impl VoidCastStudioView {
     }
 
     pub(in crate::gpui_app) fn audio_pad_warning(&self, source: &Profile) -> Option<&'static str> {
-        self.network_panel.audio.blocked(source, true).map(|issue| self.t(issue.0, issue.1))
+        self.network_panel
+            .audio
+            .blocked(source, true)
+            .map(|issue| self.t(issue.0, issue.1))
     }
 
     fn enable_audio_source(&mut self, source: &Profile, from_shelf: bool) {
-        if !self.audio_edit_allowed() {
+        self.start_audio_source(source, from_shelf, false);
+    }
+
+    fn start_audio_source(&mut self, source: &Profile, from_shelf: bool, checked: bool) {
+        if !self.audio_edit_allowed()
+            || self.emergency_cut_latched
+            || self.capture_path.is_some()
+            || self.preflight.is_some()
+        {
             return;
         }
         if let Some(issue) = self.network_panel.audio.blocked(source, false) {
@@ -262,6 +349,17 @@ impl VoidCastStudioView {
         }
         if from_shelf && !self.prefs.audio_inputs.contains(source) {
             return;
+        }
+        if !checked {
+            match self.network_panel.audio.check_switch(source, from_shelf) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(issue) => {
+                    self.network_panel.audio.issue = Some(issue);
+                    self.flash(self.t(issue.0, issue.1));
+                    return;
+                }
+            }
         }
         // An explicit shelf/F8 action takes over from a routed pad, never
         // leaves a second lit cell controlling the same single analysis bus.
@@ -317,13 +415,33 @@ impl VoidCastStudioView {
 
     pub(in crate::gpui_app) fn poll_audio_input(&mut self, visible: bool) {
         self.sync_audio_request();
-        let initial_scan = self.network_panel.audio.scanning()
-            && self.network_panel.audio.draft.device.is_empty();
+        let visible = visible && self.network_panel.section.audio();
+        let initial_scan =
+            self.network_panel.audio.scanning() && self.network_panel.audio.draft.device.is_empty();
         if let Some(issue) = self.network_panel.audio.poll(visible) {
             self.audio_fault(issue);
         }
         if initial_scan && self.network_panel.audio.profile().is_some() {
-            self.network_panel.audio.restore_gain(&self.prefs.audio_inputs);
+            self.network_panel
+                .audio
+                .restore_profile(&self.prefs.audio_inputs, false);
+        }
+        if !self.can_edit_audio()
+            || self.preflight.is_some()
+            || self.emergency_cut_latched
+            || self.capture_path.is_some()
+        {
+            self.network_panel.audio.cancel_switch();
+        } else if let Some(checked) = self.network_panel.audio.poll_switch() {
+            match checked {
+                Ok((source, shelf)) => self.start_audio_source(&source, shelf, true),
+                Err(issue) => {
+                    // This is a target validation error, not a fault on the
+                    // current pad. Never eject a working route here.
+                    self.network_panel.audio.issue = Some(issue);
+                    self.flash(self.t(issue.0, issue.1));
+                }
+            }
         }
         self.gpu
             .set_audio_features(self.network_panel.audio.modulation());
@@ -331,7 +449,9 @@ impl VoidCastStudioView {
 
     /// Raw input and the active route are distinct: a warm device can show
     /// levels in F8 without moving any assigned parameter.
-    pub(in crate::gpui_app) fn meter_inputs(&self) -> Option<(AudioFeatures, Option<AudioFeatures>)> {
+    pub(in crate::gpui_app) fn meter_inputs(
+        &self,
+    ) -> Option<(AudioFeatures, Option<AudioFeatures>)> {
         let host = &self.network_panel.audio;
         Some((host.features()?, host.modulation()))
     }
@@ -348,10 +468,10 @@ impl VoidCastStudioView {
             self.tr(crate::msg::inputs::DRIVER_BUSY)
         } else if host.source().is_none() {
             self.tr(crate::msg::inputs::OFF)
-        } else if host.features().is_none() {
-            self.tr(crate::msg::shared::WAITING_SIGNAL)
         } else if host.warm() {
             self.tr(crate::msg::shared::WARM)
+        } else if host.input_levels().is_none() {
+            self.tr(crate::msg::shared::WAITING_SIGNAL)
         } else {
             self.tr(crate::msg::inputs::LISTENING)
         }

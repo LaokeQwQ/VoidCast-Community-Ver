@@ -591,10 +591,29 @@ impl VoidCastStudioView {
             .map_or(260., |(_, width)| width)
     }
 
+    pub(super) fn fx_scroll_tools(&self) -> bool {
+        self.library_height() < if self.pads_on_strip() { 152. } else { 180. }
+    }
+
+    fn fx_card_height(&self, width: f32) -> f32 {
+        let room = self.library_height();
+        // Two tool rows, padding, border, optional pad strip. At the
+        // smallest sizes scroll the whole group, not just a sliver of art.
+        let tools = if self.pads_on_strip() { 62. } else { 90. };
+        let heading = if self.fx_show_heading() { 28. } else { 0. };
+        let available = room - tools - 12. - sample::FOOTER - heading;
+        sample::thumb_height(width).min(available.floor().max(48.))
+    }
+
+    fn fx_show_heading(&self) -> bool {
+        !self.prefs.fx_library_cards || self.library_height() >= 212.
+    }
+
     pub(super) fn fx_scroll_id(&self, cx: &Context<Self>) -> String {
         // Keep the number of scroll states bounded even when typing.
         format!(
-            "fx-browser-{:?}-{}-{}-{}",
+            "fx-browser-{}-{:?}-{}-{}-{}",
+            self.fx_scroll_tools(),
             self.fx_browser.group,
             self.detailed_bank(),
             self.prefs.fx_library_cards,
@@ -624,7 +643,12 @@ impl VoidCastStudioView {
             (FxScope::Clip, self.tr(crate::msg::shared::CLIP)),
         ];
         Button::new("fx-browser-scope")
-            .label(SharedString::from(format!("{label} ▾")))
+            .label(label)
+            .child(icon_svg(
+                "icons/chevron-down.svg",
+                px(12.),
+                p.arena_teal_bright(),
+            ))
             .xsmall()
             .compact()
             .custom(
@@ -672,7 +696,10 @@ impl VoidCastStudioView {
             return None;
         }
         let p = self.theme.palette;
-        let compact = self.window_size.1 < 800. || self.fx_panel_width() < 370.;
+        let width = self.fx_panel_width();
+        let compact = self.window_size.1 < 800. || width < 370.;
+        let cursor = placement(&self.workspace);
+        let inline_scope = compact && self.expanded_fx_width().is_none();
         let mut panel = v_flex()
             .w_full()
             .flex_shrink_0()
@@ -680,7 +707,7 @@ impl VoidCastStudioView {
             .pt(px(4.))
             .gap(px(3.));
         let mut row = h_flex().w_full().gap(px(4.)).items_center();
-        if let Some(cursor) = placement(&self.workspace) {
+        if let Some(cursor) = cursor {
             let dest = cursor
                 .destination
                 .map(position)
@@ -712,18 +739,18 @@ impl VoidCastStudioView {
                             cx.notify();
                         })),
                 );
-        } else if self.expanded_fx_width().is_some() {
-            // The rack at left already owns scope and undo/redo.
-        } else if compact {
+        } else if inline_scope {
             row = row.child(self.compact_scope(cx));
-        } else {
+        } else if self.expanded_fx_width().is_none() {
+            // In the expanded editor, the rack at left already owns scope.
             panel = panel.child(self.render_fx_scope("browser", cx));
         }
         let selected = self.fx_browser.group;
         let english = self.prefs.english;
         let view = cx.weak_entity();
         let filter = Button::new("fx-category")
-            .label(SharedString::from(format!("{} ▾", selected.name(english))))
+            .label(selected.name(english))
+            .child(icon_svg("icons/chevron-down.svg", px(12.), p.arena_muted()))
             .xsmall()
             .compact()
             .custom(
@@ -747,19 +774,31 @@ impl VoidCastStudioView {
                 }
                 menu
             });
-        // The input must participate in the row's flex calculation itself.
-        // A percent-width child in an unsized block measures one glyph.
+        // Keep category and search together. Only split off the destination
+        // and view switch if they would squeeze out the search field.
+        let split = (inline_scope || cursor.is_some()) && width < if english { 390. } else { 350. };
+        if split {
+            panel = panel.child(row.child(div().flex_1()).child(self.fx_view_picker(cx)));
+            row = h_flex().w_full().gap(px(4.)).items_center();
+        }
+        let search = self
+            .browser_filter_for(&self.fx_search)
+            .id("fx-library-search")
+            .w(px(0.))
+            .flex_1()
+            .min_w_0()
+            .when(self.surface_hints(), |field| {
+                let tip = self.tr(crate::msg::effects::DRAG_PAD_FX_LAYER_SEARCH_ASSIGNED);
+                field.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+            });
         Some(
-            panel
-                .child(
-                    row.child(filter).child(
-                        self.browser_filter_for(&self.fx_search)
-                            .w(px(0.))
-                            .flex_1()
-                            .min_w_0(),
-                    ),
-                )
-                .child(self.fx_view_picker(cx)),
+            panel.child(
+                row.child(filter)
+                    .child(search)
+                    .when(!split, |row| row.child(self.fx_view_picker(cx))),
+            ),
         )
     }
 }

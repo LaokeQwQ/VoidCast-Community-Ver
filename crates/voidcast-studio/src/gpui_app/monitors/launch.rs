@@ -251,50 +251,99 @@ impl VoidCastStudioView {
 
     // Show both choices. The selected one is inert; a second tap cannot
     // change what the next pad will do.
-    pub(in crate::gpui_app) fn pad_mode_key(&self, cx: &mut Context<Self>) -> Div {
+    pub(in crate::gpui_app) fn pad_mode_key(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let cue = self.pad_preview_only();
         let p = self.theme.palette;
-        let mut row = h_flex().flex_none().items_center().gap(px(2.))
-            .rounded(px(7.)).p(px(2.)).bg(to_gpui_rgb(p.arena_well()));
+        let mut row = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(7.))
+            .p(px(2.))
+            .bg(to_gpui_rgb(p.arena_well()));
         if self.board_open() {
-            return row.child(self.keycap("deck-close-review", self.tr(crate::msg::outputs::CLOSE_REVIEW), false)
-                .stage_control(press::Hit::Policy, cx, move |v, e: &gpui::ClickEvent, w, cx| {
-                    if e.click_count() == 1 && v.board_open() {
-                        v.launch.clear();
-                        v.focus_handle.focus(w);
-                        cx.notify();
-                    }
-                }));
+            let label = self.tr(crate::msg::outputs::CLOSE_REVIEW);
+            return row.child(
+                self.console_tool(
+                    "deck-close-review",
+                    "icons/x.svg",
+                    label,
+                    label,
+                    3. * width + 4.,
+                    console::ToolState::Idle,
+                )
+                .stage_control(
+                    press::Hit::Policy,
+                    cx,
+                    move |v, e: &gpui::ClickEvent, w, cx| {
+                        if e.click_count() == 1 && v.board_open() {
+                            v.launch.clear();
+                            v.focus_handle.focus(w);
+                            cx.notify();
+                        }
+                    },
+                ),
+            );
         }
         if self.beginner_practice {
-            return row.child(self.body_text(self.tr(crate::msg::shared::LOCAL_PRACTICE)).px(px(8.)));
+            return row.child(
+                self.body_text(self.tr(crate::msg::shared::LOCAL_PRACTICE))
+                    .px(px(8.))
+                    .max_w(px(3. * width + 4.))
+                    .truncate(),
+            );
         }
         let choosing = self.selecting();
-        for (preview, id, label, tip) in [
-            (true, "deck-preview", self.tr(crate::msg::shared::PREVIEW_QUICK_PREVIEW),
-                self.tr(crate::msg::outputs::CLICK_PAD_PREVIEW_THEN_USE_TAKE)),
-            (false, "deck-direct", self.tr(crate::msg::outputs::PLAY_NOW),
-                self.tr(crate::msg::outputs::CLICK_PICTURE_PLAY_ITS_NAME_PREVIEW)),
+        for (preview, id, icon, label, tip) in [
+            (
+                true,
+                "deck-preview",
+                "icons/eye.svg",
+                self.tr(crate::msg::shared::PREVIEW_LYRIC_EDITOR),
+                self.tr(crate::msg::outputs::CLICK_PAD_PREVIEW_THEN_USE_TAKE),
+            ),
+            (
+                false,
+                "deck-direct",
+                "icons/projector.svg",
+                self.tr(crate::msg::outputs::PLAY_NOW),
+                self.tr(crate::msg::outputs::CLICK_PICTURE_PLAY_ITS_NAME_PREVIEW),
+            ),
         ] {
             let active = preview == cue && !choosing;
-            let tip = if choosing { self.tr(crate::msg::outputs::PRESS_ESC_LEAVE_SELECT_FIRST) } else { tip };
-            let mut item = self.keycap(id, label, active)
-                .h(px(26.)).px(px(8.)).rounded(px(5.))
-                .when(!active, |el| el.bg(to_gpui_rgb(p.arena_well())).border_color(to_gpui_rgb(p.arena_well())))
-                .when(choosing, |el| el.opacity(0.58))
-                .when(self.surface_hints(), |el| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx)));
+            let tip = if choosing {
+                self.tr(crate::msg::outputs::PRESS_ESC_LEAVE_SELECT_FIRST)
+            } else {
+                tip
+            };
+            let state = match (active, preview) {
+                (false, _) => console::ToolState::Idle,
+                (true, true) => console::ToolState::Selected,
+                (true, false) => console::ToolState::Live,
+            };
+            let mut item = self
+                .console_tool(id, icon, label, format!("{label} · {tip}"), width, state)
+                .when(choosing, |el| el.opacity(0.58));
             if !active && !choosing {
-                item = item.stage_control(press::Hit::Policy, cx, move |v, e: &gpui::ClickEvent, w, cx| {
-                    if e.click_count() == 1 && !v.board_open() && !v.selecting() && v.pad_preview_only() != preview {
-                        v.toggle_pad_mode(cue, w, cx);
-                    }
-                });
+                item = item.stage_control(
+                    press::Hit::Policy,
+                    cx,
+                    move |v, e: &gpui::ClickEvent, w, cx| {
+                        if e.click_count() == 1
+                            && !v.board_open()
+                            && !v.selecting()
+                            && v.pad_preview_only() != preview
+                        {
+                            v.toggle_pad_mode(cue, w, cx);
+                        }
+                    },
+                );
             } else {
                 item = item.cursor_default();
             }
             row = row.child(item);
         }
-        row.child(self.region_entry(cx).h(px(26.)).rounded(px(5.)))
+        row.child(self.region_entry(width, cx))
     }
 
     pub(in crate::gpui_app) fn operator_preview(&mut self, l: u16, c: u16) -> bool {

@@ -2,10 +2,16 @@
 //! paths, clip/track names or credentials. An observed state is not an ACK.
 use super::*;
 use crate::real_net_sync::OSC_DEFAULT_PORT;
-use crate::workspace::STAGE_COLUMNS;
+use crate::workspace::{MAX_STAGE_COLUMNS, STAGE_COLUMNS};
 use std::net::Ipv4Addr;
 
 mod shared;
+
+// VCT1 has twenty offline nibbles; VCT2 appends the remaining forty.
+// Do not silently change the wire format if the workspace grows again.
+const _: () = assert!(STAGE_COLUMNS == 20 && MAX_STAGE_COLUMNS == 60);
+const LEGACY_MASK_BYTES: usize = STAGE_COLUMNS as usize / 2;
+const MASK_BYTES: usize = MAX_STAGE_COLUMNS as usize / 2;
 
 #[derive(Default)]
 pub(super) struct Link {
@@ -44,14 +50,14 @@ struct Snapshot {
     targets_changed: bool,
     // Each nibble is L1..L4 (scratch layer skipped), lower nibble C01,
     // upper C02, then C03/C04 etc. No file or source names are shared.
-    offline: [u8; 10],
+    offline: [u8; MASK_BYTES],
     live_layer: Option<u16>,
 }
 
-fn offline_slots(ws: &StudioWorkspace, failed: impl Fn((u16, u16)) -> bool) -> [u8; 10] {
-    let mut mask = [0; 10];
+fn offline_slots(ws: &StudioWorkspace, failed: impl Fn((u16, u16)) -> bool) -> [u8; MASK_BYTES] {
+    let mut mask = [0; MASK_BYTES];
     for (i, layer) in STAGE_LAYERS.into_iter().enumerate() {
-        for col in 0..STAGE_COLUMNS {
+        for col in 0..ws.stage_columns() {
             let Some(slot) = ws.clip_matrix.slot(layer, col) else {
                 continue;
             };
@@ -80,14 +86,18 @@ fn active_columns(ws: &StudioWorkspace) -> [u8; 4] {
             .get(usize::from(layer))
             .and_then(|id| *id)
             .and_then(|id| matrix.slots.get(id as usize))
-            .filter(|s| s.layer == layer && s.column < STAGE_COLUMNS && s.active && s.has_media)
+            .filter(|s| {
+                s.layer == layer && s.column < ws.stage_columns() && s.active && s.has_media
+            })
             .map_or(0, |s| (s.column + 1) as u8)
     })
 }
 
 impl Snapshot {
-    /// VCT1: little endian, 128 bytes. Offset 0 is reserved for the publisher.
-    fn image(&self, ws: &StudioWorkspace, route: Ipv4Addr, tick_ms: u64) -> [u8; 128] {
+    /// Little endian; offset 0 is the publisher's sequence. Two decks still use
+    /// a byte-for-byte VCT1 prefix (128 bytes). VCT2 keeps all legacy fields
+    /// except the magic and extends the same atomic snapshot to 160 bytes.
+    fn image(&self, ws: &StudioWorkspace, route: Ipv4Addr, tick_ms: u64) -> [u8; shared::SIZE] {
         let a = &ws.arena;
         let live_mask = STAGE_LAYERS
             .iter()
@@ -114,8 +124,16 @@ impl Snapshot {
         .enumerate()
         .fold(0u32, |bits, (i, b)| bits | (u32::from(b) << i));
         let [w, h] = a.program_size();
-        let mut image = [0u8; 128];
-        image[4..8].copy_from_slice(b"VCT1");
+        let mut image = [0u8; shared::SIZE];
+        let columns = ws.stage_columns();
+        if columns > STAGE_COLUMNS {
+            image[4..8].copy_from_slice(b"VCT2");
+            image[128] = columns as u8;
+            image[129..149].copy_from_slice(&self.offline[LEGACY_MASK_BYTES..]);
+            // 149..160 reserved; the unused offline nibbles also remain zero.
+        } else {
+            image[4..8].copy_from_slice(b"VCT1");
+        }
         image[8..16].copy_from_slice(&tick_ms.to_le_bytes());
         let fields = [
             flags,
@@ -143,22 +161,15 @@ impl Snapshot {
         image[112] = offline;
         image[113] = live_mask;
         image[114..116].copy_from_slice(&self.offline[..2]);
-        image[120..128].copy_from_slice(&self.offline[2..]);
+        image[120..128].copy_from_slice(&self.offline[2..LEGACY_MASK_BYTES]);
         image[116..120].copy_from_slice(&route.octets());
         image
     }
 }
 
-// VCT1 has exactly 20 offline nibbles and no way to signal a partial show.
-// Stop publication instead of claiming the operator's other decks are idle.
-fn tally_compatible(ws: &StudioWorkspace) -> bool {
-    ws.stage_columns() == STAGE_COLUMNS
-}
-
 impl VoidCastStudioView {
     fn can_share_tally(&self) -> bool {
-        tally_compatible(&self.workspace)
-            && self.capture_path.is_none()
+        self.capture_path.is_none()
             && self.net_sync.is_some()
             && self.net_snapshot.ports.osc_7000.bound_port() == Some(OSC_DEFAULT_PORT)
     }
@@ -168,9 +179,7 @@ impl VoidCastStudioView {
             return;
         }
         if self.local_status.publisher.take().is_none() {
-            if !tally_compatible(&self.workspace) {
-                self.flash(self.tr(crate::msg::tally::LOCAL_STATUS_REQUIRES_TWO_DECK_SHOW));
-            } else if !self.can_share_tally() {
+            if !self.can_share_tally() {
                 self.flash(self.tr(crate::msg::tally::OSC_7000_NOT_LISTENING_LOCAL_STATUS));
             } else {
                 match shared::Publisher::create(self.prefs.network.control) {
@@ -179,7 +188,9 @@ impl VoidCastStudioView {
                         self.local_status.last = None;
                         self.publish_local_status();
                     }
-                    Err(_) => self.flash(self.tr(crate::msg::tally::STATUS_CHANNEL_UNAVAILABLE_CHECK_SECOND_STUDIO)),
+                    Err(_) => self.flash(
+                        self.tr(crate::msg::tally::STATUS_CHANNEL_UNAVAILABLE_CHECK_SECOND_STUDIO),
+                    ),
                 }
             }
         }
@@ -227,11 +238,6 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn render_local_status(&self, cx: &mut Context<Self>) -> Div {
-        if !tally_compatible(&self.workspace) {
-            return self.network_card()
-                .child(self.heading(self.tr(crate::msg::tally::LOCAL_STATUS)))
-                .child(self.body_text(self.tr(crate::msg::tally::SHARING_OFF_LOCAL_STATUS_CANNOT_REPRESENT)));
-        }
         let on = self.local_status.publisher.is_some();
         let label = if on {
             self.tr(crate::msg::tally::STOP_LOCAL_STATUS)
@@ -240,13 +246,17 @@ impl VoidCastStudioView {
         };
         let title = if on {
             format!(
-                "{}   ·   {}:7000",
+                "{}   ·   {}:7000   ·   {}",
                 self.tr(crate::msg::tally::SHARING_LOCAL_STATUS),
-                self.prefs.network.control
+                self.prefs.network.control,
+                if self.workspace.stage_columns() > STAGE_COLUMNS {
+                    "VCT2"
+                } else {
+                    "VCT1"
+                }
             )
         } else {
-            self.tr(crate::msg::tally::LOCAL_STATUS_SESSION_ONLY)
-            .into()
+            self.tr(crate::msg::tally::LOCAL_STATUS_SESSION_ONLY).into()
         };
         self.network_card()
             .child(
@@ -258,7 +268,9 @@ impl VoidCastStudioView {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_local_status(cx))),
                     ),
             )
-            .child(self.body_text(self.tr(crate::msg::tally::SHARES_SHOW_HASH_FADERS_COLUMNS_OUTPUT)))
+            .child(
+                self.body_text(self.tr(crate::msg::tally::SHARES_SHOW_HASH_FADERS_COLUMNS_OUTPUT)),
+            )
     }
 }
 
@@ -266,16 +278,52 @@ impl VoidCastStudioView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extended_shows_never_publish_truncated_vct1_status() {
+    fn extended_fixture(decks: usize, col: u16, size: [u32; 2]) -> [u8; shared::SIZE] {
         let mut ws = StudioWorkspace::new();
+        while ws.deck_count() < decks {
+            ws.add_deck().unwrap();
+        }
         ws.set_deck_metadata(1, Some("Set"), Some(3)).unwrap();
-        assert!(tally_compatible(&ws));
-        ws.add_deck().unwrap();
-        assert!(!tally_compatible(&ws));
+        assert!(ws.set_program_size(size));
+        ws.assign_slot_shader(0, col, 1, "Picture").unwrap();
+        ws.trigger_arena_column(col).unwrap();
+        // Simulate two failures *after* a successful launch. They include the
+        // final visible slot and the first slot outside VCT1's address space.
+        ws.set_track_role(4, TrackRole::Material).unwrap();
+        for (layer, col) in [(1, 20), (4, ws.stage_columns() - 1)] {
+            ws.clip_matrix.slot_mut(layer, col).unwrap().offline_path = Some("missing.mov".into());
+        }
+        Snapshot {
+            offline: offline_slots(&ws, |_| false),
+            ..Default::default()
+        }
+        .image(&ws, Ipv4Addr::LOCALHOST, shared::now_ms())
     }
 
-    fn fixture() -> [u8; 128] {
+    #[test]
+    fn renamed_two_deck_shows_stay_legacy_and_larger_shows_publish_full_masks() {
+        let mut ws = StudioWorkspace::new();
+        ws.set_deck_metadata(1, Some("Set"), Some(3)).unwrap();
+        let status = Snapshot::default().image(&ws, Ipv4Addr::LOCALHOST, 7);
+        assert_eq!(&status[4..8], b"VCT1");
+        assert_eq!(&status[128..], &[0; 32]);
+
+        for decks in 3..=6 {
+            let last = decks * 10;
+            let col = if decks == 3 { 20 } else { last as u16 - 1 };
+            let image = extended_fixture(decks, col, [4096, 1080]);
+            assert_eq!(&image[4..8], b"VCT2");
+            assert_eq!(image[48], col as u8 + 1);
+            assert_eq!(image[112], 2);
+            assert_eq!(image[128], last as u8);
+            assert_eq!(image[129], 0x02);
+            let end = 129 + last / 2 - LEGACY_MASK_BYTES;
+            assert_eq!(image[end - 1], 0x80);
+            assert!(image[end..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    fn fixture() -> [u8; shared::SIZE] {
         let mut ws = StudioWorkspace::new();
         ws.arena.bpm = 126.25;
         ws.arena.master_opacity = 0.735;
@@ -292,7 +340,12 @@ mod tests {
             masks: (7, 5),
             delay_ms: 250,
             osc: [4_294_967_409, 12, 3],
-            offline: [0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0x80],
+            offline: {
+                let mut mask = [0; MASK_BYTES];
+                mask[0] = 0x21;
+                mask[9] = 0x80;
+                mask
+            },
             live_layer: Some(STAGE_LAYERS[2]),
             dirty: true,
             targets_changed: true,
@@ -309,7 +362,8 @@ mod tests {
         assert_eq!(&data[52..84], &[0xab; 32]);
         assert_eq!(&data[116..120], &[127, 0, 0, 1]);
         assert_eq!(&data[112..116], &[3, 4, 0x21, 0]);
-        assert_eq!(&data[120..], &[0, 0, 0, 0, 0, 0, 0, 0x80]);
+        assert_eq!(&data[120..128], &[0, 0, 0, 0, 0, 0, 0, 0x80]);
+        assert_eq!(&data[128..], &[0; 32]);
         assert_eq!(
             &data[16..20],
             &(1u32 | 4 | 32 | 2048 | 4096 | 8192).to_le_bytes()
@@ -346,12 +400,12 @@ mod tests {
         }
         ws.clip_matrix.slot_mut(3, 4).unwrap().media_path = Some("live.mp4".into());
         assert_eq!(
-            offline_slots(&ws, |key| key == (3, 4) || key == (1, 19)),
+            offline_slots(&ws, |key| key == (3, 4) || key == (1, 19))[..LEGACY_MASK_BYTES],
             [0x21, 0, 4, 0, 0, 0, 0, 0, 0, 0x80]
         );
         let image = Snapshot::default().image(&ws, Ipv4Addr::LOCALHOST, 1);
         assert_eq!(&image[112..116], &[0; 4]);
-        assert_eq!(&image[120..], &[0; 8]);
+        assert_eq!(&image[120..], &[0; 40]);
         assert_eq!(
             u32::from_le_bytes(image[16..20].try_into().unwrap()) & (4096 | 8192),
             0
@@ -397,7 +451,7 @@ mod tests {
         ws.set_track_role(4, TrackRole::Effect).unwrap();
 
         let no_probes = |_| panic!("manual/parked pads must not query decoder state");
-        assert_eq!(offline_slots(&ws, no_probes), [0; 10]);
+        assert_eq!(offline_slots(&ws, no_probes), [0; MASK_BYTES]);
         for (layer, col) in [(1, 12), (3, 12), (4, 0)] {
             ws.trigger_clip_live(layer, col).unwrap();
         }
@@ -433,22 +487,69 @@ mod tests {
         assert!(!ws.is_launchable_column(13));
     }
 
+    fn saved_show_fixture(
+        name: &str,
+        decks: usize,
+        column: u16,
+        size: [u32; 2],
+    ) -> [u8; shared::SIZE] {
+        use crate::show_file::{inspect::compatibility, save, LoadedShow};
+
+        // These are the same authoring fixtures whose inspection JSON is
+        // consumed by the paired Go preflight tests. No OSC socket is opened.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.voidshow"));
+        save(&compatibility::fixture(name, decks, column), &path, None).unwrap();
+        let file = LoadedShow::open(&path, None).unwrap();
+        assert_eq!(file.version(), if name == "v7" { 7 } else { 8 });
+        let mut ws = StudioWorkspace::new();
+        assert!(ws.set_program_size(size));
+        file.apply(&mut ws, true).unwrap();
+        assert_eq!(active_columns(&ws), [0; 4]);
+        ws.trigger_arena_column(column - 1).unwrap();
+        assert_eq!(active_columns(&ws), [column as u8, 0, 0, 0]);
+        Snapshot {
+            source: Some(file.source_hash),
+            offline: offline_slots(&ws, |_| false),
+            ..Default::default()
+        }
+        .image(&ws, Ipv4Addr::LOCALHOST, shared::now_ms())
+    }
+
     #[test]
     #[ignore = "Optional paired desktop reader, isolated fixture name only"]
     fn local_status_roundtrip_with_desk_reader() {
         let reader =
             std::env::var_os("VOIDCAST_TALLY_TEST_READER").expect("set fixture reader path");
         let (mut publisher, name) = shared::test_publisher();
-        publisher.publish(&fixture());
-        let output = std::process::Command::new(reader)
-            .arg(name)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "PASS VCT1");
+        // Change formats under the same name and then return to a legacy show.
+        // The paired reader uses exactly the normal Desk seqlock and decoder.
+        for case in [
+            "VCT1", "v7", "renamed", "deck3", "deck6", "VCT2-21", "VCT2-60", "VCT1",
+        ] {
+            let image = match case {
+                "v7" => saved_show_fixture(case, 2, 20, [1920, 1080]),
+                "renamed" => saved_show_fixture(case, 2, 20, [4096, 1080]),
+                "deck3" => saved_show_fixture(case, 3, 21, [1080, 1920]),
+                "deck6" => saved_show_fixture(case, 6, 60, [2160, 4096]),
+                "VCT2-21" => extended_fixture(3, 20, [4096, 1080]),
+                "VCT2-60" => extended_fixture(6, 59, [1080, 4096]),
+                _ => fixture(),
+            };
+            publisher.publish(&image);
+            let output = std::process::Command::new(&reader)
+                .args([name.as_str(), case])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                format!("PASS {case}")
+            );
+        }
     }
 }

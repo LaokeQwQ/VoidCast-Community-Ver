@@ -51,6 +51,16 @@ pub(super) fn set(window: &Window, enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+mod border;
+
+#[cfg(windows)]
+pub(super) fn enable_resize(window: &Window) {
+    if let Ok(hwnd) = hwnd(window) {
+        border::enable(hwnd);
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn draggable(root: Div) -> Div {
     // Keep all four native resize borders available in windowed mode.
     // The caption excludes Stage's focusable root from mouse hit-testing.

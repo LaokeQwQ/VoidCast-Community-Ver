@@ -13,10 +13,14 @@ pub mod show_file;
 pub mod source_catalog;
 pub mod telemetry;
 pub mod transfer;
+#[cfg(feature = "gpui-ui")]
+mod stage_soak;
 pub mod win_icon;
 
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
+#[cfg(feature = "gpui-ui")]
+pub mod song_analysis;
 #[cfg(feature = "gpui-ui")]
 pub mod gpu_preview;
 #[cfg(feature = "gpui-ui")]
@@ -177,12 +181,36 @@ fn parse_capture_arg(args: &[String], flag: &str, default_path: &str) -> Option<
     None
 }
 
+#[cfg(feature = "gpui-ui")]
+fn startup_mode(
+    cli: &[String], demo_splash: bool, demo_on_air: bool, capture_authoring: bool,
+) -> gpui_app::StartupMode {
+    use gpui_app::StartupMode::*;
+    if demo_splash {
+        // Keep the deterministic screenshot/demo independent of normal startup.
+        DemoSplash72
+    } else if demo_on_air || capture_authoring || cli.iter().any(|a| a == "--no-splash") {
+        NoSplash
+    } else {
+        AnimatedSplash
+    }
+}
+
 fn main() -> ExitCode {
     let Ok(args) = env::args_os().map(|s| s.into_string()).collect::<Result<Vec<_>, _>>() else {
         eprintln!("voidcast-studio: expected UTF-8 command-line arguments");
         return ExitCode::FAILURE;
     };
     let cli = args.get(1..).unwrap_or_default();
+    if cli.iter().any(|arg| arg.starts_with("--stage-soak")) {
+        #[cfg(feature = "gpui-ui")]
+        return stage_soak::run(cli);
+        #[cfg(not(feature = "gpui-ui"))]
+        {
+            eprintln!("Stage soak requires a Studio build with gpui-ui");
+            return ExitCode::from(2);
+        }
+    }
     // Packaging probes the binary that will actually ship. Do not construct
     // the Studio, load drivers or read local preferences to answer this.
     if cli.iter().any(|arg| arg == "--edition") {
@@ -269,11 +297,6 @@ fn main() -> ExitCode {
 
     let demo_on_air = args.iter().any(|a| a == "--demo-on-air") || cap_onair.is_some();
     let demo_splash = args.iter().any(|a| a == "--demo-splash") || cap_splash.is_some();
-    // GPU initialization finishes before the first window. The timed splash
-    // is a presentation option, not a prerequisite for editing.
-    let no_splash = !args.iter().any(|a| a == "--splash")
-        || args.iter().any(|a| a == "--no-splash")
-        || cap_authoring.is_some();
     let locale = parse_lang_arg(&args);
     let window_title = parse_title_arg(&args);
 
@@ -288,13 +311,7 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "gpui-ui")]
     {
-        let startup = if demo_splash {
-            gpui_app::StartupMode::DemoSplash72
-        } else if no_splash || demo_on_air {
-            gpui_app::StartupMode::NoSplash
-        } else {
-            gpui_app::StartupMode::AnimatedSplash
-        };
+        let startup = startup_mode(cli, demo_splash, demo_on_air, cap_authoring.is_some());
         let capture_path = cap_splash.or(cap_authoring).or(cap_onair);
         let bank = TelemetryBank::seeded_demo(demo_on_air);
         if gpui_app::launch_native_studio(
@@ -310,7 +327,7 @@ fn main() -> ExitCode {
 
     #[cfg(not(feature = "gpui-ui"))]
     {
-        let _ = (demo_splash, no_splash, locale, cap_splash, cap_authoring, cap_onair);
+        let _ = (demo_splash, locale, cap_splash, cap_authoring, cap_onair);
         println!(
             "VoidCast Studio ({:?}, title={}) core ready: {} virtualized clip slots, mode={:?}, primary={} (enable `--features gpui-ui` for native GPUI+gpui-component window)",
             theme.mode,
@@ -321,4 +338,18 @@ fn main() -> ExitCode {
         );
         ExitCode::SUCCESS
     }
+}
+
+#[cfg(all(test, feature = "gpui-ui"))]
+#[test]
+fn interactive_startup_does_not_change_direct_capture_or_demo_modes() {
+    use gpui_app::StartupMode::*;
+    assert_eq!(startup_mode(&[], false, false, false), AnimatedSplash);
+    let explicit = ["--splash".into(), "--lang=en".into()];
+    assert_eq!(startup_mode(&explicit, false, false, false), AnimatedSplash);
+    let skip = ["--splash".into(), "--no-splash".into()];
+    assert_eq!(startup_mode(&skip, false, false, false), NoSplash);
+    assert_eq!(startup_mode(&explicit, false, true, false), NoSplash);
+    assert_eq!(startup_mode(&explicit, false, false, true), NoSplash);
+    assert_eq!(startup_mode(&skip, true, false, false), DemoSplash72);
 }

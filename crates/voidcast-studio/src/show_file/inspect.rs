@@ -2,6 +2,8 @@
 //! it never applies a workspace or opens a decoder. Explicit contact sheets
 //! use a private offscreen renderer without opening any control/output ports.
 mod collection;
+#[cfg(test)]
+pub(crate) mod compatibility;
 #[cfg(feature = "gpui-ui")]
 mod contact;
 #[cfg(any(feature = "gpui-ui", test))]
@@ -25,6 +27,10 @@ const MAX_FRAMES: usize = 20;
 struct Report<'a> {
     version: u16,
     show_version: u16,
+    // Legacy inventories retain their exact wire shape. A v8 inventory
+    // states the real extent even if its last pages contain no media.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deck_count: Option<usize>,
     bpm: f32,
     fx_count: usize,
     clips: Vec<Clip<'a>>,
@@ -94,6 +100,7 @@ impl<'a> Report<'a> {
         Self {
             version: 1,
             show_version: show.version(),
+            deck_count: show.show.decks.as_ref().map(Vec::len),
             bpm: show.bpm(),
             fx_count: show.fx_count(),
             clips,

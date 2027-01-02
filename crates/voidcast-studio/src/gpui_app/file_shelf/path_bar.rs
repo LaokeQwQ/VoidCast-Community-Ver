@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 // Prefer complete trailing components, then the end of one unusually long
 // folder name. Never split a grapheme or reinterpret the label as a path.
-fn compact(path: &str, budget: usize) -> String {
+pub(super) fn compact(path: &str, budget: usize) -> String {
     let mut used = 0;
     let mut tail = path.len();
     let mut component = None;
@@ -27,7 +27,7 @@ fn compact(path: &str, budget: usize) -> String {
 
 // A Windows path often has no spaces. Insert display-only breaks for the
 // hover view so even a long folder name stays inside the operator window.
-fn wrapped(path: &str, width: usize) -> String {
+pub(super) fn wrapped(path: &str, width: usize) -> String {
     let mut text = String::with_capacity(path.len());
     let mut used = 0;
     for glyph in path.graphemes(true) {
@@ -52,13 +52,11 @@ fn can_go_up(path: &Path) -> bool {
         && !bytes.starts_with(b"//")
 }
 
-// Budget actual localized names plus flat_btn padding, border and gap.
-// A second row of drive letters costs a whole file row on a laptop.
-fn shortcuts_fit<'a>(width: f32, em: f32, labels: impl Iterator<Item = &'a str>) -> bool {
-    let required = labels.fold(18., |sum, label| {
-        sum + 15. + (label.width() as f32 * em * 0.68).ceil()
-    });
-    width >= required
+// Reserve an actual path, not just its border. The lesson keeps its
+// dedicated text button and coach pin, including the single-pad guard.
+pub(super) fn inline_path(width: f32, lesson: bool) -> bool {
+    const TOOLBAR: f32 = 10. + 5. * 24. + 54. + 6. * 3.;
+    !lesson && width >= TOOLBAR + 48.
 }
 
 #[derive(Clone, Copy)]
@@ -80,7 +78,7 @@ impl PathState {
 }
 
 impl VoidCastStudioView {
-    fn place_name<'a>(&self, name: &'a str) -> &'a str {
+    pub(super) fn place_name<'a>(&self, name: &'a str) -> &'a str {
         match name {
             "Videos" | "Movies" => self.tr(crate::msg::clips::VIDEOS),
             "Desktop" => self.tr(crate::msg::clips::DESKTOP),
@@ -99,216 +97,152 @@ impl VoidCastStudioView {
         )
     }
 
-    fn unavailable_folder_button(
+    pub(super) fn shelf_tool(
         &self,
-        id: &'static str,
-        label: &'static str,
+        id: impl Into<SharedString>,
+        icon: &'static str,
+        hint: &'static str,
+        enabled: bool,
+        selected: bool,
     ) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
-        flat_btn(id, label, p.arena_well(), p.arena_dim(), p.arena_seam())
-            .cursor_default()
-            .opacity(0.58)
+        let (bg, ink) = if selected {
+            (p.arena_teal(), p.arena_active_clip_text())
+        } else {
+            (p.arena_control(), p.arena_text())
+        };
+        arena_square_btn(id, 24., bg, p.arena_seam())
+            .rounded(px(4.))
+            .when(!enabled, |b| b.cursor_default().opacity(0.48))
+            .when(enabled, |b| {
+                b.hover(move |s| {
+                    s.border_color(to_gpui_rgb(p.arena_teal_bright()))
+                        .bg(to_gpui_rgb(if selected {
+                            bg
+                        } else {
+                            p.arena_control_hover()
+                        }))
+                })
+            })
+            .when(self.command_surface.is_none(), |b| {
+                b.tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+            })
+            .child(icon_svg(icon, px(15.), ink))
     }
 
-    pub(in crate::gpui_app) fn add_folder_shortcuts(
+    pub(in crate::gpui_app) fn file_shelf_toolbar(
         &self,
-        mut bar: Div,
-        compact: bool,
         width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let p = self.theme.palette;
-        let shelf = &self.shelf;
-        bar = bar.flex_nowrap();
-        if shelf.loading() {
-            return bar.child(
-                self.unavailable_folder_button("fb-loading", self.tr(crate::msg::clips::LOADING))
-                    .opacity(1.)
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .text_size(crate::theme::ui_px(10.))
-                    .h(px(19.)),
-            );
-        }
-        if shelf.samples.is_none() && shelf.roots.is_empty() {
-            return bar;
-        }
-        if !self.context_editable() {
-            return bar.child(
-                self.unavailable_folder_button("fb-places", self.tr(crate::msg::clips::PLACES))
-                    .h(px(19.)),
-            );
-        }
-        let owner = cx.weak_entity();
-        let revision = shelf.revision;
+        let lesson = self.coach.active && self.beginner_step == guide::FILES;
+        let editable = self.context_editable();
         let project = self.workspace.arena.project_generation;
-        let labels = [
-            self.tr(crate::msg::clips::IMPORT_MEDIA),
-            self.tr(crate::msg::clips::IMPORT_FOLDER),
-        ];
-        let labels = shelf
-            .roots
-            .iter()
-            .take(7)
-            .map(|r| self.place_name(&r.label))
-            .chain(labels)
-            .chain(shelf.samples.as_ref().map(|_| self.desk_copy().file_samples_btn));
-        if compact || !shortcuts_fit(width, f32::from(crate::theme::ui_px(10.)), labels) {
-            return bar.child(
-                flat_btn(
-                    "fb-places",
-                    self.tr(crate::msg::clips::PLACES_PATH_BAR_2),
-                    p.arena_control(),
-                    p.arena_text(),
-                    p.arena_seam(),
-                )
-                .h(px(19.))
-                .text_size(crate::theme::ui_px(10.))
-                .studio_choice(cx, move |menu, _, cx| {
-                    let Some(entity) = owner.upgrade() else {
-                        return menu;
-                    };
-                    let desk = entity.read(cx);
-                    if !desk.path_menu_current(revision, project) {
-                        return menu;
-                    }
-                    let shelf = &desk.shelf;
-                    let places = shelf
-                        .samples
-                        .iter()
-                        .map(|path| (desk.desk_copy().file_samples_btn.to_owned(), path))
-                        .chain(
-                            shelf
-                                .roots
-                                .iter()
-                                .take(7)
-                                .map(|r| (desk.place_name(&r.label).to_owned(), &r.path)),
-                        );
-                    let mut menu = context_ui::panel(menu, p, desk.tr(crate::msg::clips::PLACES_PATH_BAR), "");
-                    for (label, path) in places {
-                        let target = path.clone();
-                        let weak = entity.downgrade();
-                        let current = desk.file_browser.current_dir() == path;
-                        let hint = if current {
-                            desk.tr(crate::msg::shared::CURRENT)
-                        } else {
-                            ""
-                        };
-                        menu = menu.item(
-                            context_ui::action(p, "icons/folder.svg", label, hint)
-                                .disabled(current)
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |desk, cx| {
-                                        if !current
-                                            && desk.path_menu_current(revision, project)
-                                            && (desk.shelf.samples.as_ref() == Some(&target)
-                                                || desk
-                                                    .shelf
-                                                    .roots
-                                                    .iter()
-                                                    .any(|r| r.path == target))
-                                        {
-                                            desk.open_folder(target.clone(), window, cx);
-                                        }
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-            );
-        }
-
-        if let Some(samples) = shelf.samples.clone() {
-            bar = bar.child(
-                flat_btn(
-                    "fb-root-samples",
-                    self.desk_copy().file_samples_btn,
-                    p.arena_teal(),
-                    p.arena_active_clip_text(),
-                    p.arena_seam(),
-                )
-                .h(px(19.))
-                .text_size(crate::theme::ui_px(10.))
-                .on_click(cx.listener(move |desk, _, window, cx| {
-                    if desk.path_menu_current(revision, project)
-                        && desk.shelf.samples.as_ref() == Some(&samples)
+        let import = if lesson {
+            self.file_import_button(true, cx).h(px(24.))
+        } else {
+            self.shelf_tool(
+                "fb-import-files",
+                "icons/image.svg",
+                self.tr(crate::msg::clips::IMPORT_MEDIA),
+                editable,
+                true,
+            )
+            .when(editable, |b| {
+                b.on_click(cx.listener(move |desk, _, _, cx| {
+                    if desk.import_tool_current(project)
+                        && !(desk.coach.active && desk.beginner_step == guide::FILES)
                     {
-                        desk.open_folder(samples.clone(), window, cx);
+                        desk.coach.pause();
+                        desk.prompt_import_media(false, cx);
                     }
-                })),
-            );
-        }
-        for (i, rt) in shelf.roots.iter().take(7).enumerate() {
-            let path = rt.path.clone();
-            bar = bar.child(
-                flat_btn(
-                    format!("fb-root-{i}"),
-                    self.place_name(&rt.label).to_owned(),
-                    p.arena_control(),
-                    p.arena_text(),
-                    p.arena_seam(),
-                )
-                .h(px(19.))
-                .text_size(crate::theme::ui_px(10.))
-                .on_click(cx.listener(move |desk, _, window, cx| {
-                    if desk.path_menu_current(revision, project)
-                        && desk
-                            .shelf
-                            .roots
-                            .get(i)
-                            .is_some_and(|root| root.path == path)
-                    {
-                        desk.open_folder(path.clone(), window, cx);
+                }))
+            })
+        };
+        let folder = self
+            .shelf_tool(
+                "fb-import-folder",
+                "icons/folder-plus.svg",
+                self.tr(crate::msg::clips::IMPORT_FOLDER),
+                editable,
+                false,
+            )
+            .when(editable, |b| {
+                b.on_click(cx.listener(move |desk, _, _, cx| {
+                    if desk.import_tool_current(project) {
+                        desk.prompt_import_media(true, cx);
                     }
-                })),
-            );
-        }
-        bar
+                }))
+            });
+        let inline = inline_path(width, lesson);
+        let row = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .items_center()
+            .child(import)
+            .child(folder)
+            .child(self.places_button(cx))
+            .child(if inline {
+                self.folder_nav_bar(cx).flex_1()
+            } else {
+                div().flex_1().min_w_0()
+            })
+            .child(self.shelf_view_switch(cx));
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .child(row)
+            .when(!inline, |bar| bar.child(self.folder_nav_bar(cx).w_full()))
+            .children(self.place_manager(cx))
     }
 
-    pub(in crate::gpui_app) fn folder_nav_bar(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.theme.palette;
+    fn import_tool_current(&self, project: u64) -> bool {
+        self.context_editable()
+            && self.workspace.arena.browser_tab == ArenaBrowserTab::Files
+            && self.workspace.arena.project_generation == project
+    }
+
+    fn folder_nav_bar(&self, cx: &mut Context<Self>) -> Div {
         let strings = self.desk_copy();
         let state = self.path_state();
         let revision = self.shelf.revision;
         let project = self.workspace.arena.project_generation;
         let loading = self.shelf.loading();
-        let up = if state.parents {
-            flat_btn(
+        let up = self
+            .shelf_tool(
                 "fb-up",
+                "icons/arrow-up.svg",
                 strings.file_up_btn,
-                p.arena_control(),
-                p.arena_text(),
-                p.arena_seam(),
+                state.parents,
+                false,
             )
-            .on_click(cx.listener(move |desk, _, window, cx| {
-                if desk.path_menu_current(revision, project) && desk.path_state().parents {
-                    if let Some(parent) = desk
-                        .file_browser
-                        .current_dir()
-                        .parent()
-                        .map(Path::to_path_buf)
-                    {
-                        desk.open_folder(parent, window, cx);
+            .when(state.parents, |b| {
+                b.on_click(cx.listener(move |desk, _, window, cx| {
+                    if desk.path_menu_current(revision, project) && desk.path_state().parents {
+                        if let Some(parent) = desk
+                            .file_browser
+                            .current_dir()
+                            .parent()
+                            .map(Path::to_path_buf)
+                        {
+                            desk.open_folder(parent, window, cx);
+                        }
                     }
-                }
-            }))
+                }))
+            });
+        let (icon, label) = if loading {
+            ("icons/x.svg", self.tr(crate::msg::shared::CANCEL))
         } else {
-            self.unavailable_folder_button("fb-up", strings.file_up_btn)
+            ("icons/refresh.svg", strings.file_refresh_btn)
         };
-        let label = if loading {
-            self.tr(crate::msg::shared::CANCEL)
-        } else {
-            strings.file_refresh_btn
-        };
-        let refresh = if state.enabled || loading {
-            let ink = if loading {
-                p.arena_amber()
-            } else {
-                p.arena_text()
-            };
-            flat_btn("fb-refresh", label, p.arena_control(), ink, p.arena_seam()).on_click(
-                cx.listener(move |desk, _, _, cx| {
+        let refresh = self
+            .shelf_tool("fb-refresh", icon, label, state.enabled || loading, loading)
+            .when(state.enabled || loading, |b| {
+                b.on_click(cx.listener(move |desk, _, _, cx| {
                     // A completed scan between mouse down/up must not turn
                     // Cancel into a fresh scan (or cancel a later request).
                     if desk.workspace.arena.browser_tab == ArenaBrowserTab::Files
@@ -319,19 +253,14 @@ impl VoidCastStudioView {
                     {
                         desk.refresh_folder(cx);
                     }
-                }),
-            )
-        } else {
-            self.unavailable_folder_button("fb-refresh", label)
-        };
+                }))
+            });
         h_flex()
-            .w_full()
             .min_w_0()
-            .flex_shrink_0()
             .gap(px(3.))
             .items_center()
-            .child(up.h(px(21.)))
-            .child(refresh.h(px(21.)))
+            .child(up)
+            .child(refresh)
             .child(self.folder_path_bar(state, cx))
     }
 
@@ -350,7 +279,7 @@ impl VoidCastStudioView {
             .id("fb-current-folder")
             .flex_1()
             .min_w_0()
-            .h(px(21.))
+            .h(px(24.))
             .bg(to_gpui_rgb(p.arena_well()))
             .border_1()
             .border_color(to_gpui_rgb(p.arena_seam()))
@@ -448,7 +377,7 @@ impl VoidCastStudioView {
             )
     }
 
-    fn path_menu_current(&self, revision: u64, project: u64) -> bool {
+    pub(super) fn path_menu_current(&self, revision: u64, project: u64) -> bool {
         self.context_editable()
             && self.workspace.arena.browser_tab == ArenaBrowserTab::Files
             && self.workspace.arena.project_generation == project
@@ -484,31 +413,12 @@ mod tests {
     }
 
     #[test]
-    fn expanded_shortcuts_collapse_before_they_need_a_second_row() {
-        let labels = [
-            "导入素材…",
-            "导入文件夹…",
-            "样片库",
-            "视频",
-            "工作区",
-            "桌面",
-            "素材",
-            "C:",
-            "D:",
-            "F:",
-        ];
-        assert!(!shortcuts_fit(450., 12., labels.into_iter()));
-        assert!(shortcuts_fit(800., 12., labels.into_iter()));
-        assert!(shortcuts_fit(450., 12., labels.into_iter().take(3)));
-        let en = [
-            "Import media…",
-            "Import folder…",
-            "Workspace",
-            "Videos",
-            "Desktop",
-        ];
-        assert!(shortcuts_fit(490., 10., en.into_iter()));
-        assert!(!shortcuts_fit(490., 13., en.into_iter()));
+    fn toolbar_reserves_readable_space_for_the_path_and_lesson_pin() {
+        assert!(!inline_path(245., false));
+        assert!(inline_path(258., false));
+        assert!(inline_path(286., false));
+        assert!(inline_path(320., false));
+        assert!(!inline_path(480., true));
     }
 
     #[test]

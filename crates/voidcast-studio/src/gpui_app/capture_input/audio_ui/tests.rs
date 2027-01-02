@@ -78,7 +78,10 @@ fn shelf_and_inspector_reflect_enabled_gain_in_both_languages() {
         source.auto_gain = false;
         let plain = source_details(&source, english);
         source.auto_gain = true;
-        assert_eq!(source_details(&source, english), format!("{plain} · {label}"));
+        assert_eq!(
+            source_details(&source, english),
+            format!("{plain} · {label}")
+        );
     }
 }
 
@@ -115,8 +118,34 @@ fn input_samples_show_auto_or_a_real_clock_not_a_placeholder() {
         source.sample_rate_hz = 48_000;
         assert_eq!(requested_samples(&source, None), None);
         assert_eq!(requested_samples(&source, Some(44_100)), Some(882));
+        assert!(draft_format(&source, true, Some(44_100)).contains("882 samples"));
+        assert!(!draft_format(&source, true, Some(44_100)).contains("pending"));
         assert_eq!(requested_samples(&source, Some(96_000)), Some(1920));
         source.set_buffer_samples(256);
         assert_eq!(requested_samples(&source, Some(96_000)), Some(256));
     }
+}
+
+#[test]
+fn active_stream_shows_only_the_observed_format_and_never_advertises_zero_samples() {
+    let mut source = profile("Mixer");
+    #[cfg(windows)]
+    {
+        source.backend = Backend::Microphone;
+    }
+    source.buffer_ms = 20;
+    source.sample_rate_hz = 48_000;
+    let active = source_details_at(&source, true, Some((44_100, 1024)));
+    assert!(active.contains("44100 Hz") && active.contains("1024 samples"));
+    assert!(
+        !active.contains("48 kHz")
+            && !active.contains("pending")
+            && !active.contains("882 samples")
+    );
+    let unknown = source_details_at(&source, true, Some((44_100, 0)));
+    assert!(unknown.contains("44100 Hz") && !unknown.contains("samples"));
+    assert_eq!(
+        source_details_at(&source, true, Some((0, 0))),
+        source_details(&source, true)
+    );
 }

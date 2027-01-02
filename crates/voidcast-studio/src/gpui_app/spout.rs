@@ -786,6 +786,8 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn toggle_spout_sender(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.wait_for_phones() { return; }
         if !self.can_edit_spout() {
             return;
         }

@@ -292,3 +292,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) struct PrivateRoute(platform::PrivateRoute);
+
+#[cfg(any(windows, target_os = "macos"))]
+impl PrivateRoute {
+    pub(super) fn new(device: &Device) -> Result<Self, ()> {
+        platform::PrivateRoute::new(device).map(Self)
+    }
+    pub(super) fn check(&self) -> Result<(), ()> {
+        self.0.check()
+    }
+}

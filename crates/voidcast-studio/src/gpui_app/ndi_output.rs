@@ -11,7 +11,14 @@ use std::thread;
 
 mod flow;
 
-type Latest = Arc<Mutex<Option<Arc<RenderImage>>>>;
+struct Pending {
+    image: Arc<RenderImage>,
+    // None is an intentional heartbeat. Tag at offer, not completion:
+    // the receiver may return in the middle of a UHD pipe write.
+    rate_epoch: Option<u64>,
+}
+
+type Latest = Arc<Mutex<Option<Pending>>>;
 
 const LEGACY_SIZE: [u32; 2] = crate::workspace::PROGRAM_SIZES[0];
 
@@ -20,6 +27,21 @@ const LEGACY_SIZE: [u32; 2] = crate::workspace::PROGRAM_SIZES[0];
 fn frame_bytes(size: [u32; 2]) -> Option<usize> {
     crate::workspace::valid_ndi_size(size)
         .then(|| (size[0] * size[1] * 4) as usize)
+}
+
+// Keep a single 4K write from monopolizing the Windows child pipe while
+// the helper is encoding. The protocol still carries exactly one BGRA frame:
+// no extra header, no copies and no switching to a newer frame mid-write.
+// The watchdog and rate meter surround the entire operation, not each chunk.
+fn write_program_frame(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if bytes.len() >= 16 * 1024 * 1024 {
+        for part in bytes.chunks(4 * 1024 * 1024) {
+            out.write_all(part)?;
+        }
+        return Ok(());
+    }
+    out.write_all(bytes)
 }
 
 fn confirmed_size(line: &str, size: [u32; 2]) -> bool {
@@ -193,10 +215,12 @@ impl Sender {
             if tx.send(Ok(())).is_err() {
                 return;
             }
+            let mut rate = state.rate.writer();
             while wait.recv().is_ok() {
-                let Some(frame) = latest.lock().ok().and_then(|mut pending| pending.take()) else {
+                let Some(pending) = latest.lock().ok().and_then(|mut slot| slot.take()) else {
                     continue;
                 };
+                let Pending { image: frame, rate_epoch } = pending;
                 if state.stopped.load(Ordering::Acquire) {
                     break;
                 }
@@ -209,7 +233,7 @@ impl Sender {
                 if let Ok(mut writing) = state.writing.lock() {
                     *writing = Some(Instant::now());
                 }
-                let result = stdin.write_all(bytes);
+                let result = write_program_frame(&mut stdin, bytes);
                 if let Ok(mut writing) = state.writing.lock() {
                     *writing = None;
                 }
@@ -218,7 +242,7 @@ impl Sender {
                     break;
                 }
                 state.first_write.store(true, Ordering::Release);
-                state.rate.frame();
+                rate.frame(rate_epoch);
             }
         };
         thread::Builder::new()
@@ -304,7 +328,7 @@ impl Sender {
     }
 
     pub(super) fn fps(&self) -> Option<f32> {
-        self.state.rate.fps()
+        self.state.rate.fps(self.pace.rate_epoch)
     }
 
     pub(super) fn push(&mut self, frame: &Arc<RenderImage>) {
@@ -325,7 +349,10 @@ impl Sender {
             }
             return;
         };
-        let retired = next.replace(frame.clone());
+        let retired = next.replace(Pending {
+            image: frame.clone(),
+            rate_epoch: (!standby).then_some(self.pace.rate_epoch),
+        });
         drop(next);
         self.pace.record(now, standby, retired.is_some());
         if let Some(wake) = &self.wake {
@@ -373,6 +400,48 @@ impl Drop for Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_pipe_preserves_order_on_short_writes_and_stops_on_a_torn_frame() {
+        const MIB: usize = 1024 * 1024;
+        struct Sink<'a> {
+            data: &'a [u8],
+            pos: usize,
+            stop: usize,
+            errors: usize,
+        }
+        impl Write for Sink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                #[cfg(windows)]
+                assert!(bytes.len() <= 4 * MIB);
+                if self.pos == self.stop {
+                    self.errors += 1;
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = bytes.len().min(513_931).min(self.stop - self.pos);
+                assert_eq!(&bytes[..n], &self.data[self.pos..][..n]);
+                self.pos += n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut data = vec![0u8; 17 * MIB + 32];
+        for (index, block) in data.chunks_mut(4096).enumerate() {
+            block[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        }
+        let mut out = Sink { data: &data, pos: 0, stop: data.len(), errors: 0 };
+        write_program_frame(&mut out, &data).unwrap();
+        assert_eq!((out.pos, out.errors), (data.len(), 0));
+        out.stop = 5 * MIB + 64;
+        out.pos = 0;
+        let err = write_program_frame(&mut out, &data).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!((out.pos, out.errors), (out.stop, 1));
+    }
 
     #[test]
     fn program_pipe_negotiates_only_the_approved_sizes() {
@@ -590,7 +659,8 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(()));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let delivered = frames.lock().unwrap().take().unwrap();
-        assert!(Arc::ptr_eq(&last, &delivered));
+        assert!(Arc::ptr_eq(&last, &delivered.image));
+        assert_eq!(delivered.rate_epoch, Some(sender.pace.rate_epoch));
 
         sender.emergency_cut();
         sender.push(&last);
@@ -640,10 +710,13 @@ mod tests {
         sender.state.connections.observe(Some(0), t);
         let at = t + Duration::from_millis(750);
         sender.state.connections.observe(Some(0), at);
+        let previous = sender.pace.rate_epoch;
         sender.push_at(&first, at);
         assert_eq!(rx.try_recv(), Ok(()));
         let pending = sender.frames.lock().unwrap().take().unwrap();
-        assert!(Arc::ptr_eq(&pending, &first));
+        assert!(Arc::ptr_eq(&pending.image, &first));
+        assert_eq!(pending.rate_epoch, None);
+        assert_ne!(sender.pace.rate_epoch, previous);
         assert!(!sender.submitted());
         assert!(!sender.between_heartbeats(at));
         sender.state.first_write.store(true, Ordering::Release);
@@ -660,10 +733,9 @@ mod tests {
         sender.push_at(&newest, next);
         assert_eq!(sender.status_at(next).connections, Some(1));
         assert_eq!(rx.try_recv(), Ok(()));
-        assert!(Arc::ptr_eq(
-            &sender.frames.lock().unwrap().take().unwrap(),
-            &newest
-        ));
+        let resumed = sender.frames.lock().unwrap().take().unwrap();
+        assert!(Arc::ptr_eq(&resumed.image, &newest));
+        assert_eq!(resumed.rate_epoch, Some(sender.pace.rate_epoch));
         *sender.state.writing.lock().unwrap() = Some(next);
         let delayed = next + Duration::from_millis(300);
         assert_eq!(sender.status_at(delayed).traffic, Traffic::WaitingForWrite);

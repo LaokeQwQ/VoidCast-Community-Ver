@@ -21,6 +21,10 @@ use std::{
 };
 use voidcast_native::{audio_analysis::AudioAnalyzer, media::ffmpeg_command};
 
+#[path = "../../song_analysis/stream.rs"]
+mod song_stream;
+pub(crate) use song_stream::stream_song;
+
 const RATE: usize = 16_000;
 const SECONDS: usize = 12;
 const MAX_BYTES: usize = RATE * SECONDS * 2;
@@ -48,7 +52,7 @@ fn valid_pcm(bytes: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Analysis {
+pub(in crate::gpui_app) enum Analysis {
     Tempo(u16, Option<MoodTag>),
     Silent,
     Uncertain,
@@ -59,7 +63,7 @@ pub(super) enum Analysis {
 }
 
 impl Analysis {
-    pub(super) fn bpm(self) -> Option<f32> {
+    pub(in crate::gpui_app) fn bpm(self) -> Option<f32> {
         match self {
             Self::Tempo(v, _) => Some(f32::from(v)),
             _ => None,
@@ -71,6 +75,16 @@ impl Analysis {
 // hats and quiet tails are not additional tempo votes. A conflicting pair
 // of clocks leaves the clip unlabelled rather than inventing an average.
 fn classify(bytes: &[u8], cancel: &AtomicBool) -> Option<Analysis> {
+    classify_with_pulses(bytes, cancel, |_| {})
+}
+
+/// Share the same accepted pulse positions with the file waveform. A pulse
+/// is evidence for one tempo vote, not a guarantee of a stable overall BPM.
+pub(in crate::gpui_app) fn classify_with_pulses(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    mut pulse: impl FnMut(u64),
+) -> Option<Analysis> {
     if !valid_pcm(bytes) {
         return Some(Analysis::Unreadable);
     }
@@ -101,6 +115,7 @@ fn classify(bytes: &[u8], cancel: &AtomicBool) -> Option<Analysis> {
             {
                 votes.push(bpm);
                 last_pulse = frame_at;
+                pulse(frame_at);
             }
         }
     }
@@ -112,7 +127,10 @@ fn classify(bytes: &[u8], cancel: &AtomicBool) -> Option<Analysis> {
     }
     votes.sort_unstable_by(f32::total_cmp);
     let bpm = votes[votes.len() / 2];
-    let agreeing = votes.iter().filter(|&&v| (v - bpm).abs() < bpm * 0.025).count();
+    let agreeing = votes
+        .iter()
+        .filter(|&&v| (v - bpm).abs() < bpm * 0.025)
+        .count();
     if agreeing * 5 < votes.len() * 4 {
         return Some(Analysis::Uncertain);
     }
@@ -184,7 +202,16 @@ fn local_file(path: &Path, cancel: &AtomicBool, purpose: Purpose) -> Option<File
     }
 }
 
-fn command(_path: &Path, _file: &File, purpose: Purpose) -> Option<Command> {
+fn command(path: &Path, file: &File, purpose: Purpose) -> Option<Command> {
+    command_with_limit(path, file, purpose, SECONDS)
+}
+
+fn command_with_limit(
+    _path: &Path,
+    _file: &File,
+    purpose: Purpose,
+    seconds: usize,
+) -> Option<Command> {
     #[cfg(windows)]
     let (path, input) = {
         let raw = _path.to_str()?;
@@ -198,6 +225,10 @@ fn command(_path: &Path, _file: &File, purpose: Purpose) -> Option<Command> {
     #[cfg(target_os = "macos")]
     let (path, input) = (Path::new("/dev/fd/0"), Stdio::from(_file.try_clone().ok()?));
     let mut cmd = ffmpeg_command();
+    if seconds > SECONDS {
+        // A partial decode is not a complete song.
+        cmd.arg("-xerror");
+    }
     cmd.args([
         "-nostdin",
         "-hide_banner",
@@ -240,7 +271,7 @@ fn command(_path: &Path, _file: &File, purpose: Purpose) -> Option<Command> {
             "-sn",
             "-dn",
             "-t",
-            &SECONDS.to_string(),
+            &seconds.to_string(),
             "-ac",
             "1",
             "-ar",

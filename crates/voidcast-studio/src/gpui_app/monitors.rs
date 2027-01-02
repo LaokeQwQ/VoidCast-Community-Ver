@@ -10,7 +10,7 @@ mod focus;
 mod hover;
 mod status;
 pub(super) use focus::MonitorFocus;
-pub(super) use hover::HoverPreview;
+pub(super) use hover::{HoverPreview, Sample};
 mod launch;
 pub(super) use launch::Launch;
 mod menu;

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(any(feature = "gpui-ui", test))]
 mod activity;
 mod link;
+pub(crate) mod artnet;
 #[cfg(any(feature = "gpui-ui", test))]
 pub(crate) use activity::ReceiveState;
 
@@ -160,7 +161,11 @@ pub enum NetSyncCommand {
     SetLayerOpacity { layer: usize, value: f32 },
     TriggerClip { layer: usize, col: usize, active: bool },
     TriggerColumn(usize),
-    ArtNetDmx { universe: u16, channels: usize },
+    SetFxOpacity { slot: usize, value: f32 },
+    SetFxParameter { slot: usize, value: f32 },
+    SetClipSpeed(f32),
+    ArtNetDmx { universe: u16, channels: usize, sample: Arc<ArtNetSample> },
+    ArtSync { source: IpAddr, received: Instant },
 }
 
 /// A received transport beat, never a predicted phase or a tempo-only update.
@@ -186,6 +191,8 @@ pub struct LiveNetSyncSnapshot {
     pub osc_packets: u64,
     pub osc_dropped: u64,
     pub artnet_packets: u64,
+    pub art_poll_replies: u64,
+    dmx_events: u64,
     pub ports: BoundPortsStatus,
     pub decks: [LiveDjDeck; 4],
     pub master_bpm: f32,
@@ -198,6 +205,10 @@ pub struct LiveNetSyncSnapshot {
     pub artnet_universe: u16,
     pub artnet_channels_len: usize,
     pub artnet_dmx: [u8; 512],
+    #[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
+    pub(crate) art_timecode: Option<(IpAddr, crate::timecode::Sample)>,
+    dmx_listener: u64,
+    dmx_overrun: bool,
     pub commands: Vec<NetSyncCommand>,
     group_sizes: Vec<u16>,
     // A snapshot may outlive its listener; never keep an old route alive.
@@ -210,6 +221,7 @@ const MAX_QUEUED: usize = 1024;
 const MAX_BUNDLE: usize = 128;
 
 impl LiveNetSyncSnapshot {
+
     /// An inert practice snapshot. Even binding loopback or an ephemeral port
     /// would create a listener; build the value without constructing a hub.
     #[cfg(any(feature = "gpui-ui", test))]
@@ -222,6 +234,8 @@ impl LiveNetSyncSnapshot {
             osc_packets: 0,
             osc_dropped: 0,
             artnet_packets: 0,
+            dmx_events: 0,
+            art_timecode: None,
             ports: BoundPortsStatus {
                 prolink_50000: offline(),
                 prolink_50001: offline(),
@@ -238,6 +252,9 @@ impl LiveNetSyncSnapshot {
             artnet_universe: 0,
             artnet_channels_len: 0,
             artnet_dmx: [0; 512],
+            dmx_listener: 0,
+            art_poll_replies: 0,
+            dmx_overrun: false,
             commands: Vec::new(),
             group_sizes: Vec::new(),
             tempo_sink: Weak::new(),
@@ -245,7 +262,7 @@ impl LiveNetSyncSnapshot {
     }
 
     /// Consume a blocked tick without replaying it when control is restored.
-    /// Art-Net groups carry telemetry, not OSC actions; keep their snapshot data.
+    /// Art-Net groups are not OSC actions; keep the latest telemetry but drop the cue samples.
     pub fn discard_controls(&mut self) -> usize {
         let mut discarded = 0;
         let mut pending = self.commands.as_slice();
@@ -253,7 +270,7 @@ impl LiveNetSyncSnapshot {
             let Some((group, rest)) = pending.split_at_checked(usize::from(n)) else {
                 break;
             };
-            if !matches!(group, [] | [NetSyncCommand::ArtNetDmx { .. }]) {
+            if !matches!(group, [] | [NetSyncCommand::ArtNetDmx { .. } | NetSyncCommand::ArtSync { .. }]) {
                 discarded += 1;
             }
             pending = rest;
@@ -296,7 +313,74 @@ impl LiveNetSyncSnapshot {
         signals: crate::workspace::PictureSignals,
         failed: impl Fn((u16, u16)) -> bool,
     ) -> usize {
+        self.dispatch(ws, outputs_active, signals, failed, None).0
+    }
+
+    /// The same modal gate protects OSC, MIDI and ArtDmx. Keep DMX meters
+    /// fresh while blocked without letting a launch or a Learn survive it.
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn observe_blocked_dmx(&self, router: &mut crate::dmx::DmxRouter, project: u64) {
+        let now = Instant::now();
+        if !self.dmx_available() {
+            router.disconnect();
+            return;
+        }
+        router.begin_batch(project, self.dmx_listener, false, now);
+        if !router.claim_batch(self.dmx_events) { return; }
+        let mut muted = Vec::new();
+        for command in &self.commands {
+            router.wire_command(command, now, &mut muted);
+            muted.clear();
+        }
+        router.rebase(now);
+    }
+
+    fn dmx_available(&self) -> bool {
+        self.ports.artnet_6454.is_listening() && self.tempo_sink.strong_count() > 0
+    }
+
+    /// Reject counts are separate: the shared controller tally is OSC only.
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn apply_controls_with_dmx(
+        &self,
+        ws: &mut crate::workspace::StudioWorkspace,
+        outputs_active: bool,
+        signals: crate::workspace::PictureSignals,
+        failed: impl Fn((u16, u16)) -> bool,
+        router: &mut crate::dmx::DmxRouter,
+    ) -> (usize, usize) {
+        self.dispatch(ws, outputs_active, signals, failed, Some(router))
+    }
+
+    fn dispatch(
+        &self,
+        ws: &mut crate::workspace::StudioWorkspace,
+        outputs_active: bool,
+        signals: crate::workspace::PictureSignals,
+        failed: impl Fn((u16, u16)) -> bool,
+        mut dmx: Option<&mut crate::dmx::DmxRouter>,
+    ) -> (usize, usize) {
         use crate::workspace::{stage_layer, StudioMode};
+        let now = Instant::now();
+        let mut dmx_rejected = 0;
+        let mut budget = MAX_QUEUED;
+        let mut mapped = Vec::new();
+        if let Some(router) = dmx.as_deref_mut() {
+            if !self.dmx_available() {
+                router.disconnect();
+                dmx = None;
+            } else {
+                router.begin_batch(ws.arena.project_generation, self.dmx_listener, true, now);
+                if !router.claim_batch(self.dmx_events) {
+                    dmx = None;
+                } else if self.dmx_overrun {
+                    // Never infer an edge across a dropped packet.
+                    dmx_rejected = 1;
+                    router.rebase(now);
+                    dmx = None;
+                }
+            }
+        }
         // Parsing knows the protocol limit. Only the receiving show knows
         // which pages are available when this packet reaches the desk.
         let columns = usize::from(ws.stage_columns());
@@ -311,6 +395,25 @@ impl LiveNetSyncSnapshot {
                 break;
             };
             pending = rest;
+            // Expand just this datagram. Do not coalesce to the last universe
+            // or reorder an interleaved OSC command around a console hit.
+            let from_dmx = matches!(group, [ArtNetDmx { .. } | ArtSync { .. }]);
+            let group = if from_dmx {
+                let Some(router) = dmx.as_deref_mut() else { continue; };
+                mapped.clear();
+                router.wire_command(&group[0], now, &mut mapped);
+                if mapped.is_empty() { continue; }
+                if mapped.len() > budget {
+                    dmx_rejected += 1;
+                    router.rebase(now);
+                    dmx = None;
+                    continue;
+                }
+                budget -= mapped.len();
+                mapped.as_slice()
+            } else {
+                group
+            };
             // One datagram has one visible result. A later launch or fader can
             // restore the picture. Faders, FX and note-off alone remain free.
             let mut route = (live && group.iter().any(|cmd| match *cmd {
@@ -320,6 +423,10 @@ impl LiveNetSyncSnapshot {
                 _ => false,
             })).then(|| signals.route(ws));
             let initial = route;
+            // A speed change in the same packet belongs to its direct clip hit
+            // regardless of channel order. Column GO does not change selection.
+            let mut speed_target = ws.arena.selected_clip;
+            let mut speed = None;
             if !group.iter().all(|cmd| match *cmd {
                 TriggerClip { layer, col, active: true } => {
                     let valid = col < columns && stage_layer(layer)
@@ -328,6 +435,7 @@ impl LiveNetSyncSnapshot {
                                 && !ws.failed_launch(model, col as u16, &failed)
                         });
                     if valid {
+                        speed_target = stage_layer(layer).map(|l| (l, col as u16));
                         if let Some(r) = &mut route { r.columns[layer] = Some(col as u16); }
                     }
                     valid
@@ -359,9 +467,27 @@ impl LiveNetSyncSnapshot {
                     v.is_finite()
                 }
                 SetTempoBpm(v) => v.is_finite(),
+                // Desk locks also protect these inspector-only parameters.
+                // Do not change a hidden Program rack during a preview.
+                SetFxOpacity { slot, value } | SetFxParameter { slot, value } => {
+                    ws.mode == StudioMode::Authoring && !ws.arena.show_midi_map
+                        && ws.arena.audition.draft.is_none()
+                        && (0.0..=1.0).contains(&value)
+                        && ws.arena.effects_stack.get(slot)
+                            .is_some_and(|fx| (fx.kind_id as usize) < crate::fx::CONTROLS.len())
+                }
+                SetClipSpeed(value) => {
+                    speed = Some(value);
+                    ws.mode == StudioMode::Authoring && !ws.arena.show_midi_map
+                        && (0.1..=4.0).contains(&value)
+                }
                 _ => true,
-            }) || initial.zip(route).is_some_and(|(a, b)| a.loses_picture(ws, &b)) {
-                rejected += 1;
+            }) || initial.zip(route).is_some_and(|(a, b)| a.loses_picture(ws, &b))
+                || (speed.is_some() && !speed_target.is_some_and(|(l, c)| {
+                    ws.can_trigger_remote_clip(l, c) && ws.picture_pad(l, c) && !failed((l, c))
+                }))
+            {
+                if from_dmx { dmx_rejected += 1; } else { rejected += 1; }
                 continue;
             }
             for cmd in group {
@@ -380,8 +506,16 @@ impl LiveNetSyncSnapshot {
                         }
                     }
                     TriggerColumn(c) => { let _ = ws.commit_preflighted_column(c as u16); }
+                    SetFxOpacity { slot, value } => ws.arena.effects_stack[slot].opacity = value,
+                    SetFxParameter { slot, value } => {
+                        let fx = &mut ws.arena.effects_stack[slot];
+                        fx.param_value = crate::fx::CONTROLS[fx.kind_id as usize].value(value);
+                    }
                     _ => {}
                 }
+            }
+            if let Some(value) = speed.filter(|_| speed_target == ws.arena.selected_clip) {
+                ws.arena.clip_speed = value;
             }
         }
         // All commands in a UI tick share a commit point. Only the last accepted
@@ -406,7 +540,7 @@ impl LiveNetSyncSnapshot {
         if let Some(bpm) = master.filter(|_| locked).or(accepted_tempo) {
             ws.arena.bpm = bpm.clamp(40., 240.);
         }
-        rejected
+        (rejected, dmx_rejected)
     }
 }
 
@@ -550,6 +684,8 @@ struct HubState {
     osc_packets: u64,
     osc_dropped: u64,
     artnet_packets: u64,
+    discovery: artnet::Discovery,
+    dmx_events: u64,
     ports: BoundPortsStatus,
     decks: [LiveDjDeck; 4],
     master_bpm: f32,
@@ -570,6 +706,9 @@ struct HubState {
     artnet_universe: u16,
     artnet_channels_len: usize,
     artnet_dmx: [u8; 512],
+    art_timecode: crate::timecode::ArtInput,
+    dmx_listener: u64,
+    dmx_overrun: bool,
     commands: Vec<NetSyncCommand>,
     group_sizes: Vec<u16>,
 }
@@ -587,6 +726,8 @@ impl HubState {
             osc_packets: 0,
             osc_dropped: 0,
             artnet_packets: 0,
+            dmx_events: 0,
+            art_timecode: Default::default(),
             ports,
             decks: [
                 LiveDjDeck::empty(1),
@@ -609,6 +750,12 @@ impl HubState {
             artnet_universe: 0,
             artnet_channels_len: 0,
             artnet_dmx: [0; 512],
+            discovery: Default::default(),
+            dmx_listener: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
+            dmx_overrun: false,
             commands: Vec::new(),
             group_sizes: Vec::new(),
         }
@@ -973,11 +1120,19 @@ impl HubState {
         }
     }
 
+    #[cfg(test)]
     fn apply_artnet(&mut self, frame: ArtNetDmxFrame) {
-        if !(1..=512).contains(&frame.channels_len) {
+        self.apply_artnet_from(frame, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    fn apply_artnet_from(&mut self, frame: ArtNetDmxFrame, source: IpAddr) {
+        if !(2..=512).contains(&frame.channels_len) || !frame.channels_len.is_multiple_of(2)
+            || frame.universe > 0x7fff
+        {
             return;
         }
         self.artnet_packets = self.artnet_packets.saturating_add(1);
+        self.dmx_events = self.dmx_events.saturating_add(1);
         #[cfg(any(feature = "gpui-ui", test))]
         self.traffic.dmx.mark(self.artnet_packets);
         self.artnet_universe = frame.universe;
@@ -985,11 +1140,15 @@ impl HubState {
         let copy_len = frame.channels_len;
         self.artnet_dmx[..copy_len].copy_from_slice(&frame.dmx[..copy_len]);
         self.artnet_dmx[copy_len..].fill(0);
-        if self.commands.len() >= MAX_QUEUED { return; }
+        if self.commands.len() >= MAX_QUEUED {
+            self.dmx_overrun = true;
+            return;
+        }
         self.group_sizes.push(1);
         self.commands.push(NetSyncCommand::ArtNetDmx {
             universe: frame.universe,
             channels: frame.channels_len,
+            sample: Arc::new(ArtNetSample { received: Instant::now(), source, frame }),
         });
     }
 
@@ -1185,13 +1344,31 @@ impl RealNetSyncHub {
                     }
 
                     if let Some(sock) = &sock_6454 {
-                        got_any |= drain_socket(sock, &mut buf, |pkt, _src| {
-                            if let Some(frame) = parse_artnet_packet(pkt) {
+                        got_any |= drain_socket(sock, &mut buf, |pkt, src| {
+                            if pkt.starts_with(b"Art-Net\0\0\x97") {
+                                let now = Instant::now();
                                 if let Ok(mut guard) = state_bg.lock() {
-                                    guard.apply_artnet(frame);
+                                    guard.art_timecode.receive(pkt, src.ip(), now);
+                                }
+                            } else if pkt.starts_with(b"Art-Net\0\0\x52") {
+                                if let Ok(mut guard) = state_bg.lock() {
+                                    guard.apply_sync(pkt, src.ip());
+                                }
+                            } else if pkt.starts_with(b"Art-Net\0\0\x20") {
+                                if let Ok(mut guard) = state_bg.lock() {
+                                    guard.discovery.poll(pkt, src, Instant::now());
+                                }
+                            } else if let Some(frame) = parse_artnet_packet(pkt) {
+                                if let Ok(mut guard) = state_bg.lock() {
+                                    guard.apply_artnet_from(frame, src.ip());
                                 }
                             }
                         });
+                        if running_bg.load(Ordering::Relaxed) {
+                            if let Ok(mut guard) = state_bg.lock() {
+                                guard.discovery.reply_due(sock, Instant::now());
+                            }
+                        }
                     }
 
                     if !got_any {
@@ -1252,6 +1429,8 @@ impl RealNetSyncHub {
             osc_packets: guard.osc_packets,
             osc_dropped: guard.osc_dropped,
             artnet_packets: guard.artnet_packets,
+            art_poll_replies: guard.discovery.sent,
+            dmx_events: guard.dmx_events,
             ports: guard.ports.clone(),
             decks: guard.decks.clone(),
             master_bpm: guard.master_bpm,
@@ -1263,6 +1442,9 @@ impl RealNetSyncHub {
             artnet_universe: guard.artnet_universe,
             artnet_channels_len: guard.artnet_channels_len,
             artnet_dmx: guard.artnet_dmx,
+            art_timecode: guard.art_timecode.snapshot(),
+            dmx_listener: guard.dmx_listener,
+            dmx_overrun: take_commands && std::mem::take(&mut guard.dmx_overrun),
             commands,
             group_sizes,
             tempo_sink: Arc::downgrade(&self.state),
@@ -1968,20 +2150,38 @@ pub struct ArtNetDmxFrame {
     pub dmx: [u8; 512],
 }
 
+/// Kept once per datagram, not once per polling tick. A press and release
+/// can both arrive between renders, interleaved with other universes or OSC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtNetSample {
+    pub received: Instant,
+    pub source: IpAddr,
+    pub frame: ArtNetDmxFrame,
+}
+
+impl ArtNetSample {
+    pub(crate) fn channels(&self) -> &[u8] {
+        &self.frame.dmx[..self.frame.channels_len.min(512)]
+    }
+}
+
 /// Parses an Art-Net OpOutput (`0x5000`) UDP packet into universe + 512 DMX channels.
 pub fn parse_artnet_packet(data: &[u8]) -> Option<ArtNetDmxFrame> {
     if data.len() < 18 || data.get(0..8)? != ARTNET_MAGIC {
         return None;
     }
     let opcode = u16::from_le_bytes(data.get(8..10)?.try_into().ok()?);
-    if opcode != 0x5000 {
+    let protocol = u16::from_be_bytes(data.get(10..12)?.try_into().ok()?);
+    if opcode != 0x5000 || protocol < 14 {
         return None;
     }
     let sequence = *data.get(12)?;
     let physical = *data.get(13)?;
     let universe = u16::from_le_bytes(data.get(14..16)?.try_into().ok()?);
     let length = usize::from(u16::from_be_bytes(data.get(16..18)?.try_into().ok()?));
-    if !(1..=512).contains(&length) {
+    if universe > 0x7fff || !(2..=512).contains(&length) || length % 2 != 0
+        || data.len() != 18 + length
+    {
         return None;
     }
     let mut dmx = [0u8; 512];
@@ -1997,7 +2197,8 @@ pub fn parse_artnet_packet(data: &[u8]) -> Option<ArtNetDmxFrame> {
 }
 
 pub fn build_artnet_dmx_packet(sequence: u8, universe: u16, dmx: &[u8]) -> Vec<u8> {
-    let len = dmx.len().min(512);
+    let used = dmx.len().min(512);
+    let len = used.next_multiple_of(2);
     let mut buf = Vec::with_capacity(18 + len);
     buf.extend_from_slice(ARTNET_MAGIC);
     buf.extend_from_slice(&0x5000u16.to_le_bytes()); // OpOutput
@@ -2006,7 +2207,8 @@ pub fn build_artnet_dmx_packet(sequence: u8, universe: u16, dmx: &[u8]) -> Vec<u
     buf.push(0); // Physical
     buf.extend_from_slice(&universe.to_le_bytes());
     buf.extend_from_slice(&(len as u16).to_be_bytes());
-    buf.extend_from_slice(&dmx[..len]);
+    buf.extend_from_slice(&dmx[..used]);
+    buf.resize(18 + len, 0);
     buf
 }
 
@@ -2110,8 +2312,9 @@ mod tests {
                 snapshot.osc_packets,
                 snapshot.osc_dropped,
                 snapshot.artnet_packets,
+                snapshot.art_poll_replies,
             ],
-            [0; 5]
+            [0; 6]
         );
         assert_eq!((snapshot.master_bpm, snapshot.beat_phase), (0., 0.));
         assert_eq!((snapshot.artnet_universe, snapshot.artnet_channels_len), (0, 0));
@@ -2153,6 +2356,7 @@ mod tests {
     }
 
     mod activity;
+    mod dmx;
     mod stage;
 
     #[test]

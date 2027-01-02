@@ -241,6 +241,7 @@ fn many_lyrics_fall_back_to_compact_encoding_without_exceeding_the_project_limit
             .unwrap();
     }
     assert!(lyric_fits(&ws, &LyricVisual::new(doc.clone())));
+    check_project_budget(&ws).unwrap();
     let show = Show::capture(&ws, dir.path()).unwrap();
     assert!(serde_json::to_vec_pretty(&show).unwrap().len() as u64 > MAX_BYTES);
     let saved = save(&ws, &path, None).unwrap();
@@ -251,6 +252,7 @@ fn many_lyrics_fall_back_to_compact_encoding_without_exceeding_the_project_limit
             .unwrap();
     }
     assert!(!lyric_fits(&ws, &LyricVisual::new(doc)));
+    assert_eq!(check_project_budget(&ws).unwrap_err(), SHOW_TOO_LARGE);
     let too_large = Show::capture(&ws, dir.path()).unwrap();
     assert!(serde_json::to_vec(&too_large).unwrap().len() as u64 > MAX_BYTES);
     assert!(save(&ws, &path, Some(&saved))

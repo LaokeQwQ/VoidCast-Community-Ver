@@ -120,17 +120,43 @@ fn deck_tabs_fit_six_pages_without_resizing_on_selection() {
         for count in 2..=MAX_DECKS {
             for new in [true, false] {
                 let w = tab_width(viewport, count, new);
-                assert!(w >= 30.);
+                assert!(w - TAB_INSETS >= 12.);
                 let used = (w + 2.) * count as f32 - 2. + if new { 23. } else { 0. };
                 assert!(used <= if viewport <= 1120. { 216. } else { 440. });
                 if w < 50. {
                     assert_eq!(
-                        short_title("A very long imported name", count - 1, w),
+                        short_title("A very long imported name", "Deck", count - 1, w),
                         count.to_string()
                     );
                 }
             }
         }
     }
-    assert_eq!(short_title("Deck 1 · Main", 0, 91.), "Main");
+    assert_eq!(short_title("Deck 1 · Main", "Deck 1", 0, 91.), "Main");
+    assert_eq!(
+        short_title("素材页 1 · 主舞台", "素材页 1", 0, 91.),
+        "主舞台"
+    );
+    assert_eq!(short_title("素材页 6", "素材页 6", 5, 60.), "6");
+    assert_eq!(short_title("素材页 6", "素材页 6", 5, 92.), "素材页 6");
+    assert_eq!(short_title("主舞台备用", "素材页 1", 0, 50.), "主…");
+}
+
+#[test]
+fn deck_tints_follow_the_swatch_and_keep_selection_stronger_than_hover() {
+    let dark = StudioTheme::dark_studio();
+    let light = StudioTheme::warm_light();
+    for theme in [dark, light] {
+        let fallback = theme.palette.arena_teal_bright();
+        assert_eq!(tab_tint(None, theme), fallback);
+        assert_eq!(tab_tint(Some(u8::MAX), theme), fallback);
+    }
+    for (index, &rgb) in TRACK_COLOR_PALETTE.iter().enumerate() {
+        let swatch = Some(index as u8);
+        assert_eq!(tab_tint(swatch, dark), Color::hex(rgb));
+        assert!(tab_tint(swatch, light).contrast_ratio(light.palette.arena_menu_bar()) >= 3.);
+    }
+    assert!(tab_fill(false, false) < tab_fill(false, true));
+    assert!(tab_fill(false, true) < tab_fill(true, false));
+    assert!(tab_fill(true, false) < tab_fill(true, true));
 }

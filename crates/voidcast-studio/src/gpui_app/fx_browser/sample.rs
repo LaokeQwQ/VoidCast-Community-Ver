@@ -1,19 +1,28 @@
-//! FX swatches have no reference to a workspace, clock, device or live renderer.
-//! One static comparison per effect. Hover never starts an animation or a trial.
+//! A single short, native FX ramp for the hovered card only.
+//! Only synthetic artwork enters the bounded CPU storyboard cache.
 use super::*;
-use crate::fx::{sample_caption, sample_value};
+use crate::fx::{ids, sample_caption, sample_value};
 use crate::gpu_preview::{bgra_bytes_to_render_image, bgra_frame_to_render_image};
 use std::sync::OnceLock;
 use voidcast_native::renderer::{render_storyboard, BlendModeGpu, StageCompositeParams};
 
-// Budget both BGRA plates per FX. Keep the 20:9 composition when adding
-// effects, without evicting and repainting atlas entries during a show.
+// Count both static plates and every intermediate image, including all
+// four motion cards. Stable image IDs prevent atlas churn on repeat visits.
+const MOTION: [u8; 4] = [
+    ids::BEAT_REFRACTION,
+    ids::ORBIT_TWIST,
+    ids::FRAME_ZOOM,
+    ids::LENS,
+];
+const RAMP: [f32; 4] = [0.105, 0.23, 0.40, 0.65];
+const FRAME: Duration = Duration::from_millis(120);
+const EXTRAS: u32 = (MOTION.len() * RAMP.len()) as u32;
 const CACHE_BYTES: u32 = 5 * 1024 * 1024 / 2;
 const MAX_SCALE: u32 = 8;
 const ART_WIDTH: u32 = 20 * MAX_SCALE;
 const fn sample_size(count: u32) -> [u32; 2] {
     let mut scale = MAX_SCALE;
-    while scale > 1 && count * 2 * 4 * (20 * scale) * (9 * scale) > CACHE_BYTES {
+    while scale > 1 && (count * 2 + EXTRAS) * 4 * (20 * scale) * (9 * scale) > CACHE_BYTES {
         scale -= 1;
     }
     [20 * scale, 9 * scale]
@@ -68,8 +77,111 @@ fn original(mut plate: Vec<u8>) -> Vec<u8> {
     plate
 }
 
-// A small, asymmetric dusk landscape supplies both bright edges and smooth
-// tonal transitions. Always use exactly the same plate before and after.
+// Strong asymmetric features around the centre help explain local UV
+// displacement. The thumbnail is a test subject, not an imitation of an FX.
+#[derive(Clone, Copy)]
+enum Subject {
+    Ribbon,
+    Arcade,
+    Grid,
+    Equalizer,
+    Glass,
+}
+
+fn subject(kind: u8) -> Option<Subject> {
+    use Subject::*;
+    match kind {
+        ids::ORBIT_TWIST => Some(Ribbon),
+        ids::FRAME_ZOOM => Some(Arcade),
+        ids::LENS => Some(Grid),
+        ids::BEAT_REFRACTION => Some(Equalizer),
+        ids::LIGHT_SWEEP | ids::INK_TIDE => Some(Glass),
+        ids::STAGE_BLOOM => Some(Arcade),
+        ids::MIRROR_X | ids::RADIAL_SPLIT => Some(Ribbon),
+        ids::COLOR_EDGES | ids::PIXELATE => Some(Grid),
+        _ => match Group::of(kind) {
+            Group::Break => Some(Equalizer),
+            Group::Color if kind != ids::CHROMA_GRADE => Some(Glass),
+            Group::Space => Some(Arcade),
+            _ => None, // Preserve the original dusk plate for tonal comparisons.
+        },
+    }
+}
+
+fn studio_art(kind: u8, subject: Subject, a: [f32; 3], b: [f32; 3]) -> Vec<u8> {
+    let [w, h] = SIZE;
+    let pitch = ART_WIDTH as f32 / w as f32;
+    let k = u32::from(kind);
+    let slope = if k % 2 == 0 { 0.32 } else { -0.38 };
+    let offset = ((k * 19) % 29) as f32 - 14.;
+    let stroke = |d: f32, radius: f32| (radius + 0.6 - d.abs()).clamp(0., 1.);
+    let mut image = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        let y = (row as f32 + 0.5) * pitch - 36.;
+        for col in 0..w {
+            let x = (col as f32 + 0.5) * pitch - 80.;
+            let u = x - offset;
+            let distance = y - slope * x;
+            let (key, fill) = match subject {
+                Subject::Ribbon => {
+                    let radius = ((u + 8.).powi(2) + (y + 3.).powi(2)).sqrt();
+                    let band = stroke(distance + 3., 3.8) + stroke(distance - 5., 0.9);
+                    let halo = stroke(radius - 20., 1.7) + stroke(radius - 30., 0.8);
+                    (
+                        band + stroke(radius, 4.),
+                        halo + 0.22 * stroke(distance, 17.),
+                    )
+                }
+                Subject::Arcade => {
+                    let depth = (u * 0.52).abs().max((y + 1. + offset * 0.32).abs());
+                    let portals = stroke(depth - 7., 0.8)
+                        + stroke(depth - 14., 1.1)
+                        + stroke(depth - 25., 1.5)
+                        + stroke(depth - 37., 2.);
+                    let rails = stroke(y + 1. + offset * 0.32 - u.abs() * 0.52, 0.9);
+                    (
+                        portals * (0.55 + x * 0.005),
+                        rails + portals * (0.55 - x * 0.005),
+                    )
+                }
+                Subject::Grid => {
+                    let line = |n: f32| stroke(n.rem_euclid(12.) - 6., 0.8);
+                    let disc = ((u + 3.).powi(2) + (y - 6.).powi(2)).sqrt();
+                    (
+                        stroke(distance + 2., 1.7) + stroke(disc, 6.),
+                        0.64 * (line(x) + line(y)).min(1.) + stroke(disc - 10., 0.8),
+                    )
+                }
+                Subject::Equalizer => {
+                    let n = ((x + 80.) / 8.) as u32;
+                    let height = 6. + ((n * 13 + k * 11 + n * n) % 23) as f32;
+                    let bar = stroke((x + 80.).rem_euclid(8.) - 4., 2.35);
+                    let level = bar * stroke(y - 2., height);
+                    (
+                        level * (0.6 - y * 0.016),
+                        level * (0.6 + y * 0.016) + 0.46 * stroke(distance - 1., 0.8),
+                    )
+                }
+                Subject::Glass => {
+                    let lens = |dx: f32, dy: f32, size: f32| {
+                        (1. - (dx * dx + dy * dy) / (size * size)).max(0.).sqrt()
+                    };
+                    (
+                        lens(u + 18., y + 8., 30.) + 0.35 * stroke(distance + 18., 3.),
+                        lens(u - 17., y - 6., 31.) + 0.55 * lens(u + 46., y - 12., 12.),
+                    )
+                }
+            };
+            let ground = 0.04 + (36. - y) * 0.0019;
+            for i in [2, 1, 0] {
+                image.push(([4., 6., 14.][i] + a[i] * key + b[i] * (fill + ground)) as u8);
+            }
+            image.push(255);
+        }
+    }
+    image
+}
+
 fn art(kind: u8) -> Vec<u8> {
     let [width, height] = SIZE;
     let texel = ART_WIDTH as f32 / width as f32;
@@ -82,6 +194,9 @@ fn art(kind: u8) -> Vec<u8> {
         Group::Space => ([141., 110., 244.], [54., 188., 206.]),
         _ => ([255., 188., 107.], [80., 151., 184.]),
     };
+    if let Some(subject) = subject(kind) {
+        return studio_art(kind, subject, a, b);
+    }
     let k = f32::from(kind);
     let center = 53. + (kind as u32 * 37 % 55) as f32;
     let radius = 13. + k % 6.;
@@ -135,10 +250,34 @@ fn art(kind: u8) -> Vec<u8> {
     image
 }
 
-// The CPU storyboard path accepts only in-memory pixels. Freeze the phase;
-// the manual-only strobe is specifically excluded, even from this path.
+// The source, beat and camera stay fixed. Only the catalog control moves
+// from zero to its actual example value, then the original after plate holds.
 fn postcard(kind: u8, source: Vec<u8>) -> Option<voidcast_native::renderer::RenderedFrame> {
-    let value = sample_value(kind)?;
+    exposed(kind, source, 1.)
+}
+
+fn exposure(kind: u8, step: usize) -> Still {
+    if step == RAMP.len() {
+        return still(kind, true);
+    }
+    type Slot = OnceLock<Still>;
+    static STEPS: [[Slot; RAMP.len()]; MOTION.len()] =
+        [const { [const { OnceLock::new() }; RAMP.len()] }; MOTION.len()];
+    let row = MOTION.iter().position(|&id| id == kind)?;
+    let cell = STEPS[row].get(step)?;
+    cell.get_or_init(|| {
+        let frame = exposed(kind, art(kind), RAMP[step])?;
+        bgra_frame_to_render_image(frame)
+    })
+    .clone()
+}
+
+fn exposed(
+    kind: u8,
+    source: Vec<u8>,
+    fraction: f32,
+) -> Option<voidcast_native::renderer::RenderedFrame> {
+    let value = sample_value(kind)? * fraction;
     let mut scene = StageCompositeParams {
         time_sec: 1.75,
         beat_phase: 0.23,
@@ -152,44 +291,155 @@ fn postcard(kind: u8, source: Vec<u8>) -> Option<voidcast_native::renderer::Rend
     render_storyboard(&scene, &media, SIZE)
 }
 
-// This state exists only while the same card is painted under the pointer.
-// GPUI retires the element state on leave, clipping, tab change, focus loss,
-// drag or popup. Dropping its task cancels a pending delay; a worker already
-// sampling at that instant can only populate the fixed, content-free cache.
+// Read desk permissions only while building the tile. Neither the GPUI
+// canvas nor the background request retains an entity, workspace or window.
+// surface_hints() is a popup/command guard, not a tooltip preference.
+pub(super) fn policy(desk: &VoidCastStudioView, kind: u8) -> (bool, bool) {
+    let enabled = desk.surface_hints() && !desk.fx_name_pending();
+    let arena = &desk.workspace.arena;
+    let motion = enabled
+        && MOTION.contains(&kind)
+        && desk.prefs.hover_preview
+        && desk.motion_allowed()
+        && !desk.on_air_hold.in_progress()
+        && !desk.board_open()
+        && !desk.launch.pending()
+        && !desk.auto_live()
+        && !desk.auto_previewing()
+        && !desk.auto_live_armed()
+        && !desk.hover_preview.sampling_or_pressed()
+        && !desk.gpu.phrase_auditioning()
+        && !desk.gpu.waiting_for_scene()
+        && !desk.gpu.holding_for_media_failure()
+        && !desk.gpu.program_fault()
+        && desk.gpu.last_render_ms <= 20.
+        && !arena.take_active
+        && arena.take_target.is_none()
+        && !arena.freeze_hold
+        && !arena.blackout
+        && !arena.show_test_card
+        && arena.audition.draft.is_none();
+    (enabled, motion)
+}
+
+// Ask only when starting a step on the foreground window. If the desktop
+// cannot confirm animations are enabled, prefer the static comparison.
+#[cfg(windows)]
+fn system_motion(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(native) = handle.as_raw() else {
+        return false;
+    };
+    let mut enabled = 0i32;
+    // SAFETY: the borrowed HWND is valid on this UI callback. This GET
+    // operation writes one Win32 BOOL to a live, aligned stack slot.
+    unsafe {
+        !IsIconic(HWND(native.hwnd.get() as *mut _)).as_bool()
+            && SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(std::ptr::from_mut(&mut enabled).cast()),
+                Default::default(),
+            )
+            .is_ok()
+            && enabled != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn system_motion(_: &Window) -> bool {
+    false
+}
+
+// One timer / one sample, never a playback loop. Only a new paint over the
+// same hitbox can request the next step. GPUI retires this state on leave,
+// clipping, a tab change, focus loss, a drag or a popup.
 struct Hover {
     _timer: gpui::Task<()>,
     image: Still,
+    next: Option<usize>,
+    intermediate: bool,
 }
+
 impl Hover {
-    fn start(kind: u8, cx: &mut Context<Self>) -> Self {
-        Self::load(kind, WAIT, cx)
+    fn start(kind: u8, motion: bool, cx: &mut Context<Self>) -> Self {
+        if !motion {
+            return Self::load(kind, WAIT, cx);
+        }
+        Self::new(kind, 0, WAIT, cx)
     }
+
     fn load(kind: u8, delay: Duration, cx: &mut Context<Self>) -> Self {
-        let timer = cx.spawn(async move |weak, cx| {
+        Self::new(kind, RAMP.len(), delay, cx)
+    }
+
+    fn new(kind: u8, step: usize, delay: Duration, cx: &mut Context<Self>) -> Self {
+        Self {
+            _timer: Self::timer(kind, step, delay, cx),
+            image: None,
+            next: None,
+            intermediate: false,
+        }
+    }
+
+    fn timer(kind: u8, step: usize, delay: Duration, cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(delay).await;
             if weak.upgrade().is_none() {
                 return;
             }
             let image = cx
                 .background_executor()
-                .spawn(async move { still(kind, true) })
+                .spawn(async move { exposure(kind, step) })
                 .await;
-            if let Some(image) = image {
-                let _ = weak.update(cx, |hover, cx| {
+            let _ = weak.update(cx, |hover, cx| {
+                if let Some(image) = image {
                     hover.image = Some(image);
-                    cx.notify();
-                });
-            }
-        });
-        Self {
-            _timer: timer,
-            image: None,
+                    hover.intermediate = step < RAMP.len();
+                    hover.next = hover.intermediate.then_some(step + 1);
+                } else if step < RAMP.len() {
+                    hover.next = Some(RAMP.len());
+                }
+                cx.notify();
+            });
+        })
+    }
+
+    fn painted(kind: u8, motion: bool, window: &mut Window, cx: &mut App) -> Still {
+        let state =
+            window.use_keyed_state(("fx-hover-still", usize::from(kind)), cx, |window, cx| {
+                Self::start(kind, motion && system_motion(window), cx)
+            });
+        let next = state.read(cx).next;
+        if let Some(step) = next {
+            let advance = motion && system_motion(window);
+            state.update(cx, |hover, cx| {
+                hover.next = None;
+                hover._timer = if advance {
+                    Self::timer(kind, step, FRAME, cx)
+                } else {
+                    Self::timer(kind, RAMP.len(), Duration::ZERO, cx)
+                };
+            });
+        }
+        let hover = state.read(cx);
+        if !motion && hover.intermediate {
+            None
+        } else {
+            hover.image.clone()
         }
     }
 }
 
-
-pub(super) fn picture(kind: u8, enabled: bool, en: bool) -> impl IntoElement {
+pub(super) fn picture(kind: u8, policy: (bool, bool), en: bool, side: Option<f32>) -> impl IntoElement {
+    let (enabled, motion) = policy;
     gpui::canvas(
         move |bounds, window, cx| {
             (enabled
@@ -204,7 +454,11 @@ pub(super) fn picture(kind: u8, enabled: bool, en: bool) -> impl IntoElement {
             })
         },
         move |mut bounds, hit, window, cx| {
-            bounds.size.height -= px(FOOTER);
+            if let Some(width) = side {
+                bounds.size.width = px(width).min(bounds.size.width);
+            } else {
+                bounds.size.height -= px(FOOTER);
+            }
             if bounds.size.width <= px(0.)
                 || bounds.size.height <= px(0.)
                 || !bounds.intersects(&window.content_mask().bounds)
@@ -214,11 +468,7 @@ pub(super) fn picture(kind: u8, enabled: bool, en: bool) -> impl IntoElement {
             let hovered = hit.is_some_and(|id| id.is_hovered(window));
             let manual_only = sample_value(kind).is_none();
             let preview = if hovered && !manual_only {
-                let state =
-                    window.use_keyed_state(("fx-hover-still", usize::from(kind)), cx, |_, cx| {
-                        Hover::start(kind, cx)
-                    });
-                state.read(cx).image.clone()
+                Hover::painted(kind, motion, window, cx)
             } else {
                 None
             };
@@ -229,7 +479,7 @@ pub(super) fn picture(kind: u8, enabled: bool, en: bool) -> impl IntoElement {
                     let _ = window.paint_image(fit, Default::default(), image, 0, false);
                 });
             }
-            if !hovered && !manual_only {
+            if side.is_some() || (!hovered && !manual_only) {
                 return;
             }
             let text = sample_caption(kind, en, showing);
@@ -269,6 +519,52 @@ pub(super) fn picture(kind: u8, enabled: bool, en: bool) -> impl IntoElement {
 mod tests {
     use super::*;
     #[test]
+    fn swatches_only_move_whitelisted_native_controls_and_stop_on_the_after_plate() {
+        assert!(RAMP.windows(2).all(|v| v[0] < v[1]));
+        for id in 0..crate::fx::COUNT as u8 {
+            if !MOTION.contains(&id) {
+                assert!(exposure(id, 0).is_none());
+                continue;
+            }
+            assert!(matches!(Group::of(id), Group::Motion));
+            let mut prior = original(art(id));
+            for step in 0..=RAMP.len() {
+                let image = exposure(id, step).unwrap();
+                let pixels = image.as_bytes(0).unwrap();
+                assert_ne!(&prior[..], pixels, "no change on {id} at {step}");
+                assert!(Arc::ptr_eq(&image, &exposure(id, step).unwrap()));
+                prior = pixels.to_vec();
+            }
+            assert!(Arc::ptr_eq(
+                &exposure(id, RAMP.len()).unwrap(),
+                &still(id, true).unwrap()
+            ));
+            assert!(exposure(id, RAMP.len() + 1).is_none());
+        }
+        assert!(exposure(ids::BEAT_STROBE, RAMP.len()).is_none());
+        assert!(exposure(u8::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn swatches_use_different_motion_subjects_and_have_a_fixed_budget() {
+        let [w, h] = SIZE;
+        assert!((2 * crate::fx::COUNT as u32 + EXTRAS) * 4 * w * h <= CACHE_BYTES);
+        for (i, &id) in MOTION.iter().enumerate() {
+            let a = art(id);
+            assert!(a.chunks_exact(4).all(|p| p[3] == 255));
+            for &other in &MOTION[..i] {
+                let b = art(other);
+                let changed = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(x, y)| x.abs_diff(**y) > 24)
+                    .count();
+                assert!(changed > a.len() / 12);
+            }
+        }
+    }
+
+    #[test]
     fn sample_sizes_are_bounded_and_do_not_distort_the_plate() {
         assert_eq!(thumb_height(125.), 62.);
         assert_eq!(thumb_height(162.), 72.);
@@ -294,7 +590,7 @@ mod tests {
         for count in 1..=u32::from(u8::MAX) {
             let [w, h] = sample_size(count);
             assert!(w > 0 && h > 0 && w * 9 == h * 20);
-            assert!(w * h * 8 * count <= CACHE_BYTES);
+            assert!(w * h * 4 * (2 * count + EXTRAS) <= CACHE_BYTES);
         }
     }
 

@@ -16,7 +16,7 @@ impl Drop for Permit {
     }
 }
 
-pub(super) struct Sample {
+pub(in crate::gpui_app) struct Sample {
     cancel: Arc<AtomicBool>,
     frames: mpsc::Receiver<Arc<RenderImage>>,
     worker: std::thread::Thread,
@@ -30,12 +30,26 @@ impl Drop for Sample {
 }
 
 impl Sample {
-    pub(super) fn start(path: &str, range: (f32, f32)) -> Option<Self> {
+    pub(in crate::gpui_app) fn busy() -> bool {
+        BUSY.load(Ordering::Acquire)
+    }
+
+    pub(in crate::gpui_app) fn start(path: &str, range: (f32, f32)) -> Option<Self> {
+        Self::launch(Path::new(path), Some(range))
+    }
+
+    /// The file shelf shares the single permit with every other hover source,
+    /// even while a cancelled player is still shutting down on its worker.
+    pub(in crate::gpui_app) fn poster(path: &Path) -> Option<Self> {
+        Self::launch(path, None)
+    }
+
+    fn launch(path: &Path, range: Option<(f32, f32)>) -> Option<Self> {
         if BUSY.swap(true, Ordering::AcqRel) {
             return None;
         }
         let permit = Permit;
-        let path = PathBuf::from(path);
+        let path = path.to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
         let (send, frames) = mpsc::sync_channel(1);
@@ -48,6 +62,24 @@ impl Sample {
                 // the application's normal local media extension policy.
                 let Some(file) = crate::smart_assist::portable::open_local_media(&path, &done)
                 else {
+                    return;
+                };
+                let Some(range) = range else {
+                    let Some((w, h, bytes)) =
+                        LocalMediaPlayer::first_frame_thumbnail(&path, &stopped)
+                    else {
+                        return;
+                    };
+                    if done() {
+                        return;
+                    }
+                    if let Some(frame) = crate::gpu_preview::bgra_bytes_to_render_image(
+                        w,
+                        h,
+                        Arc::unwrap_or_clone(bytes),
+                    ) {
+                        let _ = send.try_send(frame);
+                    }
                     return;
                 };
                 let Ok(mut player) = LocalMediaPlayer::open_hover_at(&path, range, &stopped) else {
@@ -73,7 +105,11 @@ impl Sample {
                         match send.try_send(image) {
                             Ok(()) => sent = Instant::now(),
                             Err(mpsc::TrySendError::Disconnected(_)) => return,
-                            Err(mpsc::TrySendError::Full(_)) if sent.elapsed() >= Duration::from_millis(500) => return,
+                            Err(mpsc::TrySendError::Full(_))
+                                if sent.elapsed() >= Duration::from_millis(500) =>
+                            {
+                                return
+                            }
                             Err(mpsc::TrySendError::Full(_)) => {}
                         }
                         if player.kind() == MediaKind::Image {
@@ -91,7 +127,7 @@ impl Sample {
         })
     }
 
-    pub(super) fn poll(&self) -> Result<Arc<RenderImage>, TryRecvError> {
+    pub(in crate::gpui_app) fn poll(&self) -> Result<Arc<RenderImage>, TryRecvError> {
         self.frames.try_recv()
     }
 }

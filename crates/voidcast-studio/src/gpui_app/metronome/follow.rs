@@ -7,6 +7,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendE
 use std::time::{Duration, Instant};
 use voidcast_native::audio_analysis::AudioFeatures;
 
+// Default validity of event-only inputs and upper bound on scheduling
+// jitter. Native PCM snapshots carry their own per-period validity.
 const MAX_AGE: Duration = Duration::from_millis(750);
 
 struct Sample {
@@ -61,30 +63,32 @@ struct SampleClock {
     frame: u64,
     captured: Instant,
     mapped: Instant,
+    ttl: Duration,
 }
 
 impl SampleClock {
-    fn new(frame: u64, captured: Instant) -> Self {
+    fn new(frame: u64, captured: Instant, ttl: Duration) -> Self {
         Self {
             frame,
             captured,
             mapped: captured,
+            ttl,
         }
     }
 
-    fn project(self, frame: u64, captured: Instant, hz: u32) -> Option<Self> {
+    fn project(self, frame: u64, captured: Instant, hz: u32, ttl: Duration) -> Option<Self> {
         let delta = frame.checked_sub(self.frame)?;
         if delta == 0 {
+            // A repaint or a retimestamped copy cannot extend this block's life.
             return Some(self);
         }
         let gap = captured.checked_duration_since(self.captured)?;
-        // A dropped input is invalidated in observe(). A delayed *poll* can
-        // still span a whole slow beat; preserve its sample time when the
-        // clocks agree, but never project through a restart or long suspend.
-        if gap >= MAX_AGE * 2 || delta > u64::from(hz) * 2 {
+        let span = samples(delta, hz);
+        // A single JACK period can exceed both ordinary gap limits. Allow
+        // that period, but keep the arrival-vs-PCM skew check below strict.
+        if gap >= (MAX_AGE * 2).max(ttl) || span > Duration::from_secs(2).max(ttl) {
             return None;
         }
-        let span = samples(delta, hz);
         let predicted = self.mapped.checked_add(span)?;
         let error = if captured >= predicted {
             captured.duration_since(predicted)
@@ -109,6 +113,7 @@ impl SampleClock {
             frame,
             captured,
             mapped,
+            ttl,
         })
     }
 }
@@ -404,6 +409,7 @@ impl Follow {
         now: Instant,
         raw: &AudioFeatures,
         captured: Instant,
+        ttl: Duration,
         preferred: f32,
     ) {
         let frame = raw.frames_processed;
@@ -411,15 +417,15 @@ impl Follow {
         let clock = self
             .native
             .as_ref()
-            .and_then(|grid| grid.clock.project(frame, captured, hz));
+            .and_then(|grid| grid.clock.project(frame, captured, hz, ttl));
         if self.native.is_some() && clock.is_none() {
             // A gap changes the time base, not the physical input or the
             // operator's delay setting. Force a non-continuous reacquisition.
             self.invalidate();
             self.sample_rate = Some(hz);
         }
-        let clock = clock.unwrap_or_else(|| SampleClock::new(frame, captured));
-        if now.saturating_duration_since(clock.captured) >= MAX_AGE {
+        let clock = clock.unwrap_or_else(|| SampleClock::new(frame, captured, ttl));
+        if now.saturating_duration_since(clock.captured) >= clock.ttl {
             // Retain the last counter so a repeated packet with a fresh UI
             // timestamp cannot become a new stream on the next poll.
             if let Some(grid) = &mut self.native {
@@ -453,7 +459,7 @@ impl Follow {
         &mut self,
         now: Instant,
         source: Option<&AudioInputSource>,
-        sample: Option<(AudioFeatures, Instant)>,
+        sample: Option<(AudioFeatures, Instant, Duration)>,
         preferred: f32,
     ) {
         if self.source.as_ref() != source {
@@ -467,13 +473,14 @@ impl Follow {
                 self.worker = Worker::Idle;
             }
         }
-        let Some((raw, captured)) = sample.filter(|(raw, captured)| {
+        let Some((raw, captured, ttl)) = sample.filter(|(raw, captured, ttl)| {
             source.is_some()
                 && raw.frames_processed > 0
                 && !raw.music.routed
                 && (8_000..=192_000).contains(&raw.music.sample_rate)
                 && *captured <= now
-                && now.duration_since(*captured) < MAX_AGE
+                && now.duration_since(*captured) < *ttl
+                && (raw.tempo_frame.is_some() || now.duration_since(*captured) < MAX_AGE)
         }) else {
             if self.sample_rate.is_some() {
                 self.invalidate();
@@ -494,7 +501,7 @@ impl Follow {
         }
         self.sample_rate = Some(hz);
         if raw.tempo_frame.is_some() {
-            self.observe_grid(now, &raw, captured, preferred);
+            self.observe_grid(now, &raw, captured, ttl, preferred);
             return;
         }
         if self
@@ -832,7 +839,7 @@ mod tests {
         f.observe(
             now,
             Some(&source()),
-            Some((pulse(44_100, now, 1).raw, now)),
+            Some((pulse(44_100, now, 1).raw, now, MAX_AGE)),
             bpm,
         );
         assert_eq!(bpm, 60.);
@@ -870,7 +877,7 @@ mod tests {
     }
 
     fn advance(f: &mut Follow, bpm: &mut f32, t: Instant, raw: AudioFeatures) -> Option<Anchor> {
-        f.observe(t, Some(&source()), Some((raw, t)), *bpm);
+        f.observe(t, Some(&source()), Some((raw, t, MAX_AGE)), *bpm);
         f.drive(bpm, false)
     }
 
@@ -1015,22 +1022,32 @@ mod tests {
                 3 => {
                     let mut other = source();
                     other.device = "other".into();
-                    f.observe(next, Some(&other), Some((raw, next)), bpm);
+                    f.observe(next, Some(&other), Some((raw, next, MAX_AGE)), bpm);
                 }
-                4 => f.observe(next, Some(&source()), Some((no_pulse(1), next)), bpm),
+                4 => f.observe(
+                    next,
+                    Some(&source()),
+                    Some((no_pulse(1), next, MAX_AGE)),
+                    bpm,
+                ),
                 5 => {
                     raw.music.sample_rate = 44_100;
-                    f.observe(next, Some(&source()), Some((raw, next)), bpm);
+                    f.observe(next, Some(&source()), Some((raw, next, MAX_AGE)), bpm);
                 }
                 6 => {
                     raw.bpm = Some(110.);
-                    f.observe(next, Some(&source()), Some((raw, next)), bpm);
+                    f.observe(next, Some(&source()), Some((raw, next, MAX_AGE)), bpm);
                 }
                 7 => {
                     raw.music.routed = true;
-                    f.observe(next, Some(&source()), Some((raw, next)), bpm);
+                    f.observe(next, Some(&source()), Some((raw, next, MAX_AGE)), bpm);
                 }
-                8 => f.observe(next, Some(&source()), Some((grid(33_600, 133.), next)), bpm),
+                8 => f.observe(
+                    next,
+                    Some(&source()),
+                    Some((grid(33_600, 133.), next, MAX_AGE)),
+                    bpm,
+                ),
                 9 | 10 => bpm = 94.,
                 11 => {
                     f.manual();
@@ -1110,13 +1127,13 @@ mod tests {
         lost.tempo_frame = Some(0);
         lost.tempo_confidence = 0.95;
         lost.bpm = Some(120.);
-        f.observe(t, Some(&source()), Some((lost, t)), bpm);
+        f.observe(t, Some(&source()), Some((lost, t, MAX_AGE)), bpm);
         assert!(f.drive(&mut bpm, false).is_none());
         assert_eq!(f.available_bpm(), None);
         assert!(!f.locked());
         assert_eq!(bpm, 128.);
         lost.tempo_frame = None;
-        f.observe(t, Some(&source()), Some((lost, t)), bpm);
+        f.observe(t, Some(&source()), Some((lost, t, MAX_AGE)), bpm);
         assert!(f.drive(&mut bpm, false).is_none());
         assert_eq!(bpm, 128.);
     }
@@ -1137,7 +1154,12 @@ mod tests {
             // additional intermittent 50 ms is delivery jitter, not tempo.
             let captured = at + ms(50 + 50 * (n % 2));
             let raw = grid(24_000 * (n + 1), 120.);
-            f.observe(captured, Some(&source()), Some((raw, captured)), bpm);
+            f.observe(
+                captured,
+                Some(&source()),
+                Some((raw, captured, MAX_AGE)),
+                bpm,
+            );
             if n == 0 {
                 f.adjust_samples(1_920);
             }
@@ -1156,7 +1178,7 @@ mod tests {
             f.observe(
                 captured + ms(5),
                 Some(&source()),
-                Some((raw, captured)),
+                Some((raw, captured, MAX_AGE)),
                 bpm,
             );
             assert!(f.drive(&mut bpm, false).is_none());
@@ -1178,7 +1200,7 @@ mod tests {
             f.observe(
                 captured,
                 Some(&source()),
-                Some((grid(frame, speed), captured)),
+                Some((grid(frame, speed), captured, MAX_AGE)),
                 bpm,
             );
             let beat = f.drive(&mut bpm, false).unwrap();
@@ -1194,7 +1216,7 @@ mod tests {
         f.observe(
             next,
             Some(&source()),
-            Some((grid(frame + 20_000, 144.), next)),
+            Some((grid(frame + 20_000, 144.), next, MAX_AGE)),
             bpm,
         );
         assert!(f.drive(&mut bpm, false).is_none());
@@ -1207,22 +1229,107 @@ mod tests {
         let mut bpm = 128.;
         let ms = Duration::from_millis;
         let t = Instant::now() + ms(1_000);
-        f.observe(t, Some(&source()), Some((grid(24_000, 120.), t)), bpm);
+        f.observe(
+            t,
+            Some(&source()),
+            Some((grid(24_000, 120.), t, MAX_AGE)),
+            bpm,
+        );
         f.adjust_samples(480);
         assert_eq!(f.drive(&mut bpm, false).unwrap().lead_change, 0.01);
         let current = t + ms(3_000);
         let raw = grid(48_000, 120.);
-        f.observe(current, Some(&source()), Some((raw, current)), bpm);
+        f.observe(current, Some(&source()), Some((raw, current, MAX_AGE)), bpm);
         let first = f.drive(&mut bpm, false).unwrap();
         assert!(!first.continuous);
         assert_eq!(first.onset, current - ms(20));
         assert_eq!(first.lead_change, 0.);
         // Repeated frame counters are not evidence of a live input.
         let old = current + MAX_AGE;
-        f.observe(old, Some(&source()), Some((raw, old)), bpm);
+        f.observe(old, Some(&source()), Some((raw, old, MAX_AGE)), bpm);
         assert!(f.drive(&mut bpm, false).is_none());
         assert_eq!(bpm, 128.);
         assert!(!f.locked());
+    }
+
+    fn jack_source() -> AudioInputSource {
+        AudioInputSource {
+            backend: AudioInputBackend::Jack,
+            host: "JACK".into(),
+            device: "system:capture_1".into(),
+            sample_rate_hz: 0,
+            buffer_ms: 0,
+            ..source()
+        }
+    }
+
+    #[test]
+    fn long_jack_periods_do_not_drop_to_local_tempo_or_reset_phase_between_callbacks() {
+        let start = Instant::now() + Duration::from_secs(2);
+        let source = jack_source();
+        // One 32768-frame callback lasts 1.024 or 4.096 seconds. Both
+        // exceed MAX_AGE, and the second also spans the normal gap limits.
+        for hz in [32_000, 8_000] {
+            let period = samples(32_768, hz);
+            let ttl = period + Duration::from_millis(100);
+            let mut f = Follow {
+                source: Some(source.clone()),
+                ..listening()
+            };
+            let mut bpm = 128.;
+            for n in 0..3u32 {
+                let frame = 32_768 * u64::from(n + 1);
+                let beat = frame - frame % u64::from(hz / 2);
+                let mut raw = grid(beat, 120.);
+                raw.frames_processed = frame;
+                raw.music.sample_rate = hz;
+                let at = start + period * n;
+                let snapshot = Some((raw, at, ttl));
+                f.observe(at, Some(&source), snapshot, bpm);
+                let anchor = f.drive(&mut bpm, false).unwrap();
+                assert_eq!(anchor.continuous, n > 0);
+                assert_eq!(anchor.onset, at - samples(frame - beat, hz));
+                for age in [MAX_AGE, period - Duration::from_millis(1)] {
+                    f.observe(at + age, Some(&source), snapshot, bpm);
+                    assert!(f.drive(&mut bpm, false).is_none());
+                    assert!(f.locked());
+                    assert_eq!(bpm, 120.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_jack_snapshot_expires_once_even_if_the_same_counter_is_retimestamped() {
+        let t = Instant::now();
+        let source = jack_source();
+        let ttl = Duration::from_millis(1124);
+        for retimestamped in [false, true] {
+            let mut f = Follow {
+                source: Some(source.clone()),
+                ..listening()
+            };
+            let mut bpm = 128.;
+            let mut raw = grid(32_000, 120.);
+            raw.music.sample_rate = 32_000;
+            raw.frames_processed = 32_768;
+            f.observe(t, Some(&source), Some((raw, t, ttl)), bpm);
+            assert!(f.drive(&mut bpm, false).is_some());
+            let almost = t + ttl - Duration::from_millis(1);
+            f.observe(almost, Some(&source), Some((raw, t, ttl)), bpm);
+            assert!(f.drive(&mut bpm, false).is_none() && f.locked());
+            assert_eq!(bpm, 120.);
+            let expired = t + ttl;
+            let block = if retimestamped {
+                (raw, expired, Duration::from_millis(4196))
+            } else {
+                (raw, t, ttl)
+            };
+            f.observe(expired, Some(&source), Some(block), bpm);
+            assert!(f.drive(&mut bpm, false).is_none());
+            assert!(!f.drives_clock());
+            assert_eq!(bpm, 128.);
+        }
     }
 
     #[test]
@@ -1289,7 +1396,7 @@ mod tests {
         f.observe(
             t + MAX_AGE,
             Some(&source()),
-            Some((pulse(44_100, t, 1).raw, t)),
+            Some((pulse(44_100, t, 1).raw, t, MAX_AGE)),
             bpm,
         );
         assert_eq!(f.drive(&mut bpm, false), None);
@@ -1327,7 +1434,12 @@ mod tests {
             .unwrap();
         let mut other = source();
         other.device = "second".into();
-        f.observe(t, Some(&other), Some((pulse(22_050, t, 1).raw, t)), 128.);
+        f.observe(
+            t,
+            Some(&other),
+            Some((pulse(22_050, t, 1).raw, t, MAX_AGE)),
+            128.,
+        );
         assert!(!f.enabled);
         assert_eq!(f.available_bpm(), None);
         assert_eq!(f.sample_rate, Some(44_100));

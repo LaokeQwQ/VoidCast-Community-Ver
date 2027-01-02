@@ -567,6 +567,56 @@ impl Drop for Output {
     }
 }
 
+// Defaults are rejection criteria only: neither default sound effects nor
+// normal output can be used for private song audition. Pin the physical port
+// before decoding, not only after the AUHAL has opened.
+pub(super) struct PrivateRoute {
+    raw: u32,
+    uid: String,
+    port: [Option<u32>; 2],
+}
+impl PrivateRoute {
+    pub(super) fn new(device: &Device) -> Result<Self, ()> {
+        let mut routes = scan()?.into_iter().filter(|(_, d)| d.id == device.id);
+        let (raw, selected) = routes.next().ok_or(())?;
+        if raw == 0 || routes.next().is_some() {
+            return Err(());
+        }
+        let route = Self {
+            raw,
+            uid: selected.id,
+            port: port(raw),
+        };
+        route.check()?;
+        Ok(route)
+    }
+    pub(super) fn check(&self) -> Result<(), ()> {
+        if uid(self.raw)? != self.uid || port(self.raw) != self.port {
+            return Err(());
+        }
+        for selector in [b"dOut", b"sOut"] {
+            let mut default_id = 0u32;
+            read(1, selector, b"glob", std::slice::from_mut(&mut default_id))?;
+            if !separate(self.raw, default_id) {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn separate(selected: u32, default: u32) -> bool {
+    selected != 0 && default != 0 && selected != default
+}
+#[cfg(test)]
+#[test]
+fn a_changed_default_and_an_unknown_default_both_disallow_playback() {
+    assert!(!separate(4, 4));
+    assert!(!separate(4, 0));
+    assert!(!separate(0, 4));
+    assert!(separate(4, 5));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -120,7 +120,10 @@ func measureRate(t *testing.T, size ProgramSize, fps int, recv receiverAPI, own 
 		})
 	}()
 	go func() {
-		rxDone <- recv.stream(ctx, own, verify, nil)
+		// Match the private probe's cold-start budget. Once a video
+		// frame arrives, every route keeps the ordinary five-second
+		// interruption limit. No numbered frame is part of this warm-up.
+		rxDone <- recv.streamWithStartup(ctx, own, verify, nil, rateWarmup)
 		cancel()
 	}()
 	// All shutdown paths join both workers before destroying the sender.
@@ -128,25 +131,47 @@ func measureRate(t *testing.T, size ProgramSize, fps int, recv receiverAPI, own 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Mirror write_program_frame in Studio, including the unpadded
+		// tail. Only one complete frame is submitted to the SDK.
+		if runtime.GOOS == "windows" && len(bars.frame) >= 16<<20 {
+			for remaining := bars.frame; len(remaining) > 0; {
+				n := min(4<<20, len(remaining))
+				if err := writeFrameBytes(out, remaining[:n]); err != nil {
+					return err
+				}
+				remaining = remaining[n:]
+			}
+			return nil
+		}
 		return writeFrameBytes(out, bars.frame)
 	}
 	markers := func(id int, seen <-chan struct{}) (int, error) {
 		stampRateFrame(bars.frame, size.Width, id)
-		for i := 0; i < 300; i++ {
+		limit := rateDrain
+		if id == 0 {
+			limit = rateWarmup
+		}
+		deadline := time.Now().Add(limit)
+		for i := 0; time.Now().Before(deadline); i++ {
 			if err := write(); err != nil {
 				return i, err
 			}
 			select {
 			case <-seen:
 				return i + 1, nil
-			case <-time.After(time.Second / 60):
+			case <-ctx.Done():
+				return i + 1, ctx.Err()
+			case <-time.After(time.Second / 24):
 			}
 		}
-		return 0, errors.New("marker timeout")
+		return 0, fmt.Errorf("marker %d not received within %v", id, limit)
 	}
 	starts := make([]time.Time, count+1)
 	writes := make([]time.Duration, 0, count)
 	warm, err := markers(0, meter.ready)
+	// Log warm-up separately. First-frame discovery and drain must
+	// not inflate the throughput or encoder percentiles.
+	t.Logf("warm-up markers=%d", warm)
 	begin := time.Now()
 	for id := 1; id <= count && err == nil; id++ {
 		stampRateFrame(bars.frame, size.Width, id)

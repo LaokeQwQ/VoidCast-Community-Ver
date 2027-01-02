@@ -20,7 +20,10 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod arrangement;
 mod controls;
+#[cfg(feature = "gpui-ui")]
+mod recovery;
 pub(crate) mod inspect;
 #[cfg(test)]
 mod manual_tests;
@@ -37,6 +40,8 @@ const DECK_VERSION: u16 = 8;
 pub(crate) fn write_version(ws: &StudioWorkspace) -> u16 {
     if ws.layer_indices() != crate::workspace::DEFAULT_LAYER_ORDER
         || ws.deck_count() != 2
+        || ws.auto_show.is_some()
+        || ws.drum_phrases.is_some()
         || ws.arena.decks.iter().any(|d| d.name.is_some() || d.color.is_some())
     {
         DECK_VERSION
@@ -47,6 +52,7 @@ pub(crate) fn write_version(ws: &StudioWorkspace) -> u16 {
 
 const AUDIO_LABEL: &str = "Audio input";
 use crate::show_limits::MAX_BYTES;
+const SHOW_TOO_LARGE: &str = "工程超过 1 MiB，请减少时间线触发点、内嵌歌词或拆分工程 / Show exceeds 1 MiB; reduce cues or lyrics, or split the project.";
 const MIX: [BlendMode; 6] = [
     BlendMode::Alpha,
     BlendMode::Add,
@@ -223,6 +229,21 @@ struct Show {
     // The full deck table is mandatory for v8. V1–7 retain their exact shape.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deck_table")]
     decks: Option<Vec<DeckMetadata>>,
+    // No playback cursors, active gates, undo stacks or device mappings.
+    // Omitted means an earlier project; an explicit empty phrase bank is
+    // different from a project that has not chosen to store phrases.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "arrangement::read_timeline"
+    )]
+    auto_show: Option<crate::autoshow::AutoShow>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "arrangement::read_phrases"
+    )]
+    drum_phrases: Option<[Option<crate::real_midi::DrumPhrase>; 4]>,
 }
 
 fn deck_table<'de, D: serde::Deserializer<'de>>(
@@ -306,6 +327,14 @@ impl Show {
             return Err("Invalid Deck table or column count".into());
         }
         let columns = self.columns.len() as u16;
+        if (self.auto_show.is_some() || self.drum_phrases.is_some()) && self.version != DECK_VERSION {
+            return Err("AutoShow and project phrases require .voidshow v8".into());
+        }
+        if let Some(timeline) = &self.auto_show {
+            // Validate the allocated pages, not the six-page capacity.
+            // Reconnecting media is a separate, explicit step after opening.
+            timeline.validate_columns(columns)?;
+        }
         if !matches!(self.version, 1..=DECK_VERSION)
             || self.track_layout.is_some() != (self.version >= 2)
             || self.layer_effects.is_some() != (self.version >= 3)
@@ -507,6 +536,9 @@ impl Show {
         file_ref: impl Fn(&str) -> Result<String, String>,
     ) -> Result<Self, String> {
         let arena = &ws.arena;
+        if !(2..=MAX_DECKS).contains(&ws.deck_count()) {
+            return Err("Invalid Deck table or column count".into());
+        }
         let mut clips = Vec::new();
         let mut clip_effects = Vec::new();
         let mut clip_controls = Vec::new();
@@ -582,6 +614,8 @@ impl Show {
         let show = Self {
             version,
             decks: (version == DECK_VERSION).then(|| arena.decks.clone()),
+            auto_show: ws.auto_show.as_ref().map(crate::autoshow::AutoShow::snapshot),
+            drum_phrases: ws.drum_phrases.clone(),
             track_layout: Some(TrackLayout {
                 tracks: std::array::from_fn(|index| {
                     let track = &arena.track_metadata[index];
@@ -643,6 +677,30 @@ impl Show {
         Ok(show)
     }
 
+    // Called by the file writer and recovery worker, never the periodic
+    // edit-key comparison. Dense tick and beat arrays are compact from the
+    // start; old projects keep the existing pretty-printed representation.
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let compact = || serde_json::to_vec(self).map_err(|e| e.to_string());
+        let data = if self.auto_show.is_some() || self.drum_phrases.is_some() {
+            compact()?
+        } else {
+            let pretty = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+            if pretty.len() as u64 > MAX_BYTES {
+                compact()?
+            } else {
+                pretty
+            }
+        };
+        if data.len() as u64 > MAX_BYTES {
+            return Err(SHOW_TOO_LARGE.into());
+        }
+        if Self::parse(&data)? != *self {
+            return Err("Show round-trip check failed".into());
+        }
+        Ok(data)
+    }
+
     fn parse(data: &[u8]) -> Result<Self, String> {
         if data.len() as u64 > MAX_BYTES
             || data.iter().find(|v| !v.is_ascii_whitespace()) != Some(&b'{')
@@ -658,6 +716,8 @@ impl Show {
 
 #[cfg(any(feature = "gpui-ui", test))]
 pub(crate) use crate::show_limits::lyric_fits;
+#[cfg(any(feature = "gpui-ui", test))]
+pub(crate) use arrangement::check_project_budget;
 
 /// A validated, canonical in-memory projection of exactly what would be saved.
 /// Never log or publish the projection: it can contain local media paths. No
@@ -671,7 +731,8 @@ impl EditKey {
     /// Cues address row + column, not the operator's label. Live fader moves,
     /// tempo, trims and FX count as edits but must not invalidate all addresses.
     pub(crate) fn same_targets(&self, other: &Self) -> bool {
-        self.0.clips.len() == other.0.clips.len()
+        self.0.columns.len() == other.0.columns.len()
+            && self.0.clips.len() == other.0.clips.len()
             && self.0.clips.iter().zip(&other.0.clips).all(|(a, b)| {
                 a.row == b.row
                     && a.col == b.col
@@ -732,18 +793,7 @@ pub fn save(
     let path = show_path(path)?;
     let parent = path.parent().ok_or("Missing parent folder")?;
     let show = Show::capture(ws, parent)?;
-    // Avoid losing an otherwise valid project to whitespace overhead when
-    // many timed lines are embedded. The same 1 MiB parse limit still applies.
-    let mut data = serde_json::to_vec_pretty(&show).map_err(|e| e.to_string())?;
-    if data.len() as u64 > MAX_BYTES {
-        data = serde_json::to_vec(&show).map_err(|e| e.to_string())?;
-    }
-    if data.len() as u64 > MAX_BYTES {
-        return Err("工程超过 1 MiB，请减少内嵌歌词或拆分工程 / Show exceeds 1 MiB; reduce embedded lyrics or split the project.".into());
-    }
-    if Show::parse(&data)? != show {
-        return Err("Show round-trip check failed".into());
-    }
+    let data = show.encode()?;
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     temp.write_all(&data)
         .and_then(|_| temp.as_file().sync_all())
@@ -788,13 +838,81 @@ impl LoadedShow {
     pub fn open(path: &Path, root: Option<&Path>) -> Result<Self, String> {
         let path = show_path(path)?;
         let bytes = read_file(&path)?;
+        Self::from_bytes(path, bytes, root)
+    }
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn open_bundle_preview(
+        path: &Path,
+        root: Option<&Path>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
+        let path = show_path(path)?;
+        let bytes = read_file(&path)?;
+        Self::from_bytes_guarded(path, bytes, root, allowed)
+    }
+
+    /// File integrity alone cannot detect a timeline that targets an empty
+    /// pad. Reconstruct only the offline model, never the operator's desk.
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn bundle_cue_gap(&self) -> Result<Option<String>, String> {
+        let Some(timeline) = &self.show.auto_show else { return Ok(None); };
+        let mut offline = StudioWorkspace::new();
+        self.apply(&mut offline, true)?;
+        Ok(timeline.first_unavailable(&offline).map(|(ms, row, col)| {
+            format!("{:02}:{:02}.{:03}  ·  D{} / L{} / C{:02}",
+                ms / 60_000, ms / 1000 % 60, ms % 1000,
+                col / crate::workspace::DECK_COLUMNS + 1, row + 1, col + 1)
+        }))
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn bundle_snapshot_matches(&self) -> bool {
+        plain_path(&self.path) && read_file(&self.path).is_ok_and(|data| data == self.bytes)
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn update_bundle_links(&mut self, matches: impl Fn(&str) -> bool) {
+        let Some(root) = self.path.parent() else { return; };
+        for (clip, source) in self.show.clips.iter().zip(&mut self.links) {
+            let Some(raw) = clip.file.as_deref() else { continue; };
+            if let Some(source @ (Source::Linked(_) | Source::Missing)) = source.as_mut() {
+                *source = if matches(raw) {
+                    Source::Linked(root.join(raw))
+                } else {
+                    Source::Missing
+                };
+            }
+        }
+    }
+
+    fn from_bytes(path: PathBuf, bytes: Vec<u8>, root: Option<&Path>) -> Result<Self, String> {
+        Self::from_bytes_guarded(path, bytes, root, |_| true)
+    }
+
+    fn from_bytes_guarded(
+        path: PathBuf, bytes: Vec<u8>, root: Option<&Path>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
         let show = Show::parse(&bytes)?;
         let mut resolver = Resolver::new(&path, root)?;
-        let links = show
+        let mut links: Vec<_> = show
             .clips
             .iter()
-            .map(|clip| clip.file.as_deref().map(|s| resolver.resolve(s)))
+            .map(|clip| clip.file.as_deref().map(|s| {
+                if allowed(s) { resolver.resolve(s) } else { Source::Blocked }
+            }))
             .collect();
+        if root.is_some() {
+            let mut claims = crate::resolume::Claims::default();
+            for (slot, link) in show.clips.iter().zip(&links) {
+                if let (Some(raw), Some(source)) = (slot.file.as_deref(), link) {
+                    claims.observe(raw, source);
+                }
+            }
+            for source in links.iter_mut().flatten() {
+                claims.defer(source);
+            }
+        }
         Ok(Self {
             path,
             #[cfg(all(windows, feature = "gpui-ui"))]
@@ -809,6 +927,14 @@ impl LoadedShow {
     }
     pub fn version(&self) -> u16 {
         self.show.version
+    }
+    /// The original v8 reader rejects unknown fields. Warn on the first
+    /// arrangement save even when the source already used extended decks.
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn adds_arrangement(&self, ws: &StudioWorkspace) -> bool {
+        self.show.auto_show.is_none()
+            && self.show.drum_phrases.is_none()
+            && (ws.auto_show.is_some() || ws.drum_phrases.is_some())
     }
     pub fn clip_count(&self) -> usize {
         self.show.clips.len()
@@ -851,6 +977,16 @@ impl LoadedShow {
                 Some((slot.row, slot.col, slot.file.as_deref()?, link.as_ref()?))
             })
     }
+    /// Changes only this preview. Loading the show still requires confirmation.
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn accept_shared(&mut self, row: u16, col: u16, raw: &str, path: &Path) -> bool {
+        self.show.clips.iter().zip(&mut self.links).any(|(clip, link)| {
+            (clip.row, clip.col) == (row, col)
+                && clip.file.as_deref() == Some(raw)
+                && link.as_mut().is_some_and(|s| s.accept_shared(path))
+        })
+    }
+
     pub fn missing(&self) -> usize {
         self.files()
             .filter(|(_, _, _, s)| s.path().is_none())
@@ -874,6 +1010,10 @@ impl LoadedShow {
             }
         }
         let data = &self.show;
+        // Replace both, including absence, so loading an older project
+        // cannot inherit the previous session's timeline or phrase shelf.
+        next.auto_show = data.auto_show.clone();
+        next.drum_phrases = data.drum_phrases.clone();
         let base = self.path.parent().ok_or("No project folder")?;
         for (pad, link) in data.clips.iter().zip(&self.links) {
             let l = STAGE_LAYERS[pad.row as usize];
@@ -1064,6 +1204,8 @@ fn legacy_track_role(index: usize, clips: &[Pad]) -> TrackRole {
 #[derive(Debug)]
 pub struct Reconnect {
     slots: Vec<(u16, u16, String, PathBuf)>,
+    #[cfg(any(feature = "gpui-ui", test))]
+    held: Vec<(u16, u16, String, PathBuf)>,
     pub unresolved: usize,
 }
 
@@ -1072,7 +1214,10 @@ impl Reconnect {
     /// slot is still the same at confirmation time, preserving current edits.
     pub fn scan(ws: &StudioWorkspace, root: &Path) -> Result<Self, String> {
         let mut resolver = Resolver::new(Path::new("current.voidshow"), Some(root))?;
+        let mut claims = crate::resolume::Claims::default();
+        let mut scanned = vec![];
         let mut slots = vec![];
+        let mut held = vec![];
         let mut unresolved = 0;
         for row in STAGE_LAYERS {
             for col in 0..ws.stage_columns() {
@@ -1082,8 +1227,10 @@ impl Reconnect {
                 let Some(raw) = slot.offline_path.as_deref().or(slot.media_path.as_deref()) else {
                     continue;
                 };
-                match resolver.resolve(raw) {
-                    Source::Relinked(path) => slots.push((row, col, raw.to_owned(), path)),
+                let source = resolver.resolve(raw);
+                claims.observe(raw, &source);
+                match source {
+                    Source::Relinked(_) => scanned.push((row, col, raw.to_owned(), source)),
                     Source::Linked(path) if slot.offline_path.is_some() => {
                         slots.push((row, col, raw.to_owned(), path))
                     }
@@ -1092,7 +1239,36 @@ impl Reconnect {
                 }
             }
         }
-        Ok(Self { slots, unresolved })
+        for (row, col, raw, mut source) in scanned {
+            claims.defer(&mut source);
+            match source {
+                Source::Shared(path) => held.push((row, col, raw, path)),
+                Source::Relinked(path) => slots.push((row, col, raw, path)),
+                _ => unreachable!("only inferred links are scanned"),
+            }
+        }
+        unresolved += held.len();
+        Ok(Self {
+            slots,
+            #[cfg(any(feature = "gpui-ui", test))]
+            held,
+            unresolved,
+        })
+    }
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn held(&self) -> &[(u16, u16, String, PathBuf)] {
+        &self.held
+    }
+    #[cfg(any(feature = "gpui-ui", test))]
+    pub(crate) fn accept_shared(&mut self, row: u16, col: u16, raw: &str, path: &Path) -> bool {
+        let Some(index) = self.held.iter().position(|(l, c, old, new)| {
+            (*l, *c) == (row, col) && old == raw && new.as_path() == path
+        }) else {
+            return false;
+        };
+        self.slots.push(self.held.remove(index));
+        self.unresolved -= 1;
+        true
     }
     pub fn changes(&self) -> &[(u16, u16, String, PathBuf)] {
         &self.slots
@@ -1938,6 +2114,66 @@ mod tests {
         assert_eq!(dest.arena.effects_stack[0].kind_id, 11);
         dest.trigger_arena_column(15).unwrap();
         assert!(dest.clip_matrix.slot(3, 15).unwrap().active);
+    }
+
+    #[test]
+    fn same_named_offline_files_do_not_merge_on_preview_or_workspace_scan() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("restored");
+        fs::create_dir(&root).unwrap();
+        let candidate = root.join("loop.mov");
+        fs::write(&candidate, b"one clip").unwrap();
+        let intact = root.join("repeat.mov");
+        fs::write(&intact, b"shared reference").unwrap();
+        let mut ws = StudioWorkspace::new();
+        for _ in 0..4 {
+            ws.add_deck().unwrap();
+        }
+        for (column, name) in [
+            (0, "Offline/001/loop.mov"),
+            (59, "Offline/002/loop.mov"),
+            (1, "old/repeat.mov"),
+            (2, "old/repeat.mov"),
+        ] {
+            ws.assign_slot_media(
+                0, column, dir.path().join(name).to_string_lossy().into_owned(),
+                name.into(), "MOV".into(), (1920, 1080),
+            ).unwrap();
+        }
+        let path = dir.path().join("show.voidshow");
+        let saved = save(&ws, &path, None).unwrap();
+        assert_eq!(saved.missing(), 4);
+        let mut preview = LoadedShow::open(&path, Some(&root)).unwrap();
+        assert_eq!(preview.missing(), 2);
+        // Two slots referencing the very same original still relink normally.
+        assert_eq!(preview.files().filter(|(_, _, _, s)| s.path() == Some(intact.as_path())).count(), 2);
+        let raw = preview.files().find(|(_, c, _, _)| *c == 59).unwrap().2.to_owned();
+        assert!(!preview.accept_shared(0, 59, &raw, &intact));
+        assert!(preview.accept_shared(0, 59, &raw, &candidate));
+        assert_eq!(preview.missing(), 1);
+        preview.apply(&mut ws, true).unwrap();
+        assert!(ws.clip_matrix.slot(0, 0).unwrap().offline_path.is_some());
+        let last = ws.clip_matrix.slot(0, 59).unwrap();
+        assert_eq!(last.media_path.as_deref(), candidate.to_str());
+        assert!(!last.active);
+        // Already-online files reserve their target on later scans.
+        let again = Reconnect::scan(&ws, &root).unwrap();
+        assert_eq!(again.held().len(), 1);
+        assert!(again.changes().is_empty());
+
+        saved.apply(&mut ws, true).unwrap();
+        let mut scan = Reconnect::scan(&ws, &root).unwrap();
+        assert_eq!((scan.changes().len(), scan.held().len(), scan.unresolved), (2, 2, 2));
+        let (l, c, old, new) = scan.held().iter().find(|(_, c, _, _)| *c == 59).unwrap().clone();
+        assert!(!scan.accept_shared(l, c, "stale", &new));
+        assert!(scan.accept_shared(l, c, &old, &new));
+        assert!(!scan.accept_shared(l, c, &old, &new));
+        assert_eq!((scan.changes().len(), scan.held().len(), scan.unresolved), (3, 1, 1));
+        scan.apply(&mut ws).unwrap();
+        assert!(ws.clip_matrix.slot(0, 0).unwrap().offline_path.is_some());
+        assert_eq!(ws.clip_matrix.slot(0, 59).unwrap().media_path.as_deref(), candidate.to_str());
+        assert!(!ws.clip_matrix.slot(0, 59).unwrap().active);
+        assert_eq!(LoadedShow::open(&path, None).unwrap().missing(), 4);
     }
 
     #[test]

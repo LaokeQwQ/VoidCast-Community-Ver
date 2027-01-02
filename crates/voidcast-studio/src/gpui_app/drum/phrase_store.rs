@@ -1,11 +1,12 @@
-//! Four local FX gestures. Nothing here owns a player, pad mapping or show.
-//! A submitted edit becomes visible only after the disk replacement succeeds.
+//! A book exposes only committed gestures. Show edits update the workspace;
+//! local edits become visible only after the disk replacement succeeds.
 use crate::real_midi::DrumPhrase;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 mod disk;
+mod project;
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +35,9 @@ impl StoreError {
             Self::Busy => crate::msg::performance::SAVING_FAVORITES,
             Self::InUse => crate::msg::performance::ANOTHER_WINDOW_SAVING_TRY_AGAIN_SHORTLY,
             Self::Read => crate::msg::performance::CANT_READ_FAVORITES_CHECK_FOLDER_REFRESH,
-            Self::Format => crate::msg::performance::DAMAGED_INCOMPATIBLE_FAVORITES_FILE_LEFT_INTACT,
+            Self::Format => {
+                crate::msg::performance::DAMAGED_INCOMPATIBLE_FAVORITES_FILE_LEFT_INTACT
+            }
             Self::Conflict => crate::msg::performance::FAVORITES_CHANGED_REFRESH_TRY_AGAIN,
             Self::Write => crate::msg::performance::NOT_SAVED_CHECK_DISK_SPACE_PERMISSIONS,
         };
@@ -59,6 +62,7 @@ struct Pending {
 /// profile directory, including its separate Practice root when applicable.
 #[derive(Default)]
 pub(in crate::gpui_app) struct PhraseBook {
+    show: Option<Box<project::Shelf>>,
     path: Option<PathBuf>,
     committed: Arc<disk::Snapshot>,
     pending: Option<Pending>,
@@ -68,6 +72,7 @@ pub(in crate::gpui_app) struct PhraseBook {
 impl PhraseBook {
     pub fn load(home: &Path) -> Self {
         let mut book = Self {
+            show: None,
             path: Some(home.join(FILE)),
             committed: Arc::default(),
             pending: None,
@@ -78,6 +83,9 @@ impl PhraseBook {
     }
 
     pub fn get(&self, slot: usize) -> Option<&DrumPhrase> {
+        if let Some(show) = &self.show {
+            return show.get(slot);
+        }
         self.committed.slots.get(slot)?.as_ref()
     }
 
@@ -94,7 +102,10 @@ impl PhraseBook {
     }
 
     pub fn writable(&self) -> bool {
-        self.path.is_some() && !self.busy() && !self.error.is_some_and(StoreError::requires_reload)
+        self.in_show()
+            || (self.path.is_some()
+                && !self.busy()
+                && !self.error.is_some_and(StoreError::requires_reload))
     }
 
     pub fn reload(&mut self) -> Result<(), StoreError> {

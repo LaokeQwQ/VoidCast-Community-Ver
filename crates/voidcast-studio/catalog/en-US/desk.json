@@ -31,7 +31,7 @@
     "menu_reset_comp": "Reset Comp & Clip Matrix",
     "menu_toggle_test_card": "Toggle Broadcast Test Bars",
     "menu_eject_all": "Clear All Playing Layers",
-    "menu_toggle_lang": "Switch Language (中 / EN)",
+    "menu_toggle_lang": "Switch to Chinese",
     "menu_shortcuts": "Keyboard Shortcuts",
     "menu_enter_on_air": "Enter On-Air Console",
     "menu_new_slice": "Reset 4-Corner Output Warp",
@@ -276,7 +276,7 @@
       "9",
       "10"
     ],
-    "tab_knobs": "Dials",
+    "tab_knobs": "Visual controls",
     "tab_files": "Files",
     "tab_midi": "MIDI",
     "stage_out_idle": "Stage Out",

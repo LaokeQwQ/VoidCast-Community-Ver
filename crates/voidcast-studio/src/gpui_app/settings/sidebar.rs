@@ -105,7 +105,7 @@ impl VoidCastStudioView {
             .text_size(ui_px(13.))
             .text_color(to_gpui_rgb(ink))
             .when(searching, |s| s.py(px(8.)))
-            .when(!searching, |s| s.h(px(if g.compact { 30. } else { 36. })))
+            .when(!searching, |s| s.h(px(if g.compact { 28. } else { 33. })))
             .when(selected, |s| {
                 s.bg(to_gpui_hsla_alpha(p.arena_teal(), alpha))
                     .font_weight(FontWeight::SEMIBOLD)
