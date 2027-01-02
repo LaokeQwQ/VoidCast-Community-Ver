@@ -157,8 +157,8 @@ impl VideoStream {
         mut child: Option<Running>,
         thumbnail: Option<Arc<Vec<u8>>>,
         mut next: impl FnMut(Option<Arc<Vec<u8>>>) -> Result<Option<(Frame, f32)>, String>
-        + Send
-        + 'static,
+            + Send
+            + 'static,
     ) -> Result<Self, String> {
         let shared = Arc::new(DecodeState::default());
         shared.speed.store(1f32.to_bits(), Ordering::Relaxed);
@@ -1217,46 +1217,23 @@ impl LocalMediaPlayer {
                 && (*w, *h) == (width, height))
             .map(|(_, _, pixels)| pixels.clone());
         let mut deferred = None;
-        let mut stream = VideoStream::start_with_retired(
-            poster || tail_only,
-            cancel,
-            Some(proc),
-            thumbnail,
-            move |retired| {
-                // Never retain a poster, a one-shot, or a segment-cache frame.
-                let retired = retired.filter(|_| full_loop);
-                if limit.is_some_and(|count| decoded >= count) {
-                    return Ok(cache.as_mut().and_then(LoopCache::next));
-                }
-                if let Some(frame) = initial.take() {
-                    return Ok(Some((frame, period)));
-                }
-                let mut buf = take_pipe_pixels(&mut deferred, retired, frame_bytes);
-                let mut have_frame = false;
-                loop {
-                    let n = stdout
-                        .read(&mut buf)
-                        .map_err(|e| format!("cannot read FFmpeg frame: {e}"))?;
-                    if n == 0 {
-                        if tail_only && have_frame {
-                            break;
-                        }
-                        if let Some(count) = limit {
-                            // Container durations may be rounded by one presentation frame.
-                            if decoded != 0 && decoded + 1 == count {
-                                decoded = count;
-                                return Ok(cache.as_mut().and_then(LoopCache::next));
-                            }
-                        }
-                        if (cue.one_shot || restart) && !poster {
-                            return Ok(None);
-                        }
-                        return Err("ffmpeg stopped decoding frames".into());
-                    }
-                    stdout
-                        .read_exact(&mut buf[n..])
-                        .map_err(|e| format!("ffmpeg stopped decoding frames ({e})"))?;
-                    if !tail_only {
+        let mut stream = VideoStream::start_with_retired(poster || tail_only, cancel, Some(proc), thumbnail, move |retired| {
+            // Never retain a poster, a one-shot, or a segment-cache frame.
+            let retired = retired.filter(|_| full_loop);
+            if limit.is_some_and(|count| decoded >= count) {
+                return Ok(cache.as_mut().and_then(LoopCache::next));
+            }
+            if let Some(frame) = initial.take() {
+                return Ok(Some((frame, period)));
+            }
+            let mut buf = take_pipe_pixels(&mut deferred, retired, frame_bytes);
+            let mut have_frame = false;
+            loop {
+                let n = stdout
+                    .read(&mut buf)
+                    .map_err(|e| format!("cannot read FFmpeg frame: {e}"))?;
+                if n == 0 {
+                    if tail_only && have_frame {
                         break;
                     }
                     if let Some(count) = limit {
@@ -3190,17 +3167,11 @@ mod tests {
         assert_eq!(Arc::strong_count(&first), 1);
         assert_eq!(first.as_slice(), &[5; 8]);
         assert_eq!(second.as_slice(), &[6; 8]);
-        assert_eq!(
-            take_pipe_pixels(&mut deferred, Some(Arc::new(vec![1; 4])), 8),
-            vec![0; 8]
-        );
+        assert_eq!(take_pipe_pixels(&mut deferred, Some(Arc::new(vec![1; 4])), 8), vec![0; 8]);
         assert!(deferred.is_none());
         let mut oversized = Vec::with_capacity(32);
         oversized.resize(8, 7);
-        assert_eq!(
-            take_pipe_pixels(&mut deferred, Some(Arc::new(oversized)), 8),
-            vec![0; 8]
-        );
+        assert_eq!(take_pipe_pixels(&mut deferred, Some(Arc::new(oversized)), 8), vec![0; 8]);
     }
 
     #[test]
