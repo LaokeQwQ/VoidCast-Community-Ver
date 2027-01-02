@@ -16,6 +16,8 @@ use crate::smart_assist::{
 };
 
 type Pad = (u16, u16);
+pub(super) type FolderHints =
+    std::collections::HashMap<u64, (Option<Feedback>, f32, Option<AssetProfile>)>;
 
 #[derive(Clone, Copy)]
 enum Control {
@@ -406,6 +408,70 @@ impl VoidCastStudioView {
             }
         }
         Frame::Program(mix)
+    }
+
+    /// Material hints are a short-lived projection of the existing caches.
+    /// Don't wake the learner or read private history on the rendering thread.
+    pub(super) fn auto_show_preferences(&self) -> crate::autoshow::Preferences {
+        let mut prefs = crate::autoshow::Preferences::default();
+        let state = &self.recommendations;
+        let learn = state.enabled && !state.waiting && state.pending.is_none() && !state.failed;
+        for layer in STAGE_LAYERS {
+            for col in 0..self.workspace.stage_columns() {
+                if !self.workspace.clip_matrix.slot(layer, col).is_some_and(|s| s.has_media) {
+                    continue;
+                }
+                let pad = (layer, col);
+                if self.gpu.live_input_layer() == Some(layer) {
+                    prefs.exclude(layer, col);
+                    continue;
+                }
+                let Some(profile) = self.suggestion_profile(pad) else {
+                    prefs.exclude(layer, col);
+                    continue;
+                };
+                let (feedback, affinity) = if learn {
+                    let id = self.pad_id(pad);
+                    let feedback = state.feedback.iter()
+                        .find_map(|&(k, v)| (Some(k) == id).then_some(v));
+                    let affinity = state.rows.iter()
+                        .find(|row| row.asset.id == profile.id).map_or(0., |row| row.score);
+                    (feedback, affinity)
+                } else {
+                    (None, 0.)
+                };
+                prefs.include(layer, col, &profile, feedback, affinity);
+            }
+        }
+        prefs
+    }
+
+    /// File-keyed snapshot only. No learner requests, probes or pixel buffers.
+    pub(super) fn auto_folder_hints(&self) -> FolderHints {
+        let mut hints = FolderHints::new();
+        let state = &self.recommendations;
+        if state.enabled && !state.waiting && state.pending.is_none() && !state.failed {
+            for &(id, feedback) in state.feedback.iter().take(crate::smart_assist::MAX_FEEDBACK) {
+                hints.insert(id, (Some(feedback), 0., None));
+            }
+            for row in &state.rows {
+                if let Ok(id) = u64::from_str_radix(&row.asset.id, 16) {
+                    hints.entry(id).or_default().1 = row.score;
+                }
+            }
+        }
+        for layer in STAGE_LAYERS {
+            for col in 0..self.workspace.stage_columns() {
+                let pad = (layer, col);
+                if !self.workspace.clip_matrix.slot(layer, col).is_some_and(|s| s.media_path.is_some()) {
+                    continue;
+                }
+                if let Some(id) = self.pad_id(pad) {
+                    hints.entry(id).or_default().2 = self.suggestion_profile(pad);
+                }
+            }
+        }
+        hints
     }
 
     fn suggestion_profile(&self, pad: Pad) -> Option<AssetProfile> {

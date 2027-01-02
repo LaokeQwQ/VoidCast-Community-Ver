@@ -26,13 +26,14 @@ impl Destination {
         Self::Audio,
         Self::Video,
         Self::Network,
+        Self::Tab(Page::Lighting),
         Self::Sharing,
         Self::Tab(Page::Domo),
         Self::Tab(Page::Account),
     ];
 
     fn available(self, offline: bool) -> bool {
-        !offline || !matches!(self, Self::Video | Self::Network | Self::Sharing)
+        !offline || !matches!(self, Self::Video | Self::Network | Self::Sharing | Self::Tab(Page::Lighting))
     }
 
     pub(super) fn page(self) -> Option<Page> {
@@ -83,6 +84,7 @@ impl Destination {
             Self::Tab(Page::General) => "外观 工作台 general preferences",
             Self::Tab(Page::Picture) => "画面 picture",
             Self::Tab(Page::Outputs) => "输出设置 output",
+            Self::Tab(Page::Lighting) => "灯光 灯具 灯控 控台 映射 时间码 学习 通道 联动 lighting fixture footprint universe patch dmx learn controller smpte ltc mtc timecode time code",
             Self::Tab(Page::Domo) => "助手 assistant",
             Self::Output(Channel::Program) => {
                 "主画面输出 分辨率 尺寸 大小 宽度 高度 延迟 延时 program size dimensions resolution stage delay 4k 1080p"
@@ -593,6 +595,10 @@ mod tests {
         assert!(available.contains(&Destination::Audio));
         assert!(!available.contains(&Destination::Network));
         assert!(!available.contains(&Destination::Sharing));
+        for query in ["DMX Learn", "灯具", "灯控", "MTC", "LTC", "timecode"] {
+            assert_eq!(unique_result(&normalize(query), false), Some(Destination::Tab(Page::Lighting)));
+            assert_eq!(unique_result(&normalize(query), true), None);
+        }
         assert!(!available.contains(&Destination::Video));
         assert_eq!(unique_result("ndi input", true), None);
     }

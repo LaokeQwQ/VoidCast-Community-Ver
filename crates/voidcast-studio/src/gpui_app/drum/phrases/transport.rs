@@ -77,6 +77,7 @@ impl VoidCastStudioView {
             Transport::Cancel => drum.queued_phrase().is_some() && !drum.phrase_fill_active(),
             Transport::Start(slot, fill) => {
                 self.drums_enabled()
+                    && self.phrases.project == self.workspace.arena.project_generation
                     && self.phrase_surface_allowed()
                     && !self.workspace.arena.show_test_card
                     && !self.auto_drum.enabled()
@@ -249,9 +250,17 @@ impl VoidCastStudioView {
                     let label = if self.phrases.selected().phrase().is_none() {
                         self.tr(crate::msg::performance::DRAW_HIT_PICK_PRESET_FIRST)
                     } else if !self.phrases.selected().changed {
-                        self.tr(crate::msg::performance::ALREADY_SAVED_COMPUTER)
+                        self.tr(if self.phrases.book.in_show() {
+                            crate::msg::performance::SHOW_BANK_HINT
+                        } else {
+                            crate::msg::performance::ALREADY_SAVED_COMPUTER
+                        })
                     } else {
-                        self.tr(crate::msg::performance::CHOOSE_EMPTY_SLOT_REPLACE_FAVORITE)
+                        self.tr(if self.phrases.book.in_show() {
+                            crate::msg::performance::CHOOSE_EMPTY_SHOW_SLOT
+                        } else {
+                            crate::msg::performance::CHOOSE_EMPTY_SLOT_REPLACE_FAVORITE
+                        })
                     };
                     self.phrases.notify(label);
                     cx.notify();

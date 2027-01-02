@@ -17,7 +17,10 @@ import (
 	"github.com/LaokeQwQ/VoidCast-Community-Ver/internal/transfer"
 )
 
+const manifestFormat = "v2:" + transfer.SignatureAlgorithm
+
 type event struct {
+	Code    string `json:"code,omitempty"`
 	Event   string `json:"event"`
 	Message string `json:"message,omitempty"`
 	Source  string `json:"source,omitempty"`
@@ -26,12 +29,25 @@ type event struct {
 	Path    string `json:"path,omitempty"`
 }
 
+func failure(err error) event {
+	e := event{Event: "error", Message: err.Error()}
+	switch {
+	case errors.Is(err, transfer.ErrPublisherKey):
+		e.Code = "publisher_key"
+	case errors.Is(err, transfer.ErrManifestVersion):
+		e.Code = "manifest_version"
+	case errors.Is(err, transfer.ErrMediaSignature):
+		e.Code = "media_signature"
+	}
+	return e
+}
+
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
-		_ = json.NewEncoder(os.Stdout).Encode(event{Event: "error", Message: err.Error()})
+		_ = json.NewEncoder(os.Stdout).Encode(failure(err))
 		os.Exit(1)
 	}
 }
@@ -63,15 +79,31 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	var cfg transfer.Config
 	fs := flag.NewFlagSet("voidcast-transfer", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	// An installer can check the exact staged helper without a publisher,
+	// a cache directory, a network listener or user preferences.
+	printFormat := fs.Bool("print-format", false, "print supported manifest format and exit")
+	// New Studio passes this before opening any cache or LAN socket. Older
+	// helpers reject the unknown flag instead of silently using an old format.
+	required := fs.String("require-format", manifestFormat, "required manifest format (only "+manifestFormat+")")
 	// Older helpers reject this switch before opening the cache or network.
 	inline := fs.Bool("require-inline-manifest", false, "require signed manifest bytes in the manifest_hex field")
-	key := fs.String("public-key", "", "trusted publisher's base64 Ed25519 public key file")
+	key := fs.String("public-key", "", "trusted publisher's v2 "+transfer.SignatureAlgorithm+" public key file")
 	fs.StringVar(&cfg.Cache, "cache", "", "cache directory")
 	fs.IntVar(&cfg.Workers, "workers", 4, "parallel origin downloads 1-16")
 	fs.StringVar(&cfg.DownloadIP, "download-ip", "0.0.0.0", "origin adapter IPv4")
 	fs.StringVar(&cfg.LANIP, "lan-ip", "0.0.0.0", "private LAN sharing adapter IPv4")
 	fs.BoolVar(&cfg.P2P, "p2p", false, "discover and serve signed cached media on the selected LAN")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *required != manifestFormat {
+		return fmt.Errorf("this transfer helper only supports %s", manifestFormat)
+	}
+	if *printFormat {
+		if len(args) != 1 {
+			return errors.New("use --print-format alone")
+		}
+		_, err := fmt.Fprintln(out, manifestFormat)
 		return err
 	}
 	if !*inline {
@@ -161,7 +193,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 			}
 			e := event{Event: "done", Source: result.Source, Size: result.Size, Path: result.Path}
 			if err != nil {
-				e = event{Event: "error", Message: err.Error()}
+				e = failure(err)
 			}
 			if err := emit(e); err != nil {
 				return err

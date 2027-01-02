@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -87,7 +88,7 @@ func TestStudioPipe(t *testing.T) {
 				t.Fatal(err)
 			}
 			cache := filepath.Join(dir, "cache")
-			args := []string{"--require-inline-manifest", "--cache", cache, "--workers", "4", "--download-ip", "0.0.0.0", "--lan-ip", "0.0.0.0", "--public-key", pub}
+			args := []string{"--require-inline-manifest", "--require-format", "v2:ML-DSA-65", "--cache", cache, "--workers", "4", "--download-ip", "0.0.0.0", "--lan-ip", "0.0.0.0", "--public-key", pub}
 			in, send := io.Pipe()
 			defer send.Close()
 			out, write := io.Pipe()
@@ -199,5 +200,32 @@ func TestEOFWithUnreadStatusPipe(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("unread status kept process alive")
+	}
+}
+
+func TestStudioFormatAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{transfer.ErrPublisherKey, "publisher_key"}, {transfer.ErrManifestVersion, "manifest_version"}, {transfer.ErrMediaSignature, "media_signature"}, {io.EOF, ""},
+	} {
+		e := failure(fmt.Errorf("test: %w", tc.err))
+		if e.Event != "error" || e.Code != tc.code || e.Message == "" {
+			t.Fatalf("wrong event: %+v", e)
+		}
+	}
+	if err := run([]string{"--require-format", "v1"}, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "v2:ML-DSA-65") {
+		t.Fatalf("unexpected format error: %v", err)
+	}
+}
+
+func TestFormatProbeIsOffline(t *testing.T) {
+	var output strings.Builder
+	if err := run([]string{"--print-format"}, nil, &output); err != nil || output.String() != "v2:ML-DSA-65\n" {
+		t.Fatalf("format probe %q: %v", output.String(), err)
+	}
+	if err := run([]string{"--print-format", "--p2p"}, nil, io.Discard); err == nil {
+		t.Fatal("probe accepted an operational flag")
 	}
 }

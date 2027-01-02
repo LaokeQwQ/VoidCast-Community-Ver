@@ -76,6 +76,9 @@ pub enum Density {
     Large,
 }
 
+/// Both authoring toolbars including their border and outside padding.
+pub(crate) const DESK_HEADER: f32 = 90.;
+
 impl Density {
     pub const ALL: [Self; 3] = [Self::Compact, Self::Regular, Self::Large];
 
@@ -87,9 +90,9 @@ impl Density {
             let monitors = (height * 0.26).min(height - chrome - 300.);
             return (height - chrome - monitors).clamp(300., 514.);
         }
-        // The two actual headers (including frame) occupy 90 px. The lower
-        // inspector gets priority over oversized thumbnails on a laptop.
-        let reserved = 90. + 184. + strip_height;
+        // Keep one complete browser card, including the title and buttons,
+        // in view at 720p. The matrix keeps its four-row touch minimum.
+        let reserved = DESK_HEADER + 210. + strip_height;
         let preferred: f32 = match self {
             Self::Compact => 322.,
             Self::Regular => 406.,
@@ -214,6 +217,8 @@ pub struct Preferences {
     pub split_narrow: bool,
     /// Operator display choices only; never export these to the show.
     pub hover_preview: bool,
+    #[serde(default = "default_file_cards")]
+    pub file_library_cards: bool,
     pub fx_library_cards: bool,
     pub hardware_meter: bool,
     pub domo_context: DomoContext,
@@ -226,6 +231,10 @@ pub struct Preferences {
     /// Operator-local live sources, kept out of show files and exports.
     #[serde(default, deserialize_with = "audio::read_sources")]
     pub audio_inputs: Vec<AudioInputSource>,
+}
+
+fn default_file_cards() -> bool {
+    true
 }
 
 impl Default for Preferences {
@@ -246,6 +255,7 @@ impl Default for Preferences {
             laptop_widths: None,
             split_narrow: false,
             hover_preview: true,
+            file_library_cards: true,
             fx_library_cards: false,
             hardware_meter: false,
             domo_context: DomoContext::default(),

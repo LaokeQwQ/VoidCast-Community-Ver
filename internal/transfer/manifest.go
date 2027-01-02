@@ -4,10 +4,7 @@ package transfer
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,17 +15,31 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 const (
-	manifestLimit = 16 << 10
-	assetLimit    = 64 << 30
-	domain        = "VoidCast media v1\n"
+	manifestLimit   = 16 << 10
+	assetLimit      = 64 << 30
+	manifestVersion = 2
+	// SignatureAlgorithm identifies the only accepted signature scheme for v2.
+	SignatureAlgorithm = "ML-DSA-65"
+	mediaContext       = "VoidCast/media/v2"
+)
+
+// Stable error categories are forwarded over the Studio control pipe without
+// parsing human-readable text or exposing publisher material.
+var (
+	ErrPublisherKey    = errors.New("expected an ML-DSA-65 v2 transfer.pub from the publisher")
+	ErrManifestVersion = errors.New("request a new ML-DSA-65 v2 manifest and transfer.pub from the publisher")
+	ErrMediaSignature  = errors.New("asset signature does not match the trusted publisher")
 )
 
 // Asset fields are the signed payload. Filenames are always derived locally.
 type Asset struct {
 	Version   int    `json:"version"`
+	Algorithm string `json:"algorithm"`
 	URL       string `json:"url"`
 	Size      int64  `json:"size"`
 	SHA256    string `json:"sha256"`
@@ -43,8 +54,11 @@ type manifest struct {
 func (a Asset) filename() string { return a.SHA256 + "." + a.Extension }
 
 func (a Asset) validate() error {
-	if a.Version != 1 || a.Size < 1 || a.Size > assetLimit {
-		return errors.New("expected v1 media between 1 byte and 64 GiB")
+	if a.Version != manifestVersion || a.Algorithm != SignatureAlgorithm {
+		return ErrManifestVersion
+	}
+	if a.Size < 1 || a.Size > assetLimit {
+		return errors.New("expected media between 1 byte and 64 GiB")
 	}
 	switch a.Extension {
 	case "mp4", "mov", "mkv", "webm", "avi", "m4v", "hap", "gif", "png", "jpg", "jpeg", "webp", "bmp":
@@ -68,7 +82,7 @@ func (a Asset) validate() error {
 
 func (a Asset) signedBytes() []byte {
 	data, _ := json.Marshal(a)
-	return append([]byte(domain), data...)
+	return data
 }
 
 func (m manifest) encode() []byte {
@@ -76,10 +90,13 @@ func (m manifest) encode() []byte {
 	return append(out, '\n')
 }
 
-func verifyManifest(data []byte, key ed25519.PublicKey) (manifest, error) {
+func verifyManifest(data []byte, key PublisherKey) (manifest, error) {
 	var m manifest
-	if len(key) != ed25519.PublicKeySize || len(data) > manifestLimit || json.Unmarshal(data, &m) != nil {
+	if key.public == nil || len(data) > manifestLimit || json.Unmarshal(data, &m) != nil {
 		return manifest{}, errors.New("expected a signed VoidCast media manifest up to 16 KiB")
+	}
+	if err := m.Asset.validate(); err != nil {
+		return manifest{}, err
 	}
 	// Accept whitespace changes but reject unknown, repeated or alternate field names.
 	var compact bytes.Buffer
@@ -87,10 +104,11 @@ func verifyManifest(data []byte, key ed25519.PublicKey) (manifest, error) {
 	if json.Compact(&compact, data) != nil || !bytes.Equal(compact.Bytes(), canonical) {
 		return manifest{}, errors.New("unexpected manifest fields or encoding, re-export with voidcast-sign")
 	}
-	if !ed25519.Verify(key, m.Asset.signedBytes(), m.Signature) {
-		return manifest{}, errors.New("asset signature does not match the trusted publisher")
+	if len(m.Signature) != mldsa65.SignatureSize ||
+		!mldsa65.Verify(key.public, m.Asset.signedBytes(), []byte(mediaContext), m.Signature) {
+		return manifest{}, ErrMediaSignature
 	}
-	return m, m.Asset.validate()
+	return m, nil
 }
 
 // MaxManifestBytes is the decoded byte limit shared by the Studio pipe,
@@ -172,22 +190,6 @@ func readFileAt(dir, name string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func readKey(path string, size int) ([]byte, error) {
-	data, err := readFile(path, 512)
-	if err != nil {
-		return nil, err
-	}
-	key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(data)))
-	if err != nil || len(key) != size {
-		return nil, errors.New("expected a base64 Ed25519 key")
-	}
-	return key, nil
-}
-
-func LoadPublicKey(path string) (ed25519.PublicKey, error) {
-	return readKey(path, ed25519.PublicKeySize)
-}
-
 // createFile installs publisher outputs once without replacing an existing key or manifest.
 func createFile(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -201,46 +203,6 @@ func createFile(path string, data []byte) error {
 		_ = os.Remove(path)
 	}
 	return err
-}
-
-// GenerateKeys creates one base64 seed for the publisher and one public key for Studio.
-func GenerateKeys(privatePath, publicPath string) error {
-	// Catch a predictable second-output failure before creating a private file.
-	// createFile still uses O_EXCL in case the destination changes after this check.
-	private, err := filepath.Abs(privatePath)
-	if err != nil {
-		return err
-	}
-	public, err := filepath.Abs(publicPath)
-	if err != nil {
-		return err
-	}
-	if private == public {
-		return errors.New("choose distinct private and public output files")
-	}
-	if _, err := os.Lstat(public); err == nil {
-		return fmt.Errorf("public output: %w", os.ErrExist)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	dir, err := os.Stat(filepath.Dir(public))
-	if err != nil {
-		return err
-	}
-	if !dir.IsDir() {
-		return errors.New("public output directory is missing")
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	if err = createFile(privatePath, []byte(base64.StdEncoding.EncodeToString(key.Seed())+"\n")); err != nil {
-		return err
-	}
-	if err = createFile(publicPath, []byte(base64.StdEncoding.EncodeToString(pub)+"\n")); err != nil {
-		return fmt.Errorf("private key created but could not create public key: %w", err)
-	}
-	return nil
 }
 
 // The transfer code checks cancellation during local hashing as well as network I/O.
@@ -270,10 +232,11 @@ func digest(ctx context.Context, r io.Reader, size int64) (string, error) {
 
 // SignFile hashes a local media file without sending it anywhere.
 func SignFile(ctx context.Context, privatePath, input, origin, output string) error {
-	seed, err := readKey(privatePath, ed25519.SeedSize)
+	seed, err := readKey(privatePath, seedPrefix, mldsa65.SeedSize)
 	if err != nil {
 		return err
 	}
+	defer clear(seed)
 	f, err := os.Open(input)
 	if err != nil {
 		return err
@@ -287,14 +250,51 @@ func SignFile(ctx context.Context, privatePath, input, origin, output string) er
 	if err != nil {
 		return err
 	}
-	a := Asset{Version: 1, URL: origin, Size: info.Size(), SHA256: hash, Extension: strings.ToLower(strings.TrimPrefix(filepath.Ext(input), "."))}
+	a := Asset{
+		Version: manifestVersion, Algorithm: SignatureAlgorithm,
+		URL: origin, Size: info.Size(), SHA256: hash,
+		Extension: strings.ToLower(strings.TrimPrefix(filepath.Ext(input), ".")),
+	}
 	if err = a.validate(); err != nil {
 		return err
 	}
-	m := manifest{Asset: a, Signature: ed25519.Sign(ed25519.NewKeyFromSeed(seed), a.signedBytes())}
+	public, private := mldsa65.NewKeyFromSeed((*[mldsa65.SeedSize]byte)(seed))
+	m := manifest{Asset: a, Signature: make([]byte, mldsa65.SignatureSize)}
+	if err := mldsa65.SignTo(private, a.signedBytes(), []byte(mediaContext), true, m.Signature); err != nil {
+		return fmt.Errorf("sign media manifest: %w", err)
+	}
 	data := m.encode()
 	if len(data) > manifestLimit {
 		return errors.New("encoded manifest exceeds 16 KiB")
 	}
+	// Check the exact published representation with the same verifier Studio uses.
+	if _, err := verifyManifest(data, PublisherKey{public}); err != nil {
+		return fmt.Errorf("verify new manifest: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return createFile(output, data)
+}
+
+// VerifyLocal checks the publisher, manifest and local bytes without contacting
+// the origin, starting a LAN listener or writing a cache receipt.
+func VerifyLocal(ctx context.Context, publicPath, manifestPath, mediaPath string) error {
+	key, err := LoadPublicKey(publicPath)
+	if err != nil {
+		return err
+	}
+	data, err := readFile(manifestPath, manifestLimit)
+	if err != nil {
+		return err
+	}
+	m, err := verifyManifest(data, key)
+	if err != nil {
+		return err
+	}
+	f, err := openVerified(ctx, mediaPath, m.Asset)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }

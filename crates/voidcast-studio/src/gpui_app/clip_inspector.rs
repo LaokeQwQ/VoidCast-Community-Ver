@@ -735,8 +735,8 @@ impl VoidCastStudioView {
                         },
                         p,
                         s,
-                        controls.change(|ws, val| ws.arena.clip_opacity = val),
-                        controls.reset(|ws| ws.arena.clip_opacity = 1.0),
+                        controls.change(|ws, val| ws.set_manual_clip_opacity(val)),
+                        controls.reset(|ws| ws.set_manual_clip_opacity(1.0)),
                         None,
                     ))
                     .child(recessed_slider(

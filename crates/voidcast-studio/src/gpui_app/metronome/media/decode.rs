@@ -67,9 +67,31 @@ pub(super) struct Page {
 }
 
 fn read(path: &Path, index: usize, cancel: &AtomicBool) -> Option<Page> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    decode_at(path, index, None, cancel)
+}
+
+// A separate entry point, not a new source type for Program's video lanes.
+// Seek from the operator's exact cursor; the decoded bytes never touch disk.
+pub(super) fn excerpt(path: &Path, ms: u32, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    let name = path.file_name()?.to_str()?;
+    if crate::file_browser::conversion_artifact(path)
+        || name.split('.').any(|part| part.eq_ignore_ascii_case("partial"))
+    {
+        return None;
+    }
+    decode_at(path, 0, Some(ms), cancel).map(|p| p.pcm)
+}
+
+fn decode_at(
+    path: &Path, index: usize, start_ms: Option<u32>, cancel: &AtomicBool,
+) -> Option<Page> {
+    let deadline = Instant::now() + Duration::from_secs(if start_ms.is_some() { 3 } else { 5 });
     let stopped = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
-    let file = portable::open_local_media(path, &stopped)?;
+    let open = || match start_ms {
+        None => portable::open_local_media(path, &stopped),
+        Some(_) => portable::open_local_groove(path, &stopped),
+    };
+    let file = open()?;
     let before = file.metadata().ok()?;
     if stopped() || !before.is_file() || before.len() == 0 {
         return None;
@@ -103,10 +125,17 @@ fn read(path: &Path, index: usize, cancel: &AtomicBool) -> Option<Page> {
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
-        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,mxf,mpeg,mpegts,ogg",
+        if start_ms.is_some() {
+            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,mxf,mpeg,mpegts,ogg,wav,mp3,flac,aac,aiff"
+        } else {
+            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,mxf,mpeg,mpegts,ogg"
+        },
     ])
     .arg("-ss")
-    .arg((index.checked_mul(SECONDS)?).to_string())
+    .arg(match start_ms {
+        Some(ms) => format!("{}.{:03}", ms / 1000, ms % 1000),
+        None => (index.checked_mul(SECONDS)?).to_string(),
+    })
     .arg("-i")
     .arg(source)
     .args([
@@ -173,7 +202,7 @@ fn read(path: &Path, index: usize, cancel: &AtomicBool) -> Option<Page> {
     if stopped() || pcm.len() % 4 != 0 || pcm.len() > LIMIT {
         return None;
     }
-    let after = portable::open_local_media(path, &stopped)?
+    let after = open()?
         .metadata()
         .ok()?;
     portable::same(&before, &after).then_some(Page {

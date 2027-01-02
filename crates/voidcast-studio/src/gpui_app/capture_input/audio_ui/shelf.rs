@@ -72,6 +72,9 @@ impl VoidCastStudioView {
             .p(px(7.))
             .child(top)
             .child(picks);
+        if host.checking().is_some() || host.reconnect_option().is_some() {
+            shelf = shelf.child(self.audio_switch_row(true, cx));
+        }
         if let Some(source) = host.source() {
             let name = source.display_name();
             shelf = shelf
@@ -246,7 +249,7 @@ impl VoidCastStudioView {
                             .child(input.display_name().to_owned()),
                     )
                     .child(
-                        self.body_text(source_details(input, english))
+                        self.body_text(self.input_details(input))
                             .text_size(px(10.5)),
                     )
                     .child(actions),
@@ -266,7 +269,7 @@ impl VoidCastStudioView {
         if let Some(source) = source {
             body = body
                 .child(self.body_text(source.display_name().to_owned()))
-                .child(self.body_text(source_details(source, self.prefs.english)))
+                .child(self.body_text(self.input_details(source)))
                 .child(self.body_text(self.audio_badge()))
                 .child(self.render_audio_levels(false));
         }
@@ -305,7 +308,7 @@ impl VoidCastStudioView {
                     self.body_text(source.display_name().to_owned())
                         .text_color(to_gpui_rgb(self.theme.palette.arena_text())),
                 )
-                .child(self.body_text(source_details(source, self.prefs.english)));
+                .child(self.body_text(self.input_details(source)));
             #[cfg(target_os = "macos")]
             let needs_start = host.needs_output_start(source);
             #[cfg(not(target_os = "macos"))]

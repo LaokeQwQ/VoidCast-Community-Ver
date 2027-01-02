@@ -9,7 +9,6 @@
 mod drums;
 mod phrase_bindings;
 pub use drums::{DrumLoopMode, DrumPadConfig, DrumState, DrumTail, DRUM_PADS};
-#[cfg(any(feature = "gpui-ui", test))]
 pub(crate) use drums::DrumPhrase;
 #[cfg(feature = "gpui-ui")]
 pub(crate) use drums::DrumVariation;
@@ -878,6 +877,8 @@ fn checked_port_name(names: &[String], idx: usize, expected: Option<&str>) -> Re
 
 /// Real OS MIDI hardware host managing `midir` input/output connections & non-blocking RX channel.
 pub struct RealMidiHost {
+    #[cfg(feature = "gpui-ui")]
+    mtc: std::sync::Arc<crate::timecode::Latest>,
     rx: Receiver<LiveMidiPacket>,
     #[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
     tx: SyncSender<LiveMidiPacket>,
@@ -901,6 +902,8 @@ impl RealMidiHost {
         Self {
             rx,
             tx,
+            #[cfg(feature = "gpui-ui")]
+            mtc: Default::default(),
             active_input_name: None,
             active_output_name: None,
             #[cfg(feature = "gpui-ui")]
@@ -928,6 +931,12 @@ impl RealMidiHost {
     /// Returns the name of the currently open MIDI output port, if connected.
     pub fn active_output_name(&self) -> Option<&str> {
         self.active_output_name.as_deref()
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn timecode(&self) -> Option<crate::timecode::Sample> {
+        self.active_input_name.as_ref()?;
+        self.mtc.read()
     }
 
     /// Non-blocking receiver for incoming hardware MIDI packets.
@@ -989,12 +998,16 @@ impl RealMidiHost {
             // inject those events into the controller still in service.
             let (tx, rx) = mpsc::sync_channel(MAX_PENDING_MIDI);
             let callback_tx = tx.clone();
+            let mtc = std::sync::Arc::new(crate::timecode::Latest::default());
+            let callback_mtc = mtc.clone();
+            let mut reader = crate::timecode::MidiReader::default();
             let conn = midi_in
                 .connect(
                     port,
                     "voidcast-midi-in",
                     move |timestamp_us, msg, _| {
                         let received_at = std::time::Instant::now();
+                        reader.receive(msg, received_at, &callback_mtc);
                         if let Ok(raw) = <[u8; 3]>::try_from(msg) {
                             if parse_raw_midi(raw).is_some() {
                                 let _ = callback_tx.try_send(LiveMidiPacket { received_at, timestamp_us, raw });
@@ -1007,6 +1020,7 @@ impl RealMidiHost {
 
             let previous = self.input_conn.replace(conn);
             (self.tx, self.rx) = (tx, rx);
+            self.mtc = mtc;
             self.active_input_name = Some(name.clone());
             if let Some(old) = previous {
                 let _ = old.close();
@@ -1073,6 +1087,8 @@ impl RealMidiHost {
             let _ = prev.close();
         }
         self.active_input_name = None;
+        #[cfg(feature = "gpui-ui")]
+        { self.mtc = Default::default(); }
         // Retire the queue as well as the driver: queued events (and late
         // callbacks holding an old sender) must not reach the next controller.
         (self.tx, self.rx) = mpsc::sync_channel(MAX_PENDING_MIDI);

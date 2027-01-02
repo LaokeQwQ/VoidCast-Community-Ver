@@ -10,6 +10,8 @@ use super::STAGE_COLUMNS;
 use crate::smart_assist::{AssetKind, TrackRole};
 
 mod reprise;
+#[cfg(feature = "gpui-ui")]
+mod auto_runtime;
 pub(crate) use reprise::Reprise;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-//! Opt-in Studio tally v1. The UI owns one writer on the Windows session's
+//! Opt-in Studio tally (VCT1/VCT2). The UI owns one writer on the Windows session's
 //! local namespace. No discovery, background thread, socket, or persistent file.
 #![cfg(windows)]
 
@@ -7,14 +7,17 @@ use std::{
     io,
     net::Ipv4Addr,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, Ordering, fence},
+    sync::atomic::{fence, AtomicU32, Ordering},
 };
 
 const PAGE_READWRITE: u32 = 4;
 const FILE_MAP_WRITE: u32 = 2;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-const SIZE: usize = 128;
+// Keep the original mapping name and a single writer across project changes.
+// VCT1 readers map the first 128 bytes; VCT2 readers map the full page.
+// An old reader rejects the VCT2 magic rather than reporting a partial show.
+pub(super) const SIZE: usize = 160;
 type Words = [AtomicU32; SIZE / 4];
 
 #[link(name = "kernel32")]
@@ -135,7 +138,7 @@ impl Publisher {
         unsafe { self.view.0.cast::<Words>().as_ref() }
     }
 
-    pub(super) fn publish(&mut self, image: &[u8; 128]) {
+    pub(super) fn publish(&mut self, image: &[u8; SIZE]) {
         let words = self.words();
         let odd = self.sequence.wrapping_add(1);
         let even = odd.wrapping_add(1).max(2); // reserve zero for unpublished/closed
@@ -146,7 +149,7 @@ impl Publisher {
             let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
             word.store(u32::from_ne_bytes(bytes), Ordering::Relaxed);
         }
-        // The payload is already little-endian. Publish only after all 31 words.
+        // The payload is already little-endian. Publish only after all payload words.
         words[0].store(even.to_le(), Ordering::Release);
         self.sequence = even;
     }

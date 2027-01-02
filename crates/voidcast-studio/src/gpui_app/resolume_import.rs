@@ -1,6 +1,10 @@
 //! Read-only Resolume migration. Filesystem and XML work stays off the UI thread.
 use super::*;
-use crate::resolume::{Composition, Issue, ROWS, Selection, Source};
+use crate::resolume::{
+    BatchPlan, Composition, Issue, MigrationReport, Selection, Source, TileIndex,
+};
+mod batch;
+mod media;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use voidcast_native::media::LocalMediaPlayer;
@@ -16,13 +20,60 @@ pub(super) struct ImportPanel {
     jobs: usize,
     error: Option<String>,
     confirm: Option<show_guard::Confirmation<(Selection, usize)>>,
+    batch_confirm: Option<show_guard::Confirmation<BatchPlan>>,
+    serial: u64,
+    batch: bool,
+    start: usize,
+    tiles: TileIndex,
+    proxy_job: bool,
+    proxy_folder: Option<PathBuf>,
+    outcome: Option<String>,
+    report: Option<Arc<MigrationReport>>,
+    report_open: bool,
+    report_generation: u64,
+}
+
+impl Drop for ImportPanel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.checking.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl ImportPanel {
+    fn reporting(&self, generation: u64) -> bool {
+        self.report_open && self.report_generation == generation && self.report.is_some()
+    }
+
+    fn refresh_tiles(&mut self) {
+        self.tiles = self
+            .project
+            .as_ref()
+            .map(Composition::tiles)
+            .unwrap_or_default();
+    }
+
+    fn plan(&self, ws: &StudioWorkspace) -> BatchPlan {
+        BatchPlan::new(&self.tiles, ws, self.start, self.selection.apply_fx)
+    }
+
+    fn pages(&self, ws: &StudioWorkspace) -> Vec<Selection> {
+        if self.batch {
+            self.plan(ws).pages
+        } else {
+            vec![self.selection]
+        }
+    }
+
     pub(super) fn reset_confirmation(&mut self) {
         self.confirm = None;
+        self.batch_confirm = None;
+        self.serial = self.serial.wrapping_add(1);
+        self.busy = false;
         if let Some(cancel) = self.checking.take() {
             cancel.store(true, Ordering::Release);
+            self.refresh_tiles();
         }
     }
 
@@ -97,11 +148,18 @@ impl VoidCastStudioView {
         let panel = &mut self.resolume_import;
         panel.reset_confirmation();
         panel.error = None;
-        panel.confirm = None;
+        panel.outcome = None;
+        panel.report_open = false;
+        panel.report = None;
+        panel.proxy_folder = None;
+        panel.start = 0;
+        let serial = panel.serial;
+        let generation = self.workspace.arena.project_generation;
         panel.busy = true;
         if !refresh {
             panel.project = None;
             panel.root = None;
+            panel.batch = false;
         }
         cx.notify();
         cx.spawn(async move |view, cx| {
@@ -114,7 +172,16 @@ impl VoidCastStudioView {
                 .await;
             let _ = view.update(cx, |this, cx| {
                 let panel = &mut this.resolume_import;
+                if panel.serial != serial {
+                    return;
+                }
                 panel.busy = false;
+                if this.workspace.arena.project_generation != generation
+                    || this.drawer != Some(Drawer::Resolume)
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     (Ok(project), root) => {
                         if !refresh
@@ -130,6 +197,7 @@ impl VoidCastStudioView {
                         }
                         panel.root = root;
                         panel.project = Some(project);
+                        panel.refresh_tiles();
                     }
                     (Err(e), _) => panel.error = Some(e),
                 }
@@ -139,80 +207,13 @@ impl VoidCastStudioView {
         .detach();
     }
 
-    fn verify_resolume_page(&mut self, cx: &mut Context<Self>) {
-        let panel = &mut self.resolume_import;
-        if panel.checking.is_some() || panel.busy {
-            return;
-        }
-        let s = panel.selection;
-        let Some(project) = &panel.project else {
-            return;
-        };
-        let Ok(page) = project.page(s) else {
-            return;
-        };
-        let mut jobs = BTreeMap::<PathBuf, Vec<(u16, u16)>>::new();
-        for (slot, clip) in page.clips() {
-            if let Some(path) = clip.source.path() {
-                jobs.entry(path.to_owned()).or_default().push(slot);
-            }
-        }
-        if jobs.is_empty() {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        panel.checking = Some(cancel.clone());
-        panel.checked = 0;
-        panel.jobs = jobs.len();
-        panel.confirm = None;
-        cx.notify();
-        cx.spawn(async move |view, cx| {
-            for (path, slots) in jobs {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let stop = cancel.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        std::panic::catch_unwind(|| check_media(&path, &stop))
-                            .unwrap_or_else(|_| Err("Decoder error".into()))
-                    })
-                    .await;
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                if view
-                    .update(cx, |this, cx| {
-                        let panel = &mut this.resolume_import;
-                        let Some(project) = &mut panel.project else {
-                            return;
-                        };
-                        for slot in slots {
-                            if let Some(clip) = project.decks[s.deck].clips.get_mut(&slot) {
-                                clip.check = Some(result.clone());
-                            }
-                        }
-                        panel.checked += 1;
-                        if panel.checked == panel.jobs {
-                            panel.checking = None;
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
     pub(super) fn prompt_resolume(&mut self, folder: bool, cx: &mut Context<Self>) {
         if self.resolume_import.busy {
             return;
         }
         self.resolume_import.reset_confirmation();
+        let serial = self.resolume_import.serial;
+        let generation = self.workspace.arena.project_generation;
         let prompt = if folder {
             self.tr(crate::msg::resolume_import::LOCATE_MEDIA_FOLDER)
         } else {
@@ -232,10 +233,14 @@ impl VoidCastStudioView {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
+                if this.drawer != Some(Drawer::Resolume)
+                    || this.resolume_import.serial != serial
+                    || this.workspace.arena.project_generation != generation
+                {
+                    return;
+                }
                 if folder {
-                    if let Some(project) = &this.resolume_import.project {
-                        this.load_resolume(project.path.clone(), Some(path), true, cx);
-                    }
+                    this.relink_resolume(path, cx);
                 } else {
                     this.open_resolume(path, cx);
                 }
@@ -245,18 +250,21 @@ impl VoidCastStudioView {
     }
 
     fn import_problem(&self, issue: Issue) -> &'static str {
-        match issue{
-            Issue::Empty=>self.tr(crate::msg::resolume_import::NO_LINKED_FILES_HERE_LOCATE_MEDIA),
-            Issue::OnAir=>self.tr(crate::msg::resolume_import::UNLOCK_AIR_BEFORE_IMPORTING),
-            Issue::Take=>self.tr(crate::msg::resolume_import::WAIT_TRANSITION_FINISH),
-            Issue::Protected=>self.tr(crate::msg::resolume_import::DESTINATION_CONTAINS_PLAYING_PINNED_CLIPS_CHOOSE),
-            Issue::Live=>self.tr(crate::msg::resolume_import::TEMPO_MIX_AFFECT_ALL_DECKS_STOP),
-            Issue::Selection=>self.tr(crate::msg::resolume_import::SELECT_PAGE_AGAIN),
-            Issue::Confirm=>self.tr(crate::msg::resolume_import::CLICK_AGAIN_REPLACE_DECK),
+        match issue {
+            Issue::NoSpace => self.tr(crate::msg::resolume_import::NO_SPACE),
+            Issue::TrackRole => self.tr(crate::msg::resolume_import::INCOMPATIBLE_TRACK),
+            Issue::Empty => self.tr(crate::msg::resolume_import::NO_LINKED_FILES_HERE_LOCATE_MEDIA),
+            Issue::OnAir => self.tr(crate::msg::resolume_import::UNLOCK_AIR_BEFORE_IMPORTING),
+            Issue::Take => self.tr(crate::msg::resolume_import::WAIT_TRANSITION_FINISH),
+            Issue::Protected => self
+                .tr(crate::msg::resolume_import::DESTINATION_CONTAINS_PLAYING_PINNED_CLIPS_CHOOSE),
+            Issue::Live => self.tr(crate::msg::resolume_import::TEMPO_MIX_AFFECT_ALL_DECKS_STOP),
+            Issue::Selection => self.tr(crate::msg::resolume_import::SELECT_PAGE_AGAIN),
+            Issue::Confirm => self.tr(crate::msg::resolume_import::CLICK_AGAIN_REPLACE_DECK),
         }
     }
 
-    fn stage_resolume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stage_resolume(&mut self, cx: &mut Context<Self>) {
         if !self.show_action_allowed(true, cx) {
             return;
         }
@@ -292,28 +300,11 @@ impl VoidCastStudioView {
             cx.notify();
             return;
         }
-        let start = page.target_column;
-        let (_, missing, _) = page.counts();
+        let Ok(report) = project.report(&[panel.selection]) else {
+            return;
+        };
         match page.apply(&mut self.workspace, true) {
-            Ok(total) => {
-                for layer in STAGE_LAYERS {
-                    for col in start..start + DECK_COLUMNS {
-                        self.gpu.clear_slot_media(layer, col);
-                        self.gpu.queue_poster(&self.workspace, (layer, col));
-                    }
-                }
-                // Import builds a new composition; never overwrite the last opened show.
-                self.show_panel = Default::default();
-                self.show_guard.detached();
-                self.reset_show_transients();
-                self.show_drawer(None, window, cx);
-                self.flash(format!(
-                    "Deck {} · {total} {}  ·  {missing} {}",
-                    start / DECK_COLUMNS + 1,
-                    self.tr(crate::msg::resolume_import::READY),
-                    self.tr(crate::msg::resolume_import::OFFLINE_2)
-                ));
-            }
+            Ok(_) => self.finish_resolume(report),
             Err(issue) => self.flash(self.import_problem(issue)),
         }
         cx.notify();
@@ -351,12 +342,55 @@ impl VoidCastStudioView {
         }
     }
 
+    fn import_match(
+        &self,
+        deck: usize,
+        index: u16,
+        (col, row): (u16, u16),
+        raw: &str,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let serial = self.resolume_import.serial;
+        let expected = path.to_owned();
+        self.shared_link_review(
+            format!("avc-match-{deck}-{row}-{col}"),
+            format!("D{}  L{}  C{}", index + 1, row + 1, col + 1),
+            raw,
+            path,
+            move |this, cx| {
+                let panel = &mut this.resolume_import;
+                if serial != panel.serial || panel.busy || panel.checking.is_some() {
+                    return;
+                }
+                let accepted = panel.project.as_mut()
+                    .and_then(|project| project.decks.get_mut(deck))
+                    .and_then(|deck| deck.clips.get_mut(&(col, row)))
+                    .is_some_and(|clip| clip.source.accept_shared(&expected));
+                if accepted {
+                    panel.reset_confirmation();
+                    panel.outcome = None;
+                    panel.report = None;
+                    panel.refresh_tiles();
+                    cx.notify();
+                }
+            },
+            cx,
+        )
+    }
+
     pub(super) fn render_resolume_import(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let panel = &self.resolume_import;
-        let mut content = v_flex().w_full().p(px(20.)).gap(px(12.)).text_size(crate::theme::ui_px(13.));
+        let mut content = v_flex()
+            .w_full()
+            .p(px(20.))
+            .gap(px(12.))
+            .text_size(crate::theme::ui_px(13.));
         if panel.busy {
-            return content.child(self.heading(self.tr(crate::msg::resolume_import::READING_PROJECT_CHECKING_MEDIA)));
+            return content.child(
+                self.heading(self.tr(crate::msg::resolume_import::READING_PROJECT_CHECKING_MEDIA)),
+            );
         }
         if panel.checking.is_some() {
             return content.child(
@@ -365,7 +399,13 @@ impl VoidCastStudioView {
                     .items_center()
                     .child(self.heading(format!(
                         "{}   {} / {}",
-                        self.tr(crate::msg::resolume_import::CHECKING_FIRST_FRAMES),
+                        if panel.proxy_job {
+                            self.tr(crate::msg::resolume_import::PROXY_PROGRESS)
+                        } else if panel.batch {
+                            self.tr(crate::msg::resolume_import::CHECK_BATCH)
+                        } else {
+                            self.tr(crate::msg::resolume_import::CHECKING_FIRST_FRAMES)
+                        },
                         panel.checked,
                         panel.jobs
                     )))
@@ -378,7 +418,7 @@ impl VoidCastStudioView {
                     ),
             );
         }
-        let mut tools = h_flex().gap(px(6.)).items_center().child(
+        let mut tools = h_flex().gap(px(6.)).items_center().flex_wrap().child(
             self.keycap(
                 "avc-open",
                 self.tr(crate::msg::resolume_import::OPEN_COMPOSITION),
@@ -397,17 +437,21 @@ impl VoidCastStudioView {
                     .on_click(cx.listener(|this, _, _, cx| this.prompt_resolume(true, cx))),
                 )
                 .child(
-                    self.keycap("avc-refresh", self.tr(crate::msg::resolume_import::RELOAD), false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(project) = &this.resolume_import.project {
-                                this.load_resolume(
-                                    project.path.clone(),
-                                    this.resolume_import.root.clone(),
-                                    true,
-                                    cx,
-                                );
-                            }
-                        })),
+                    self.keycap(
+                        "avc-refresh",
+                        self.tr(crate::msg::resolume_import::RELOAD),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(project) = &this.resolume_import.project {
+                            this.load_resolume(
+                                project.path.clone(),
+                                this.resolume_import.root.clone(),
+                                true,
+                                cx,
+                            );
+                        }
+                    })),
                 );
         }
         content = content.child(
@@ -417,7 +461,11 @@ impl VoidCastStudioView {
         );
         if let Some(error) = &panel.error {
             return content
-                .child(self.heading(self.tr(crate::msg::resolume_import::COULD_NOT_READ_PROJECT_FOLDER)))
+                .child(
+                    self.heading(
+                        self.tr(crate::msg::resolume_import::COULD_NOT_READ_PROJECT_FOLDER),
+                    ),
+                )
                 .child(
                     self.body_text(error.clone())
                         .text_color(to_gpui_rgb(p.arena_amber())),
@@ -425,12 +473,36 @@ impl VoidCastStudioView {
         }
         let Some(project) = &panel.project else {
             return content
-                .child(self.heading(self.tr(crate::msg::resolume_import::BRING_CLIPS_FROM_RESOLUME_ARENA_AVENUE)))
-                .child(self.body_text(self.tr(crate::msg::resolume_import::OPEN_FILE_INSPECT_ITS_DECKS_SOURCE)))
+                .child(self.heading(
+                    self.tr(crate::msg::resolume_import::BRING_CLIPS_FROM_RESOLUME_ARENA_AVENUE),
+                ))
+                .child(self.body_text(
+                    self.tr(crate::msg::resolume_import::OPEN_FILE_INSPECT_ITS_DECKS_SOURCE),
+                ))
                 .child(self.heading(self.tr(crate::msg::resolume_import::MOVED_ANOTHER_COMPUTER)))
-                .child(self.body_text(self.tr(crate::msg::resolume_import::COMPOSITIONS_STORE_PATHS_USE_MEDIA_MANAGER)))
-                .child(self.body_text(self.tr(crate::msg::resolume_import::CHOOSE_MEDIA_FOLDER_HERE_AMBIGUOUS_MATCHES)));
+                .child(self.body_text(
+                    self.tr(
+                        crate::msg::resolume_import::COMPOSITIONS_STORE_PATHS_USE_MEDIA_MANAGER,
+                    ),
+                ))
+                .child(self.body_text(
+                    self.tr(
+                        crate::msg::resolume_import::CHOOSE_MEDIA_FOLDER_HERE_AMBIGUOUS_MATCHES,
+                    ),
+                ));
         };
+        content = content.child(self.migration_tabs(cx));
+        if let Some(outcome) = &panel.outcome {
+            content = content.child(
+                self.body_text(outcome.clone())
+                    .text_color(to_gpui_rgb(p.arena_amber())),
+            );
+        }
+        if panel.reporting(self.workspace.arena.project_generation) {
+            if let Some(report) = &panel.report {
+                return content.child(self.migration_report(report, cx));
+            }
+        }
         let s = panel.selection;
         let Ok(page) = project.page(s) else {
             return content.child(self.body_text(self.import_problem(Issue::Selection)));
@@ -479,6 +551,10 @@ impl VoidCastStudioView {
                     el.child(self.body_text(format!("↳ {}", root.display())).truncate())
                 }),
         );
+        if panel.batch {
+            return content.child(self.migration_batch(project, cx));
+        }
+        let deck_label = self.tr(crate::msg::shared::DECK);
         let mut deck_list = h_flex()
             .gap(px(5.))
             .items_center()
@@ -491,6 +567,7 @@ impl VoidCastStudioView {
         for (i, d) in project.decks.iter().enumerate().skip(offset).take(5) {
             let text = d.name.chars().take(16).collect::<String>();
             let next = Selection {
+                picture_mask: 0,
                 deck: i,
                 layer_page: 0,
                 column_page: 0,
@@ -516,7 +593,7 @@ impl VoidCastStudioView {
         content = content.child(deck_list);
         let mut row = h_flex().gap(px(6.)).items_center().flex_wrap();
         for (key, start, end, stride) in [
-            ("L", page.row, deck.layers, ROWS),
+            ("L", page.row, deck.layers, page.rows),
             ("C", page.col, deck.columns, DECK_COLUMNS),
         ] {
             let change = |n: u16| {
@@ -547,7 +624,7 @@ impl VoidCastStudioView {
         }
         if let Some(name) = self.workspace.deck_name(s.target) {
             row = row.child(
-                self.body_text(format!("→  Deck {} · {name}", s.target + 1))
+                self.body_text(format!("→  {deck_label} {} · {name}", s.target + 1))
                     .min_w_0()
                     .flex_1()
                     .truncate(),
@@ -562,7 +639,7 @@ impl VoidCastStudioView {
         for target in 0..self.workspace.deck_count() {
             targets = targets.child(self.import_option(
                 format!("avc-target-{target}"),
-                format!("Deck {}", target + 1),
+                format!("{deck_label} {}", target + 1),
                 Selection { target, ..s },
                 cx,
             ));
@@ -585,6 +662,7 @@ impl VoidCastStudioView {
             .filter(|(_, clip)| clip.source.path().is_some())
             .count();
         let mut summary = h_flex()
+            .flex_wrap()
             .gap(px(6.))
             .items_center()
             .child(self.heading(status))
@@ -596,11 +674,19 @@ impl VoidCastStudioView {
                     self.tr(crate::msg::resolume_import::VERIFIED)
                 )))
                 .child(
-                    self.keycap("avc-check", self.tr(crate::msg::resolume_import::TEST_DECODE), false)
-                        .on_click(cx.listener(|this, _, _, cx| this.verify_resolume_page(cx))),
+                    self.keycap(
+                        "avc-check",
+                        self.tr(crate::msg::resolume_import::TEST_DECODE),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.resolume_media(None, cx))),
                 );
         }
-        content = content.child(row).child(targets).child(summary);
+        content = content
+            .child(row)
+            .child(targets)
+            .child(summary)
+            .child(self.migration_options(project, cx));
         let mut options = h_flex().gap(px(6.)).items_center().flex_wrap();
         if let Some(bpm) = project.bpm.filter(|v| (40.0..=240.).contains(v)) {
             options = options.child(
@@ -637,19 +723,19 @@ impl VoidCastStudioView {
             let confirming = panel.confirmed(count);
             let action = if confirming && count == 0 {
                 format!(
-                    "{}  Deck {}",
+                    "{}  {deck_label} {}",
                     self.tr(crate::msg::resolume_import::CONFIRM_IMPORT),
                     s.target + 1
                 )
             } else if confirming {
                 format!(
-                    "{}  Deck {}  ·  {count}",
+                    "{}  {deck_label} {}  ·  {count}",
                     self.tr(crate::msg::resolume_import::CONFIRM_REPLACE),
                     s.target + 1
                 )
             } else {
                 format!(
-                    "{}  {}  →  Deck {}",
+                    "{}  {}  →  {deck_label} {}",
                     self.tr(crate::msg::shared::IMPORT),
                     ready + missing,
                     s.target + 1
@@ -677,13 +763,20 @@ impl VoidCastStudioView {
                 count,
                 confirming,
                 self.workspace.arena.project_generation,
+                panel.serial,
             );
-            options = options.child(button.checked_press(receipt, cx, |this, receipt, w, cx| {
+            options = options.child(button.checked_press(receipt, cx, |this, receipt, _, cx| {
                 if this.resolume_import.selection == receipt.1
+                    && this.drawer == Some(Drawer::Resolume)
+                    && this.resolume_import.serial == receipt.5
+                    && !this.resolume_import.batch
+                    && !this
+                        .resolume_import
+                        .reporting(this.workspace.arena.project_generation)
                     && this.resolume_import.confirmed(receipt.2) == receipt.3
                     && this.workspace.arena.project_generation == receipt.4
                 {
-                    this.stage_resolume(w, cx);
+                    this.stage_resolume(cx);
                 }
             }));
         }
@@ -694,7 +787,10 @@ impl VoidCastStudioView {
             } else {
                 "Ctrl+Shift+S"
             };
-            let warning = crate::msg::resolume_import::IMPORT_REPLACES_DECK_DETACHES_SHOW_CLOSE!(self.locale == Locale::EnUs, save_as = save_as);
+            let warning = crate::msg::resolume_import::IMPORT_REPLACES_DECK_DETACHES_SHOW_CLOSE!(
+                self.locale == Locale::EnUs,
+                save_as = save_as
+            );
             content = content.child(
                 self.body_text(warning)
                     .text_color(to_gpui_rgb(p.arena_amber())),
@@ -702,17 +798,23 @@ impl VoidCastStudioView {
         }
         let message = match state {
             Err(issue) => self.import_problem(issue).to_string(),
-            Ok(0) if ready==0 => self.tr(crate::msg::resolume_import::ONLY_OFFLINE_REFERENCES_HERE_RECONNECT_SHOW).to_owned(),
-            Ok(0) => self.tr(crate::msg::resolume_import::NO_AUTOPLAY_ONLY_TARGET_DECK_REPLACED).to_owned(),
-            Ok(n) => format!("{} {n} {} · {}",
-                self.tr(crate::msg::resolume_import::REPLACES),self.tr(crate::msg::resolume_import::SLOTS_INCLUDING_PRESETS),
+            Ok(0) if ready == 0 => self
+                .tr(crate::msg::resolume_import::ONLY_OFFLINE_REFERENCES_HERE_RECONNECT_SHOW)
+                .to_owned(),
+            Ok(0) => self
+                .tr(crate::msg::resolume_import::NO_AUTOPLAY_ONLY_TARGET_DECK_REPLACED)
+                .to_owned(),
+            Ok(n) => format!(
+                "{} {n} {} · {}",
+                self.tr(crate::msg::resolume_import::REPLACES),
+                self.tr(crate::msg::resolume_import::SLOTS_INCLUDING_PRESETS),
                 self.tr(crate::msg::resolume_import::REWRITES_DECK_MISSING_FILES_KEEP_OFFLINE),
             ),
         };
         content = content.child(self.body_text(message).when(state != Ok(0), |el| {
             el.text_color(to_gpui_rgb(p.arena_amber()))
         }));
-        let layers = (page.row..(page.row + ROWS).min(deck.layers))
+        let layers = (page.row..(page.row + page.rows).min(deck.layers))
             .map(|r| {
                 let Some(layer) = project.layers.get(&r) else {
                     return format!("L{}", r + 1);
@@ -725,28 +827,57 @@ impl VoidCastStudioView {
             })
             .collect::<Vec<_>>()
             .join("    /    ");
-        content=content.child(self.body_text(layers).truncate())
-            .child(self.body_text(format!("{} {} FX  ·  {} {}  ·  {} {}",
-                self.tr(crate::msg::resolume_import::PROJECT_CONTAINS),project.effect_count,project.groups,self.tr(crate::msg::resolume_import::GROUPS),project.audio_tracks,self.tr(crate::msg::resolume_import::AUDIO_REFS))))
-            .child(self.body_text(self.tr(crate::msg::resolume_import::ONLY_VIDEO_IMAGES_ARE_LINKED_AUDIO)));
+        content = content
+            .child(self.body_text(layers).truncate())
+            .child(self.body_text(format!(
+                "{} {} FX  ·  {} {}  ·  {} {}",
+                self.tr(crate::msg::resolume_import::PROJECT_CONTAINS),
+                project.effect_count,
+                project.groups,
+                self.tr(crate::msg::resolume_import::GROUPS),
+                project.audio_tracks,
+                self.tr(crate::msg::resolume_import::AUDIO_REFS)
+            )))
+            .child(self.body_text(
+                self.tr(crate::msg::resolume_import::ONLY_VIDEO_IMAGES_ARE_LINKED_AUDIO),
+            ));
         let mut rows = v_flex().w_full().gap(px(2.));
         for ((c, r), clip) in page.clips() {
             let (label, color) = match &clip.source {
-                Source::Linked(_) => (self.tr(crate::msg::resolume_import::LINKED), p.arena_teal_bright()),
-                Source::Relinked(_) => (self.tr(crate::msg::resolume_import::RELINKED), p.arena_teal_bright()),
+                Source::Linked(_) => (
+                    self.tr(crate::msg::resolume_import::LINKED),
+                    p.arena_teal_bright(),
+                ),
+                Source::Relinked(_) => (
+                    self.tr(crate::msg::resolume_import::RELINKED),
+                    p.arena_teal_bright(),
+                ),
                 Source::Missing => (self.tr(crate::msg::shared::MISSING), p.arena_amber()),
-                Source::Ambiguous => (self.tr(crate::msg::shared::AMBIGUOUS), p.arena_amber()),
+                Source::Ambiguous | Source::Shared(_) => {
+                    (self.tr(crate::msg::shared::AMBIGUOUS), p.arena_amber())
+                }
                 Source::Blocked => (self.tr(crate::msg::resolume_import::BLOCKED), p.arena_red()),
-                Source::Unsupported => (self.tr(crate::msg::resolume_import::UNSUPPORTED), p.arena_muted()),
+                Source::Unsupported => (
+                    self.tr(crate::msg::resolume_import::UNSUPPORTED),
+                    p.arena_muted(),
+                ),
             };
             let (label, color) = match &clip.check {
                 Some(Ok(codec)) => (codec.as_str(), p.arena_teal_bright()),
                 Some(Err(_)) => (self.tr(crate::msg::resolume_import::FAILED), p.arena_red()),
                 None => (label, color),
             };
+            let (label, color) = if clip.proxy().is_some() {
+                (
+                    self.tr(crate::msg::resolume_import::PROXY_READY),
+                    p.arena_teal_bright(),
+                )
+            } else {
+                (label, color)
+            };
             let source = clip
-                .source
-                .path()
+                .usable_path()
+                .or_else(|| clip.source.path())
                 .map(|v| v.display().to_string())
                 .unwrap_or_else(|| clip.original.clone());
             rows = rows.child(
@@ -778,6 +909,19 @@ impl VoidCastStudioView {
                             .child(label.to_owned()),
                     ),
             );
+            if let Source::Shared(path) = &clip.source {
+                rows = rows.child(self.import_match(s.deck, deck.index, (c, r), &clip.original, path, cx));
+            }
+            if let Some(Err(message)) = &clip.proxy {
+                rows = rows.child(
+                    self.body_text(format!(
+                        "{} · {message}",
+                        self.tr(crate::msg::resolume_import::PROXY_FAILED)
+                    ))
+                    .text_color(to_gpui_rgb(p.arena_amber()))
+                    .p(px(8.)),
+                );
+            }
             if let Some(Err(message)) = &clip.check {
                 rows = rows.child(
                     self.body_text(message.clone())

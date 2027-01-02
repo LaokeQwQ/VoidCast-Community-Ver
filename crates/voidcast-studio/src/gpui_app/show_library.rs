@@ -1,5 +1,6 @@
 //! Local project library: inspect before replacing a desk, relink without
 //! replacing it, snapshot and save on a background worker.
+use super::project_bundle::verify;
 use super::show_guard::Confirmation;
 use super::*;
 use crate::resolume::Source;
@@ -8,6 +9,9 @@ use crate::show_file::{self, LoadedShow, Reconnect};
 
 #[derive(Default)]
 pub(super) struct ShowPanel {
+    pub(super) bundle: project_bundle::Panel,
+    preview_check: Option<verify::State>,
+    current_check: Option<verify::State>,
     current: Option<LoadedShow>,
     pending: Option<LoadedShow>,
     changes: Option<Reconnect>,
@@ -53,6 +57,16 @@ impl SaveHint {
 }
 
 impl ShowPanel {
+    pub(super) fn inventory_mut(
+        &mut self, pending: bool,
+    ) -> Option<(&mut LoadedShow, &mut verify::State)> {
+        if pending {
+            self.pending.as_mut().zip(self.preview_check.as_mut())
+        } else {
+            self.current.as_mut().zip(self.current_check.as_mut())
+        }
+    }
+
     #[cfg(windows)]
     pub(super) fn source_hash(&self) -> Option<[u8; 32]> {
         self.current.as_ref().map(|show| show.source_hash)
@@ -60,6 +74,12 @@ impl ShowPanel {
 
     pub(super) fn busy(&self) -> bool {
         self.busy
+    }
+    pub(super) fn recovery_title(&self) -> Option<&str> {
+        self.current.as_ref()?.path.file_stem()?.to_str()
+    }
+    pub(super) fn previewing(&self) -> bool {
+        self.pending.is_some()
     }
     pub(super) fn attached(&self) -> bool {
         self.current.is_some()
@@ -80,7 +100,7 @@ impl ShowPanel {
 }
 
 enum Outcome {
-    Preview(LoadedShow),
+    Preview(LoadedShow, bool),
     Saved(LoadedShow, show_file::EditKey),
     Found(Reconnect),
 }
@@ -104,12 +124,19 @@ impl VoidCastStudioView {
             let _ = view.update(cx, |this, cx| {
                 this.show_panel.busy = false;
                 match result {
-                    Ok(Outcome::Preview(show)) => {
+                    Ok(Outcome::Preview(show, packed)) => {
                         this.show_panel.pending = Some(show);
+                        this.show_panel.preview_check = packed.then(verify::State::default);
+                        if packed {
+                            this.start_inventory_check(true, cx);
+                        }
                     }
                     Ok(Outcome::Saved(show, submitted)) => {
                         // Background I/O may finish several edits after the click.
                         this.show_guard.saved(submitted, &this.workspace);
+                        if !this.show_guard.dirty() {
+                            this.recovery.retire();
+                        }
                         let message = if this.show_guard.dirty() {
                             this.tr(crate::msg::projects::SAVED_SUBMITTED_COPY_LATER_EDITS_ARE)
                         } else {
@@ -117,6 +144,7 @@ impl VoidCastStudioView {
                         };
                         this.show_panel.status = Some(message.into());
                         this.flash(message);
+                        this.show_panel.current_check = None;
                         this.show_panel.current = Some(show);
                     }
                     Ok(Outcome::Found(changes)) => {
@@ -140,8 +168,9 @@ impl VoidCastStudioView {
             return;
         }
         self.show_panel.pending = None;
+        self.show_panel.preview_check = None;
         self.show_job(
-            move || LoadedShow::open(&path, None).map(Outcome::Preview),
+            move || verify::preview(&path, None, false).map(|(show, pack)| Outcome::Preview(show, pack)),
             cx,
         );
     }
@@ -179,8 +208,10 @@ impl VoidCastStudioView {
                     this.open_show_file(path, cx);
                 } else if let Some(project) = &this.show_panel.pending {
                     let show = project.path.clone();
+                    let packed = this.show_panel.preview_check.is_some();
                     this.show_job(
-                        move || LoadedShow::open(&show, Some(&path)).map(Outcome::Preview),
+                        move || verify::preview(&show, Some(&path), packed)
+                            .map(|(show, pack)| Outcome::Preview(show, pack)),
                         cx,
                     );
                 } else {
@@ -274,7 +305,20 @@ impl VoidCastStudioView {
     }
 
     fn confirm_show(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_action_allowed(action == Action::Open, cx) {
+        if !self.show_action_allowed(action == Action::Open, cx)
+            || (action == Action::Open && !self.can_replace_phrase_desk(cx))
+        {
+            return;
+        }
+        if action == Action::Open && self.show_panel.preview_check.as_ref().is_some_and(|s| !s.ready()) {
+            self.show_panel.reset_confirmation();
+            self.flash(self.tr(crate::msg::bundle_verify::LOCK));
+            cx.notify();
+            return;
+        }
+        if action == Action::Save && self.show_panel.current_check.is_some() {
+            self.flash(self.tr(crate::msg::bundle_verify::PROTECT));
+            self.save_show_as(cx);
             return;
         }
         cx.notify();
@@ -294,6 +338,10 @@ impl VoidCastStudioView {
                 let relinked = show
                     .files()
                     .any(|(_, _, _, source)| matches!(source, Source::Relinked(_)));
+                if let Some(state) = &self.show_panel.preview_check {
+                    state.preserve_offline(show, &mut self.workspace);
+                }
+                self.show_panel.current_check = self.show_panel.preview_check.take();
                 self.show_panel.current = self.show_panel.pending.take();
                 if relinked {
                     // The new links are not in the source file yet.
@@ -380,17 +428,56 @@ impl VoidCastStudioView {
                         let n = i + 1;
                         let name = show.name(i)
                             .map(|s| format!("{n:02}   {s}"))
-                            .unwrap_or_else(|| format!("Deck {n}"));
+                            .unwrap_or_else(|| format!("{} {n}", self.tr(crate::msg::shared::DECK)));
                         self.body_text(name).flex_1().min_w_0().truncate()
                     }),
                 )
             }))
     }
 
+    // Show both complete paths: a basename alone cannot disambiguate the
+    // very files this review is meant to distinguish. No filesystem work.
+    pub(super) fn shared_link_review(
+        &self,
+        id: String,
+        coordinates: String,
+        original: &str,
+        candidate: &std::path::Path,
+        accept: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.theme.palette;
+        v_flex()
+            .w_full()
+            .gap(px(4.))
+            .p(px(8.))
+            .bg(to_gpui_rgb(p.arena_well()))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(self.heading(coordinates))
+                    .child(div().flex_1())
+                    .child(
+                        self.keycap(id, self.tr(crate::msg::projects::USE_FOR_SLOT), false)
+                            .on_click(cx.listener(move |this, _, _, cx| accept(this, cx))),
+                    ),
+            )
+            .child(
+                self.body_text(self.tr(crate::msg::projects::REVIEW_SHARED_LINK))
+                    .text_color(to_gpui_rgb(p.arena_amber())),
+            )
+            .child(self.body_text(original.to_owned()))
+            .child(self.body_text(format!("→  {}", candidate.display())))
+    }
+
     pub(super) fn render_show_library(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let panel = &self.show_panel;
         let mut body = v_flex().w_full().p(px(20.)).gap(px(14.)).text_size(crate::theme::ui_px(13.));
+        if panel.bundle.active() {
+            body = body.child(self.render_project_bundle(cx));
+        }
         if panel.busy {
             return body
                 .child(self.heading(self.tr(crate::msg::projects::WORKING_LOCAL_FILES)));
@@ -409,7 +496,7 @@ impl VoidCastStudioView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.save_show_as(cx))),
             );
-            if panel.current.is_some() && panel.pending.is_none() {
+            if panel.current.is_some() && panel.pending.is_none() && panel.current_check.is_none() {
                 let armed = panel.armed(Action::Save);
                 tools = tools.child(
                     self.keycap(
@@ -427,6 +514,10 @@ impl VoidCastStudioView {
                 );
             }
         }
+        tools = tools.child(
+            self.keycap("show-package-folder", self.tr(crate::msg::bundle_verify::OPEN_DIR), false)
+                .on_click(cx.listener(|this, _, _, cx| this.choose_package_directory(cx))),
+        );
         let save_version = show_file::write_version(&self.workspace);
         let version = if panel.current.is_none() && panel.pending.is_none() {
             save_version
@@ -438,10 +529,17 @@ impl VoidCastStudioView {
                 .child(div().flex_1())
                 .child(self.body_text(format!(".voidshow   ·   v{version}"))),
         );
-        if !locked && panel.pending.is_none() && version < save_version
-            && save_version > show_file::CURRENT_VERSION
+        let adds_arrangement = panel.current.as_ref()
+            .is_some_and(|show| show.adds_arrangement(&self.workspace));
+        if !locked && panel.pending.is_none()
+            && (adds_arrangement || (version < save_version && save_version > show_file::CURRENT_VERSION))
         {
-            body = body.child(self.body_text(self.tr(crate::msg::projects::CUSTOM_DECKS_LAYER_ORDER_REQUIRE_V8)).text_color(to_gpui_rgb(p.arena_amber())));
+            let warning = if adds_arrangement {
+                crate::msg::projects::ARRANGEMENT_REQUIRES_V8
+            } else {
+                crate::msg::projects::CUSTOM_DECKS_LAYER_ORDER_REQUIRE_V8
+            };
+            body = body.child(self.body_text(self.tr(warning)).text_color(to_gpui_rgb(p.arena_amber())));
         }
         let confirm_save = !locked && panel.armed(Action::Save)
             && panel.current.is_some() && panel.pending.is_none()
@@ -464,6 +562,9 @@ impl VoidCastStudioView {
                 SaveHint::Untitled.label(self)
             }).text_color(to_gpui_rgb(p.arena_amber())));
         }
+        if self.recovery.enabled && panel.pending.is_none() {
+            body = body.child(self.render_recovery(cx));
+        }
         if let Some(message) = &panel.status {
             body = body.child(
                 self.body_text(message.clone())
@@ -479,6 +580,7 @@ impl VoidCastStudioView {
                 self.keycap("show-dismiss", self.tr(crate::msg::projects::DISCARD_PREVIEW), false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_panel.pending = None;
+                        this.show_panel.preview_check = None;
                         this.show_panel.reset_confirmation();
                         this.show_panel.status = None;
                         cx.notify();
@@ -490,7 +592,12 @@ impl VoidCastStudioView {
                         .on_click(cx.listener(|this, _, _, cx| this.prompt_show(true, cx))),
                 );
             }
-            if !locked && !self.workspace.arena.take_active {
+            if let Some(state) = &panel.preview_check {
+                body = body.child(self.render_inventory(true, state, cx));
+            }
+            if !locked && !self.workspace.arena.take_active
+                && panel.preview_check.as_ref().is_none_or(verify::State::ready)
+            {
                 let label = if panel.armed(Action::Open) {
                     if self.show_guard.dirty() {
                         self.tr(crate::msg::projects::DISCARD_EDITS_LOAD)
@@ -517,6 +624,27 @@ impl VoidCastStudioView {
                 )));
             }
             for (row, col, raw, source) in show.files() {
+                if let Source::Shared(path) = source {
+                    let expected = path.clone();
+                    let old = raw.to_owned();
+                    body = body.child(self.shared_link_review(
+                        format!("preview-match-{row}-{col}"),
+                        format!("D{}  L{}  C{}", col / 10 + 1, row + 1, col % 10 + 1),
+                        raw,
+                        path,
+                        move |this, cx| {
+                            let panel = &mut this.show_panel;
+                            if !panel.busy && panel.pending.as_mut().is_some_and(|show| {
+                                show.accept_shared(row, col, &old, &expected)
+                            }) {
+                                panel.reset_confirmation();
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ));
+                    continue;
+                }
                 let (state, color) = match source {
                     Source::Linked(_) => (self.tr(crate::msg::projects::LINKED), p.arena_teal_bright()),
                     Source::Relinked(_) => (self.tr(crate::msg::projects::RELINKED), p.arena_teal_bright()),
@@ -559,6 +687,12 @@ impl VoidCastStudioView {
         } else {
             body = body.child(self.body_text(self.tr(crate::msg::projects::UNSAVED_CHOOSE_SAVE_CURRENT_AS_CREATE)));
         }
+        if let Some(state) = &panel.current_check {
+            body = body.child(self.render_inventory(false, state, cx));
+        }
+        if !locked && !panel.bundle.active() {
+            body = body.child(self.render_project_bundle(cx));
+        }
         let mut clips = 0;
         let mut offline = 0;
         let mut files = 0;
@@ -595,6 +729,30 @@ impl VoidCastStudioView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.apply_show_reconnect(cx))),
                     );
+                }
+                for (layer, col, raw, path) in changes.held() {
+                    let (layer, col) = (*layer, *col);
+                    let Some(row) = STAGE_LAYERS.iter().position(|l| *l == layer) else {
+                        continue;
+                    };
+                    let expected = path.clone();
+                    let old = raw.clone();
+                    body = body.child(self.shared_link_review(
+                        format!("workspace-match-{layer}-{col}"),
+                        format!("D{}  L{}  C{}", col / 10 + 1, row + 1, col % 10 + 1),
+                        raw,
+                        path,
+                        move |this, cx| {
+                            let panel = &mut this.show_panel;
+                            if !panel.busy && panel.changes.as_mut().is_some_and(|review| {
+                                review.accept_shared(layer, col, &old, &expected)
+                            }) {
+                                panel.reset_confirmation();
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ));
                 }
                 for (_, _, old, new) in changes.changes() {
                     body = body.child(

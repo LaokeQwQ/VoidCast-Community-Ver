@@ -1,6 +1,18 @@
-//! Independent hit regions: the name inspects or previews, the left button
+//! Independent hit regions: the name inspects or previews, the action button
 //! edits a specific rack, and the chevron opens the same menu as right-click.
 use super::*;
+use gpui_component::tooltip::Tooltip;
+
+fn list_icon(kind: u8) -> &'static str {
+    match Group::of(kind) {
+        Group::Motion => "icons/maximize.svg",
+        Group::Filters => "icons/film.svg",
+        Group::Color => "icons/sliders.svg",
+        Group::Space => "icons/layers.svg",
+        Group::Break => "icons/zap.svg",
+        _ => "icons/sparkles.svg",
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -113,8 +125,15 @@ impl VoidCastStudioView {
             p.arena_teal_bright()
         };
         let label = self.fx_short_title(kind);
-        let (_, _, _, description) = self.desk_copy().browser_effects[usize::from(kind)];
+        let (title, _, _, description) = self.desk_copy().browser_effects[usize::from(kind)];
+        let hints = self.surface_hints();
         let cards = target.cards;
+        let side = cards && self.library_height() < 152.;
+        // At 960 x 600 the remaining height after the two tools rows can
+        // be just 36 px. Place the thumbnail beside the controls so the
+        // name, add and destination remain visible and clickable.
+        let side_h = (self.library_height() - 72.).clamp(32., 48.);
+        let side_w = (side_h * 20. / 9.).min((width - 150.).max(58.)).floor();
         let keys: String = DRUM_PADS
             .iter()
             .enumerate()
@@ -154,14 +173,39 @@ impl VoidCastStudioView {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .rounded(px(if cards { 4. } else { 2. }))
-            .bg(to_gpui_rgb(if active {
-                p.arena_control_hover()
-            } else if !cards {
-                p.arena_well()
-            } else {
-                p.arena_control()
-            }))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(to_gpui_hsla_alpha(accent, 0.))
+            .when(active, |b| b.bg(to_gpui_rgb(p.arena_control_hover())))
+            .when(hints, |b| {
+                let tip = self.tr(if self.fx_name_pending() {
+                    crate::msg::effects::SAVE_CANCEL_PRESET_NAME_FIRST
+                } else if let Some(cursor) = cursor {
+                    if cursor.destination.is_some() {
+                        crate::msg::effects::PLACE_FX_LAYER
+                    } else {
+                        crate::msg::effects::LAYER_FULL_SELECT_EMPTY_PAD
+                    }
+                } else if target.key.is_none() {
+                    crate::msg::effects::SELECT_CLIP_USE_ARROW_PICK_TARGET
+                } else if !direct {
+                    crate::msg::effects::CANCEL_QUEUED_SWITCH_EXIT_COMPARISON_BEFORE
+                } else if active {
+                    crate::msg::shared::BYPASS
+                } else if assigned {
+                    crate::msg::shared::ENABLE
+                } else {
+                    match target.scope {
+                        FxScope::Clip => crate::msg::effects::ADD_CLIP,
+                        FxScope::Layer => crate::msg::effects::ADD_LAYER,
+                        FxScope::Composition if self.workspace.arena.audition.draft.is_some() => {
+                            crate::msg::effects::ADD_PREVIEW
+                        }
+                        FxScope::Composition => crate::msg::effects::ADD_PROGRAM,
+                    }
+                });
+                b.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            })
             .child(icon_svg(
                 action_icon,
                 px(14.),
@@ -176,7 +220,6 @@ impl VoidCastStudioView {
                 b.cursor_pointer()
                     .hover(move |b| {
                         b.bg(to_gpui_rgb(p.arena_control_hover()))
-                            .border_1()
                             .border_color(to_gpui_rgb(accent))
                     })
                     .on_click(cx.listener(move |view, ev: &gpui::ClickEvent, window, cx| {
@@ -204,25 +247,47 @@ impl VoidCastStudioView {
                     }
                 }))
         };
+        // The description column starts at the same x for every row, even
+        // when only some effects have drum bindings. Cards keep their entire
+        // footer for the title; never put a tooltip over the sample plate.
+        // In a narrow dock prefer a legible name and key binding to
+        // a second, clipped sentence. The full text lives on hover.
+        let details = !cards && width >= if self.prefs.english { 460. } else { 380. };
         let name = h_flex()
             .id(SharedString::from(format!("fx-tile-{kind}")))
             .flex_1()
             .min_w_0()
             .h_full()
-            .gap(px(4.))
-            .pl(px(5.))
+            .gap(px(if cards { 4. } else { 8. }))
+            .pl(px(6.))
             .items_center()
+            .when(!cards, |row| {
+                row.pr(px(4.)).child(icon_svg(
+                    list_icon(kind),
+                    px(15.),
+                    if active || trial || kind == crate::fx::ids::BEAT_STROBE {
+                        accent
+                    } else {
+                        p.arena_muted()
+                    },
+                ))
+            })
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
+                    .when(details, |title| {
+                        title
+                            .w(px(if self.prefs.english { 128. } else { 86. }))
+                            .flex_shrink_0()
+                    })
+                    .when(!details, |title| title.flex_1())
                     .truncate()
                     .text_size(crate::theme::ui_px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_gpui_rgb(if active { accent } else { p.arena_text() }))
                     .child(label),
             )
-            .when(!cards && width >= 355., |row| {
+            .when(details, |row| {
                 row.child(
                     div()
                         .flex_1()
@@ -237,6 +302,11 @@ impl VoidCastStudioView {
                 row.child(
                     div()
                         .flex_shrink_0()
+                        .when(!cards, |tag| {
+                            tag.px(px(4.))
+                                .rounded(px(3.))
+                                .bg(to_gpui_rgb(p.arena_well()))
+                        })
                         .font_family(crate::theme::mono_family())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(crate::theme::compact_px(11.))
@@ -248,23 +318,34 @@ impl VoidCastStudioView {
                         }),
                 )
             })
-            .when(!cards && self.surface_hints(), |tile| {
-                tile.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(format!("{label} · {description}"))
-                        .build(window, cx)
+            .when(hints, |name| {
+                name.tooltip(move |window, cx| {
+                    Tooltip::element(move |_, _| {
+                        v_flex()
+                            .max_w(px(320.))
+                            .py(px(2.))
+                            .gap(px(3.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(
+                                div()
+                                    .text_color(to_gpui_rgb(p.arena_muted()))
+                                    .child(description),
+                            )
+                    })
+                    .build(window, cx)
                 })
             });
         let controls = h_flex()
-            .w_full()
-            .h(px(if cards { sample::FOOTER } else { 23. }))
-            .flex_shrink_0()
+            .when(!side, |row| row.w_full().flex_shrink_0())
+            .when(side, |row| row.flex_1().min_w_0())
+            .h(px(if side { side_h } else if cards { sample::FOOTER } else { 26. }))
             .items_center()
-            .child(action)
             .child(interactive(name, cx))
+            .child(action)
             .child(
                 h_flex()
                     .id(("fx-destination", usize::from(kind)))
-                    .w(px(22.))
+                    .w(px(if cards { 22. } else { 24. }))
                     .h_full()
                     .flex_shrink_0()
                     .items_center()
@@ -272,10 +353,15 @@ impl VoidCastStudioView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(to_gpui_rgb(p.arena_control_hover())))
+                    .when(hints, |b| {
+                        let tip = self.tr(crate::msg::effects::MORE);
+                        b.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    })
                     .child(icon_svg("icons/chevron-down.svg", px(13.), p.arena_muted()))
                     .studio_choice(cx, popup.clone()),
             );
         v_flex()
+            .when(side, |row| row.flex_row().items_center())
             .id((if cards { "fx-card" } else { "fx-list" }, usize::from(kind)))
             .flex_1()
             .min_w_0()
@@ -297,20 +383,25 @@ impl VoidCastStudioView {
             }))
             .hover(move |style| {
                 style
-                    .border_color(to_gpui_rgb(accent))
+                    .border_color(to_gpui_rgb(if cards || active || trial {
+                        accent
+                    } else {
+                        p.arena_control()
+                    }))
                     .bg(to_gpui_rgb(p.arena_control()))
             })
             .studio_menu(cx, popup)
             .when(cards, |tile| {
                 let thumb = div()
                     .id(("fx-sample", usize::from(kind)))
-                    .w_full()
-                    .h(px(sample::thumb_height(width)))
+                    .when(side, |thumb| thumb.w(px(side_w)).h(px(side_h)))
+                    .when(!side, |thumb| thumb.w_full().h(px(self.fx_card_height(width))))
                     .flex_shrink_0();
                 tile.child(sample::picture(
                     kind,
-                    self.surface_hints() && !self.fx_name_pending(),
+                    sample::policy(self, kind),
                     self.prefs.english,
+                    side.then_some(side_w),
                 ))
                 .child(interactive(thumb, cx))
             })

@@ -48,11 +48,11 @@ fn gain_follows_an_endpoint_and_only_applies_on_request_without_reopening() {
     let worker = Worker::start(&mut panel, true, None, &a);
     assert!(worker.mailbox.auto_gain.load(Ordering::Acquire));
     panel.edit(&b);
-    panel.restore_gain(std::slice::from_ref(&a));
+    panel.restore_profile(std::slice::from_ref(&a), false);
     assert!(!panel.draft.auto_gain);
     panel.edit(&a);
     panel.draft.auto_gain = false;
-    panel.restore_gain(std::slice::from_ref(&a));
+    panel.restore_profile(std::slice::from_ref(&a), false);
     assert!(panel.draft.auto_gain);
     panel.draft.auto_gain = false;
     assert!(worker.mailbox.auto_gain.load(Ordering::Acquire));
@@ -1104,4 +1104,150 @@ fn unarmed_output_cannot_steal_mic_or_discard_a_renamed_warm_tap() {
     assert_eq!(panel.source(), Some(&renamed));
     panel.stop();
     assert!(panel.blocked(&tap, true).is_some());
+}
+
+fn deferred(
+    p: &mut Panel, target: &AudioInputSource, shelf: bool,
+) -> mpsc::SyncSender<Result<Devices, Issue>> {
+    let (tx, result) = mpsc::sync_channel(1);
+    p.pending_switch = Some(switching::Check {
+        input: target.clone(),
+        from_shelf: shelf,
+        scanner: Scanner { result, deadline: Instant::now() + Duration::from_secs(8) },
+    });
+    tx
+}
+
+fn listing(p: &AudioInputSource) -> Devices {
+    Devices {
+        entries: vec![AudioDevice { backend: p.backend, host: p.host.clone(),
+            name: p.device.clone(), label: p.display_name().to_owned() }],
+        skipped: 0,
+    }
+}
+
+#[test]
+fn missing_switch_target_preserves_active_worker_and_old_audio_pad() {
+    let mut panel = Panel::default();
+    let old = input("Mixer", true);
+    let target = input("New input", false);
+    let pad = Some((1, 2, &old));
+    let worker = Worker::start(&mut panel, true, pad, &old);
+    panel.edit(&target);
+    let tx = deferred(&mut panel, &target, false);
+    assert!(panel.poll_switch().is_none());
+    tx.send(Ok(listing(&old))).unwrap();
+    assert!(matches!(panel.poll_switch(), Some(Err(_))));
+    assert_eq!(panel.source(), Some(&old));
+    assert_eq!(panel.observed_pad, Some((1, 2)));
+    assert!(!worker.stopped());
+    assert!(panel.checking().is_none());
+}
+
+#[test]
+fn cancel_or_close_test_invalidates_late_replies() {
+    let mut panel = Panel::default();
+    let old = input("Mixer", true);
+    let target = input("New input", false);
+    panel.enable(&old, true);
+    let worker = Worker::start(&mut panel, true, None, &old);
+    panel.edit(&target);
+    let tx = deferred(&mut panel, &target, false);
+    assert!(!panel.close_monitor());
+    assert!(tx.send(Ok(listing(&target))).is_err());
+    assert!(!worker.stopped());
+    let tx = deferred(&mut panel, &target, true);
+    assert!(!panel.close_monitor());
+    tx.send(Ok(listing(&target))).unwrap();
+    assert_eq!(panel.poll_switch(), Some(Ok((target.clone(), true))));
+    assert!(!worker.stopped());
+    let tx = deferred(&mut panel, &target, true);
+    panel.stop();
+    assert!(tx.send(Ok(listing(&target))).is_err());
+    assert!(panel.poll_switch().is_none());
+    assert!(worker.stopped());
+}
+
+#[test]
+fn failed_open_offers_previous_input_without_auto_restart() {
+    let mut panel = Panel::default();
+    let old = input("Mixer", true);
+    let target = input("Second", false);
+    panel.enable(&old, true);
+    let worker = Worker::start(&mut panel, true, None, &old);
+    panel.enable(&target, false);
+    worker.status.send(Ok(())).unwrap();
+    assert_eq!(panel.poll_with(true, |_| Err(DEVICE_FAILED)), Some(DEVICE_FAILED));
+    assert_eq!(panel.reconnect_option(), Some(&old));
+    assert!(panel.source().is_none());
+    assert_eq!(panel.poll_with(true, |_| panic!("unexpected restart")), None);
+    panel.stop();
+    assert!(panel.reconnect_option().is_none());
+}
+
+#[test]
+fn browsing_audio_pages_never_selects_another_endpoint_or_resets_edits() {
+    let source = input("One", true);
+    let mut panel = Panel::default();
+    // input() builds DirectShow fixtures on Windows; the live panel defaults
+    // to WASAPI and correctly rejects late lists from a different backend.
+    panel.set_backend(source.backend);
+    panel.discovered(Ok(Devices {
+        entries: ["One", "Two", "Three", "Four", "Five", "Six", "Seven"]
+            .into_iter()
+            .map(|name| AudioDevice {
+                backend: source.backend,
+                host: source.host.clone(),
+                name: name.into(),
+                label: name.into(),
+            })
+            .collect(),
+        skipped: 0,
+    }));
+    assert_eq!(panel.profile(), Some(&source));
+    panel.draft.sample_rate_hz = 96_000;
+    panel.draft.set_buffer_samples(256);
+    let edited = panel.draft.clone();
+    panel.browse(3);
+    assert_eq!(panel.page_start(), 3);
+    panel.browse(6);
+    assert_eq!(panel.page_start(), 6);
+    panel.browse(42);
+    assert_eq!(panel.page_start(), 6);
+    assert_eq!(panel.profile(), Some(&edited));
+    assert_eq!(panel.selected, 0);
+    panel.select(6);
+    assert_eq!(panel.profile().unwrap().device, "Seven");
+}
+
+#[test]
+fn selecting_an_endpoint_restores_clock_buffer_mode_gain() {
+    let mut a = input("A", false);
+    a.auto_gain = true;
+    a.sample_rate_hz = 96_000;
+    a.set_buffer_samples(256);
+    let mut panel = Panel::default();
+    panel.edit(&input("A", true));
+    panel.restore_profile(std::slice::from_ref(&a), false);
+    assert_eq!(panel.draft, a);
+}
+
+#[test]
+fn monitor_survives_visual_band_changes_but_expires_with_the_audio_sample() {
+    let mut panel = Panel::default();
+    let source = input("Mixer", false);
+    panel.enable(&source, false);
+    let worker = Worker::start(&mut panel, true, None, &source);
+    let mut analyzer = InputAnalyzer::new(48_000, 1);
+    let signal = analyzer.process(&mut [-0.5, 0.5], &worker.mailbox);
+    worker.mailbox.publish(signal).unwrap();
+    tick(&mut panel, true, None);
+    assert!(panel.testing());
+    let ttl = panel.metronome_with_ttl().unwrap().2;
+    assert_eq!(ttl, SIGNAL_TTL);
+    panel.set_band(BandSelection::Low);
+    assert!(panel.modulation().is_none());
+    assert_eq!(panel.input_levels(), Some((0.5, 0.5)));
+    panel.latest.as_mut().unwrap().captured -= ttl;
+    assert_eq!(panel.input_levels(), None);
 }

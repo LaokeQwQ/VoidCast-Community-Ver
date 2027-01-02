@@ -9,13 +9,19 @@ use std::{
 const WINDOW: Duration = Duration::from_millis(800);
 const IDLE: Duration = Duration::from_secs(1);
 
-// The sender exchanges samples through a try-lock. The receiver already
-// owns its latest-frame slot when recording and needs no second lock.
+// The single sender owns its counter. Publish only a small copy so a
+// simultaneous UI read can delay an update but cannot lose a completion.
 #[derive(Default)]
-pub(super) struct Meter(Mutex<Counter<()>>);
+pub(super) struct Meter(Mutex<Counter<u64>>);
 
-#[derive(Default)]
+pub(super) struct Writer<'a> {
+    meter: &'a Meter,
+    count: Counter<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct Counter<T>(Option<Sample<T>>);
+#[derive(Clone, Copy)]
 struct Sample<T> {
     tag: T,
     start: Instant,
@@ -76,23 +82,34 @@ impl<T: Copy + Eq> Counter<T> {
 }
 
 impl Meter {
-    pub(super) fn frame(&self) {
-        self.record(Instant::now());
-    }
-
-    fn record(&self, now: Instant) {
-        if let Ok(mut slot) = self.0.try_lock() {
-            slot.record(now, (), IDLE, 0.);
+    pub(super) fn writer(&self) -> Writer<'_> {
+        Writer {
+            meter: self,
+            count: Counter::default(),
         }
     }
 
-    pub(super) fn fps(&self) -> Option<f32> {
-        self.read(Instant::now())
+    pub(super) fn fps(&self, epoch: u64) -> Option<f32> {
+        self.read(Instant::now(), epoch)
     }
 
-    fn read(&self, now: Instant) -> Option<f32> {
-        let (_, fps) = self.0.try_lock().ok()?.read(now, IDLE)?;
-        Some(fps as f32)
+    fn read(&self, now: Instant, epoch: u64) -> Option<f32> {
+        let (observed, fps) = self.0.try_lock().ok()?.read(now, IDLE)?;
+        (observed == epoch).then_some(fps as f32)
+    }
+}
+
+impl Writer<'_> {
+    pub(super) fn frame(&mut self, epoch: Option<u64>) {
+        self.record(Instant::now(), epoch);
+    }
+
+    fn record(&mut self, now: Instant, epoch: Option<u64>) {
+        let Some(epoch) = epoch else { return };
+        self.count.record(now, epoch, IDLE, 0.);
+        if let Ok(mut slot) = self.meter.0.try_lock() {
+            *slot = self.count;
+        }
     }
 }
 
@@ -103,19 +120,20 @@ mod tests {
     fn rates_are_local_and_expire_before_a_reconnect() {
         let at = Instant::now();
         let meter = Meter::default();
-        assert_eq!(meter.read(at), None);
+        let mut writer = meter.writer();
+        assert_eq!(meter.read(at, 0), None);
         for i in 0..=20 {
-            meter.record(at + Duration::from_millis(40 * i));
+            writer.record(at + Duration::from_millis(40 * i), Some(0));
         }
-        assert_eq!(meter.read(at + WINDOW), Some(25.));
+        assert_eq!(meter.read(at + WINDOW, 0), Some(25.));
         let reconnect = at + WINDOW + IDLE;
-        assert_eq!(meter.read(reconnect), None);
-        meter.record(reconnect);
-        assert_eq!(meter.read(reconnect), None);
+        assert_eq!(meter.read(reconnect, 0), None);
+        writer.record(reconnect, Some(0));
+        assert_eq!(meter.read(reconnect, 0), None);
         for i in 1..=40 {
-            meter.record(reconnect + Duration::from_millis(20 * i));
+            writer.record(reconnect + Duration::from_millis(20 * i), Some(0));
         }
-        assert_eq!(meter.read(reconnect + WINDOW), Some(50.));
+        assert_eq!(meter.read(reconnect + WINDOW, 0), Some(50.));
     }
 
     #[test]
@@ -153,15 +171,49 @@ mod tests {
     fn sender_keeps_unblended_windows_and_never_waits_for_a_reader() {
         let at = Instant::now();
         let meter = Meter::default();
+        let mut writer = meter.writer();
         for i in 0..=20 {
-            meter.record(at + Duration::from_millis(i * 40));
+            writer.record(at + Duration::from_millis(i * 40), Some(0));
         }
-        for i in 1..=40 {
-            meter.record(at + WINDOW + Duration::from_millis(i * 20));
+        {
+            let _guard = meter.0.lock().unwrap();
+            for i in 1..=39 {
+                writer.record(at + WINDOW + Duration::from_millis(i * 20), Some(0));
+            }
+            assert_eq!(meter.fps(0), None);
         }
-        assert_eq!(meter.read(at + WINDOW * 2), Some(50.));
-        let _guard = meter.0.lock().unwrap();
-        meter.frame();
-        assert_eq!(meter.fps(), None);
+        writer.record(at + WINDOW * 2, Some(0));
+        assert_eq!(meter.read(at + WINDOW * 2, 0), Some(50.));
+    }
+
+    #[test]
+    fn standby_and_old_in_flight_writes_never_seed_a_resumed_rate() {
+        let at = Instant::now();
+        for heartbeats in [0, 1, 5] {
+            let meter = Meter::default();
+            let mut writer = meter.writer();
+            for i in 0..=20 {
+                writer.record(at + Duration::from_millis(i * 40), Some(0));
+            }
+            assert_eq!(meter.read(at + WINDOW, 0), Some(25.));
+            // A pre-standby write completes after the rate epoch changed.
+            // Zero heartbeats means the pending one was already replaced.
+            let late = at + WINDOW + Duration::from_millis(15);
+            writer.record(late, Some(0));
+            assert_eq!(meter.read(late, 1), None);
+            let gap = Duration::from_millis(250);
+            for i in 0..heartbeats {
+                writer.record(late + gap * i, None);
+            }
+            let resumed = late + gap * heartbeats + Duration::from_millis(10);
+            assert_eq!(meter.read(resumed, 1), None);
+            for i in 0..40 {
+                let now = resumed + Duration::from_millis(i * 20);
+                writer.record(now, Some(1));
+                assert_eq!(meter.read(now, 1), None);
+            }
+            writer.record(resumed + WINDOW, Some(1));
+            assert_eq!(meter.read(resumed + WINDOW, 1), Some(50.));
+        }
     }
 }

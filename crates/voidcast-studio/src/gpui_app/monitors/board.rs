@@ -1,6 +1,6 @@
 //! Scene review borrows the lower dock, not a playback bus. The four tiles
-//! are cached posters. The optional composite sketch lives in a private
-//! worker and never grants playback, Preview or output permissions.
+//! are cached posters. A foreground column can run silently in the private
+//! review worker. Neither its pixels nor its transports can go to Program.
 //! Only an explicit, still-current button can hand a column to the real GO.
 mod reprise;
 use super::launch::{BeatWait, hit_after};
@@ -262,7 +262,33 @@ impl VoidCastStudioView {
         }
         self.launch.clear();
         self.gpu.stop_sketch();
-        self.launch.board = Some(Box::new(Board::new(self.review(col))));
+        let mut board = Board::new(self.review(col));
+        if self.column_motion_allowed(&board.seen) {
+            // A blocked review or unsupported input keeps the layer cards.
+            board.sketch = self.start_board_monitor(&board.seen).ok();
+        }
+        self.launch.board = Some(Box::new(board));
+    }
+
+    fn column_motion_allowed(&self, review: &Review) -> bool {
+        self.motion_allowed()
+            && !self.on_air_hold.armed()
+            && !self.auto_previewing()
+            && !self.auto_live()
+            && !self.auto_live_armed()
+            && self.command_surface.is_none()
+            && self.drawer.is_none()
+            && review.block.is_none()
+            && review.check.reprise.is_none()
+    }
+
+    fn start_board_monitor(&mut self, review: &Review) -> Result<u64, SketchError> {
+        let now = Instant::now();
+        if self.column_motion_allowed(review) {
+            self.gpu.start_column_motion(&self.workspace, review.check, self.elapsed_sec, now)
+        } else {
+            self.gpu.start_sketch(&self.workspace, review.check, self.elapsed_sec, now)
+        }
     }
 
     fn board_current(&self, check: &ColumnCheck) -> bool {
@@ -316,6 +342,11 @@ impl VoidCastStudioView {
         }
         if let Some(board) = self.launch.board.as_ref() {
             if let Some(id) = board.sketch {
+                if self.gpu.column_motion(id).is_some() && !self.column_motion_allowed(&board.seen) {
+                    self.cancel_take_on_press();
+                    self.end_board_sketch();
+                    return;
+                }
                 let result = self.gpu.poll_sketch(
                     &self.workspace,
                     &board.seen.check,
@@ -429,12 +460,7 @@ impl VoidCastStudioView {
             if board.sketch.is_some() {
                 self.end_board_sketch();
             } else {
-                match self.gpu.start_sketch(
-                    &self.workspace,
-                    review.check,
-                    self.elapsed_sec,
-                    Instant::now(),
-                ) {
+                match self.start_board_monitor(&review) {
                     Ok(id) => {
                         self.launch.revision = self.launch.revision.wrapping_add(1);
                         if let Some(board) = &mut self.launch.board {
@@ -752,7 +778,11 @@ impl VoidCastStudioView {
                         .justify_center()
                         .text_size(crate::theme::compact_px(12.))
                         .text_color(to_gpui_rgb(p.arena_muted()))
-                        .child(self.tr(crate::msg::outputs::PREPARING_SKETCH)),
+                        .child(self.tr(if board.sketch.and_then(|id| self.gpu.column_motion(id)).is_some() {
+                            crate::msg::outputs::COLUMN_LOADING
+                        } else {
+                            crate::msg::outputs::PREPARING_SKETCH
+                        })),
                 )
             })
             .when_some(image, |el, image| {
@@ -840,10 +870,17 @@ impl VoidCastStudioView {
         let sketch = board.sketch.and_then(|id| self.gpu.sketch_view(id));
         let compact = self.window_size.0 < 1150.;
         let sketching = sketch.is_some();
+        let motion = board.sketch.and_then(|id| self.gpu.column_motion(id));
         let caption = if let Some(block) = board.seen.block {
             block.label(self.prefs.english)
         } else if board.pending() {
             self.tr(crate::msg::outputs::WAITING_BEAT_ESC_CANCEL)
+        } else if let Some(moving) = motion {
+            if moving {
+                self.tr(crate::msg::outputs::COLUMN_MOTION_HINT)
+            } else {
+                self.tr(crate::msg::outputs::COLUMN_POSTER_FALLBACK)
+            }
         } else if let Some((_, files)) = &sketch {
             if *files {
                 self.tr(crate::msg::outputs::POSTERS_NO_WARP)
@@ -862,7 +899,9 @@ impl VoidCastStudioView {
         } else {
             format!(
                 "{} {:02}",
-                if sketching {
+                if motion.is_some() {
+                    self.tr(crate::msg::outputs::COLUMN_MONITOR)
+                } else if sketching {
                     self.tr(crate::msg::outputs::SKETCH)
                 } else {
                     self.tr(crate::msg::outputs::COLUMN)
@@ -905,6 +944,8 @@ impl VoidCastStudioView {
                         "review-sketch",
                         if sketching {
                             self.tr(crate::msg::outputs::LAYERS)
+                        } else if self.column_motion_allowed(&board.seen) {
+                            self.tr(crate::msg::outputs::COLUMN_MONITOR)
                         } else {
                             self.tr(crate::msg::outputs::SKETCH)
                         },

@@ -54,9 +54,9 @@ impl VoidCastStudioView {
             .gap(px(2.))
             .rounded(px(6.))
             .bg(to_gpui_rgb(p.arena_well()));
-        for (next, label) in [
-            (false, self.tr(crate::msg::effects::LIST)),
-            (true, self.tr(crate::msg::effects::CARDS)),
+        for (next, path, label) in [
+            (false, "icons/list.svg", self.tr(crate::msg::effects::LIST)),
+            (true, "icons/grid.svg", self.tr(crate::msg::effects::CARDS)),
         ] {
             let selected = cards == next;
             picker = picker.child(
@@ -66,19 +66,17 @@ impl VoidCastStudioView {
                     } else {
                         "fx-view-list"
                     })
-                    .h(px(21.))
+                    .w(px(26.))
+                    .h(px(24.))
                     .flex_shrink_0()
-                    .px(px(7.))
                     .items_center()
                     .justify_center()
                     .rounded(px(4.))
-                    .text_size(crate::theme::compact_px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgb(if selected {
-                        p.arena_teal_bright()
-                    } else {
-                        p.arena_muted()
-                    }))
+                    .when(self.surface_hints(), |b| {
+                        b.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(label).build(window, cx)
+                        })
+                    })
                     .when(selected, |b| b.bg(to_gpui_rgb(p.arena_control_hover())))
                     .when(!selected, |b| {
                         b.cursor_pointer()
@@ -95,51 +93,18 @@ impl VoidCastStudioView {
                                 }
                             }))
                     })
-                    .child(label),
+                    .child(icon_svg(
+                        path,
+                        px(15.),
+                        if selected {
+                            p.arena_teal_bright()
+                        } else {
+                            p.arena_muted()
+                        },
+                    )),
             );
         }
-        let trial = self.fx_browser.try_kind(&self.workspace).is_some();
-        let narrow = self.fx_panel_width() < if self.prefs.english { 355. } else { 295. };
-        let hint = if placement(&self.workspace).is_some() {
-            self.tr(crate::msg::effects::NAME_PLACE_FX_LAYER)
-        } else if trial {
-            self.tr(crate::msg::effects::NAME_REPLACE_TRIAL)
-        } else if self.workspace.arena.audition.draft.is_some() {
-            self.tr(crate::msg::effects::PREVIEW_STACK)
-        } else if cards {
-            if narrow {
-                self.tr(crate::msg::effects::HOVER_1S)
-            } else {
-                self.tr(crate::msg::effects::HOVER_1S_SAMPLE)
-            }
-        } else if self.fx_scope == FxScope::Composition {
-            if narrow {
-                self.tr(crate::msg::effects::NAME_TRY_FX)
-            } else {
-                self.tr(crate::msg::effects::NAME_PREVIEW_ADD_PROGRAM)
-            }
-        } else {
-            self.tr(crate::msg::effects::ADD_TARGET)
-        };
-        h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(6.))
-            .child(picker)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(crate::theme::compact_px(11.))
-                    .text_color(to_gpui_rgb(if trial {
-                        p.arena_amber_text()
-                    } else {
-                        p.arena_muted()
-                    }))
-                    .child(hint),
-            )
+        picker
     }
 
     pub(in crate::gpui_app) fn render_browser_effects(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -153,7 +118,7 @@ impl VoidCastStudioView {
         let cards = self.prefs.fx_library_cards;
         let mut panel = v_flex()
             .w_full()
-            .p(px(5.))
+            .p(px(if cards && self.library_height() < 152. { 3. } else { 5. }))
             .gap(px(if cards { 5. } else { 1. }));
         let query = self.fx_search.read(cx).value();
         let query = query.trim();
@@ -185,7 +150,11 @@ impl VoidCastStudioView {
         }
 
         let width = self.fx_panel_width();
-        let n = columns(width, en, cards);
+        let n = if cards && self.library_height() < 152. {
+            (((width - 16.) / 240.).floor() as usize).clamp(1, 6)
+        } else {
+            columns(width, en, cards)
+        };
         let tile_width = (width - 10. - (n - 1) as f32 * 4.) / n as f32;
         let grouped = selected == Group::All && query.is_empty();
         let sections = if grouped {
@@ -199,13 +168,16 @@ impl VoidCastStudioView {
                 .copied()
                 .filter(|&id| !grouped || Group::of(id) == group)
                 .collect();
-            if grouped {
+            if grouped && self.fx_show_heading() {
+                let hint = group.hint(en);
                 panel = panel.child(
                     h_flex()
+                        .id(("fx-section", group as usize))
                         .w_full()
-                        .h(px(if cards { 22. } else { 20. }))
+                        .h(px(23.))
                         .flex_shrink_0()
                         .items_center()
+                        .px(px(6.))
                         .gap(px(7.))
                         .child(
                             div()
@@ -215,15 +187,20 @@ impl VoidCastStudioView {
                                 .text_color(to_gpui_rgb(p.arena_text()))
                                 .child(group.name(en)),
                         )
+                        .child(div().flex_1().h(px(1.)).bg(to_gpui_rgb(p.arena_seam())))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .flex_shrink_0()
+                                .font_family(crate::theme::mono_family())
                                 .text_size(crate::theme::compact_px(11.))
-                                .text_color(to_gpui_rgb(p.arena_dim()))
-                                .child(group.hint(en)),
-                        ),
+                                .text_color(to_gpui_rgb(p.arena_muted()))
+                                .child(items.len().to_string()),
+                        )
+                        .when(self.surface_hints(), |row| {
+                            row.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                            })
+                        }),
                 );
             }
             for chunk in items.chunks(n) {
@@ -237,13 +214,7 @@ impl VoidCastStudioView {
                 panel = panel.child(row);
             }
         }
-        panel
-            .child(
-                self.body_text(self.tr(crate::msg::effects::DRAG_PAD_FX_LAYER_SEARCH_ASSIGNED))
-                .text_size(crate::theme::compact_px(11.))
-                .text_color(to_gpui_rgb(p.arena_muted())),
-            )
-            .into_any_element()
+        panel.into_any_element()
     }
 }
 

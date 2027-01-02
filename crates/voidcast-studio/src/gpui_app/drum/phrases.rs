@@ -1,6 +1,6 @@
 //! Operator-only visual FX phrase desk. Three distinct domains:
 //! * drafts: freely editable; at most one private preview
-//! * favorites: explicit writes in the local Studio profile
+//! * saved phrases: explicit writes to the show or the local Studio profile
 //! * program: immutable snapshots accepted only by the transport actions
 use super::phrase_presets::{Preset, Twist};
 use super::phrase_store::PhraseBook;
@@ -20,6 +20,7 @@ mod midi_panel;
 mod packages;
 mod performance;
 mod picker;
+mod project;
 mod surface;
 mod transport;
 
@@ -103,6 +104,9 @@ enum Edit {
     Redo,
     Audition,
     Refresh,
+    Bank(bool),
+    OtherBank,
+    ShowHistory(bool),
     Write(Write),
     Dismiss,
 }
@@ -117,6 +121,7 @@ struct Stroke {
 #[derive(Default)]
 pub(crate) struct PhraseDesk {
     book: PhraseBook,
+    other: Box<project::Alternate>,
     source: Option<Box<borrow::Session>>,
     practice: practice::Practice,
     glide: glide::Glide,
@@ -260,9 +265,13 @@ impl PhraseDesk {
     }
 
     fn dirty_slots(&self) -> u8 {
+        Self::dirty_mask(&self.work)
+    }
+
+    fn dirty_mask(work: &[Draft; 4]) -> u8 {
         // An empty draft would neither be playable nor saveable. It did
         // not delete the favorite; do not block quit for a cleared lane.
-        self.work.iter().enumerate().fold(0, |mask, (i, draft)| {
+        work.iter().enumerate().fold(0, |mask, (i, draft)| {
             mask | (u8::from(draft.changed && draft.phrase().is_some()) << i)
         })
     }
@@ -278,6 +287,7 @@ impl PhraseDesk {
         let next = match edit {
             Edit::Preset(p) => p.build(drum),
             Edit::Capture => self.take_source(drum),
+            Edit::OtherBank => self.other_phrase(self.slot).cloned(),
             Edit::LastTake => self.last_take.clone(),
             Edit::Recall => self.practice.recall_source(drum).recall_phrase(),
             Edit::Groove { strength, swing } => self
@@ -324,12 +334,11 @@ impl PhraseDesk {
 
 impl VoidCastStudioView {
     pub(in crate::gpui_app) fn load_phrase_desk(&mut self) {
-        let book = if self.capture_path.is_none() {
-            PhraseBook::load(&studio_dir())
+        self.phrases = if self.capture_path.is_none() {
+            PhraseDesk::bound(PhraseBook::load(&studio_dir()), &self.workspace)
         } else {
-            PhraseBook::default()
+            PhraseDesk::init(PhraseBook::default(), self.workspace.arena.project_generation)
         };
-        self.phrases = PhraseDesk::init(book, self.workspace.arena.project_generation);
     }
 
     pub(in crate::gpui_app) fn editing_phrases(&self) -> bool {
@@ -413,7 +422,7 @@ impl VoidCastStudioView {
     }
 
     pub(in crate::gpui_app) fn unsaved_phrase_slots(&self) -> u8 {
-        self.phrases.dirty_slots()
+        self.phrases.dirty_slots() | self.phrases.hidden_drafts()
     }
 
     pub(in crate::gpui_app) fn phrase_save_pending(&self) -> bool {
@@ -471,14 +480,12 @@ impl VoidCastStudioView {
     }
 
     pub(in crate::gpui_app) fn sync_phrase_desk(&mut self, dt: f32, cx: &mut Context<Self>) {
+        if self.phrases.project != self.workspace.arena.project_generation {
+            self.reset_show_phrases();
+            return;
+        }
         if self.phrases.pending.is_some() {
             self.poll_book(cx);
-        }
-        let project = self.workspace.arena.project_generation;
-        if self.phrases.project != project {
-            self.dismiss_phrases();
-            self.phrases.project = project;
-            self.phrases.last_take = None;
         }
         if self.phrases.surface == Surface::Closed {
             return;
@@ -655,12 +662,18 @@ impl VoidCastStudioView {
         if !self.editing_phrases() {
             self.toggle_phrases(window, cx);
         }
-        self.edit_phrase(Edit::Select(slots.trailing_zeros() as usize), window, cx);
+        if self.phrases.dirty_slots() == 0 {
+            self.select_phrase_bank(!self.phrases.book.in_show());
+        }
+        let active = self.phrases.dirty_slots();
+        if active != 0 {
+            self.edit_phrase(Edit::Select(active.trailing_zeros() as usize), window, cx);
+        }
     }
 
     fn store_phrase(&mut self, request: Write) {
         let desk = &mut self.phrases;
-        if desk.page == Page::Borrow {
+        if desk.page == Page::Borrow || desk.project != self.workspace.arena.project_generation {
             return;
         }
         let slot = request.slot();
@@ -703,6 +716,15 @@ impl VoidCastStudioView {
         if saved && !desk.confirm_write(request, Instant::now()) {
             return;
         }
+        if desk.book.in_show() {
+            if desk.book.write_show(&mut self.workspace, slot, value) {
+                desk.committed(request);
+                self.show_phrases_changed();
+            } else {
+                desk.notify(crate::msg::get(en, crate::msg::performance::SHOW_SLOT_CHANGED_PICK_AGAIN));
+            }
+            return;
+        }
         match desk.book.submit(slot, value) {
             Ok(()) => desk.pending = Some(request),
             Err(err) => desk.notify(err.label(en)),
@@ -712,7 +734,11 @@ impl VoidCastStudioView {
     fn edit_phrase(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         cx.notify();
-        if !window.is_window_active() || !self.editing_phrases() || !self.phrase_surface_allowed() {
+        if !window.is_window_active()
+            || !self.editing_phrases()
+            || !self.phrase_surface_allowed()
+            || self.phrases.project != self.workspace.arena.project_generation
+        {
             return;
         }
         self.focus_handle.focus(window);
@@ -758,6 +784,14 @@ impl VoidCastStudioView {
                 self.phrases.invalidate();
             }
             Edit::Velocity(v) if [SOFT, MEDIUM, HARD].contains(&v) => self.phrases.ink = v,
+            Edit::Bank(show) => self.select_phrase_bank(show),
+            Edit::ShowHistory(redo) => {
+                if self.phrases.travel_show(&mut self.workspace, redo) {
+                    self.show_phrases_changed();
+                } else {
+                    self.phrases.notify(self.tr(crate::msg::performance::SHOW_SLOT_CHANGED_PICK_AGAIN));
+                }
+            }
             Edit::Write(write) => self.store_phrase(write),
             Edit::Refresh => {
                 if self.phrases.page == Page::Borrow {
@@ -811,6 +845,9 @@ impl VoidCastStudioView {
                         } else {
                             self.tr(crate::msg::performance::ROW_MOVED_TIMING_PRESSURE_KEPT)
                         });
+                    }
+                    if matches!(edit, Edit::OtherBank) {
+                        self.phrases.notify(self.tr(crate::msg::performance::ADDED_DRAFT_UNDO_AVAILABLE));
                     }
                     if matches!(edit, Edit::Recall) {
                         self.phrases.notify(self.tr(crate::msg::performance::LAST_PERFORMANCE_DRAFT_UNDO_GO_BACK));

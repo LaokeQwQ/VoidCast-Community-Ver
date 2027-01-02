@@ -1,9 +1,14 @@
 //! Files: never walk a directory, query drive roots or open a decoder during paint.
 //! Read only the current folder and lay out just the visible rows.
+mod drop_target;
 mod menu;
 mod notices;
 pub(super) use notices::Notice;
 mod path_bar;
+mod places;
+mod preview;
+mod tiles;
+pub(super) use tiles::ShelfDrag;
 
 use super::*;
 use crate::file_browser::{scan_until, FileEntry, QuickRoot};
@@ -15,6 +20,8 @@ use std::sync::{
 #[derive(Default)]
 pub(super) struct Shelf {
     started: bool,
+    places: places::Places,
+    preview: preview::Preview,
     roots_loading: bool,
     pub(super) roots: Vec<QuickRoot>,
     pub(super) samples: Option<PathBuf>,
@@ -48,6 +55,7 @@ impl Shelf {
             return None;
         }
         self.cancel();
+        self.preview.invalidate(true);
         browser.invalidate_selection();
         self.revision = self.revision.wrapping_add(1);
         let flag = Arc::new(AtomicBool::new(false));
@@ -97,9 +105,14 @@ impl Shelf {
         true
     }
 
-    fn index(&mut self) {
+    fn reset_view(&mut self) {
+        self.preview.invalidate(false);
         self.scroll = gpui::UniformListScrollHandle::new();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn index(&mut self) {
+        self.reset_view();
         self.matches.clear();
         let query = self.query.trim().to_lowercase();
         if !query.is_empty() {
@@ -149,20 +162,22 @@ impl Drop for Shelf {
 }
 
 impl VoidCastStudioView {
-    pub(super) fn files_ready(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.arena.browser_tab != ArenaBrowserTab::Files
-            || self.workspace.mode != StudioMode::Authoring
+    pub(super) fn files_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.arena.browser_tab == ArenaBrowserTab::Files
+            && self.workspace.mode == StudioMode::Authoring
         {
-            return;
+            if !self.shelf.started {
+                self.shelf.started = true;
+                self.load_places(cx);
+                self.refresh_roots(cx);
+                self.scan_folder(self.file_browser.current_dir().to_owned(), cx);
+            }
+            if self.shelf.filter(&self.file_search.read(cx).value()) {
+                self.file_browser.invalidate_selection();
+            }
         }
-        if !self.shelf.started {
-            self.shelf.started = true;
-            self.refresh_roots(cx);
-            self.scan_folder(self.file_browser.current_dir().to_owned(), cx);
-        }
-        if self.shelf.filter(&self.file_search.read(cx).value()) {
-            self.file_browser.invalidate_selection();
-        }
+        // Also tick a hidden shelf once to release any previous preview.
+        self.tick_file_preview(window, cx);
     }
 
     pub(super) fn refresh_roots(&mut self, cx: &mut Context<Self>) {
@@ -240,7 +255,7 @@ impl VoidCastStudioView {
         true
     }
 
-    pub(super) fn visible_files(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn visible_files(&self, width: f32, files_first: bool, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let mut list = v_flex()
             .w_full()
@@ -256,7 +271,9 @@ impl VoidCastStudioView {
         }
         if self.file_browser.last_error().is_some() {
             list = list.child(
-                self.body_text(self.tr(crate::msg::clips::FOLDER_UNAVAILABLE_CHECK_PATH_ACCESS_THEN))
+                self.body_text(
+                    self.tr(crate::msg::clips::FOLDER_UNAVAILABLE_CHECK_PATH_ACCESS_THEN),
+                )
                 .text_color(to_gpui_rgb(p.arena_amber())),
             );
         }
@@ -279,144 +296,38 @@ impl VoidCastStudioView {
         let revision = self.shelf.revision;
         // Allocate only the space remaining below the controls. Avoid two
         // wheels moving both the search field and the rows on the first tick.
-        let min_rows = count.min(3);
+        let lesson = self.coach.active && self.beginner_step == guide::FILES;
+        let toolbar = if path_bar::inline_path(width, lesson) { 24. } else { 51. };
+        let suggestions = if files_first { 0. } else { 23. };
+        let search = if self.shelf.search_visible() { 32. } else { 0. };
+        let room = self.library_height() - 16. - toolbar - suggestions - search;
+        let rows = tiles::Rows::new(width, self.prefs.file_library_cards).in_height(room);
+        let row_count = count.div_ceil(rows.columns);
+        let min_rows = row_count.min(((room / rows.height()).floor() as usize).clamp(1, 3));
         let scroll = &self.shelf.scroll;
-        list.flex_1().min_h(px(min_rows as f32 * 23. + 2.)).child(
-            div()
-                .relative()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(
-                    gpui::uniform_list(
-                        SharedString::from(format!("fb-files-{revision}")),
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .filter_map(|row| {
-                                    let idx = this.shelf.original(row)?;
-                                    let entry = this.file_browser.entries().get(idx)?;
-                                    Some(this.file_row(idx, entry, revision, cx))
-                                })
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(scroll.clone())
-                    .size_full(),
-                )
-                .child(gpui_component::scroll::Scrollbar::vertical(scroll)),
-        )
-    }
-
-    fn file_row(
-        &self,
-        idx: usize,
-        entry: &FileEntry,
-        revision: u64,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let p = self.theme.palette;
-
-        let is_dir = entry.kind == FileEntryKind::Dir;
-        let icon = match entry.kind {
-            FileEntryKind::Dir | FileEntryKind::Project => "icons/folder.svg",
-            FileEntryKind::Lyrics => "icons/sparkles.svg",
-            FileEntryKind::Image => "icons/image.svg",
-            FileEntryKind::Video | FileEntryKind::Hap => "icons/film.svg",
-        };
-        let kind_col = match entry.kind {
-            FileEntryKind::Dir => p.arena_muted(),
-            FileEntryKind::Image | FileEntryKind::Project | FileEntryKind::Lyrics => {
-                p.arena_teal_bright()
-            }
-            FileEntryKind::Video | FileEntryKind::Hap => p.arena_amber(),
-        };
-        let size_str: SharedString = if is_dir {
-            "DIR".into()
-        } else if entry.kind == FileEntryKind::Lyrics {
-            "LRC".into()
-        } else {
-            format_bytes(entry.size_bytes).into()
-        };
-        let path = entry.path.clone();
-        let media = matches!(
-            entry.kind,
-            FileEntryKind::Video | FileEntryKind::Image | FileEntryKind::Hap
-        );
-        let is_even = idx.is_multiple_of(2);
-        let view = cx.weak_entity();
-        h_flex()
-            .id(SharedString::from(format!("fb-entry-{idx}")))
-            .w_full()
-            .h(px(23.0))
-            .pl(px(9.0))
-            .pr(px(15.0))
-            .bg(to_gpui_rgb(if is_even {
-                p.arena_well()
-            } else {
-                p.arena_panel()
-            }))
-            .border_b_1()
-            .border_color(to_gpui_rgb(p.arena_seam()))
-            .justify_between()
-            .items_center()
-            .cursor_pointer()
-            .studio_menu(cx, move |menu, window, cx| {
-                let Some(view) = view.upgrade() else {
-                    return menu;
-                };
-                menu::popup(menu, window, cx, &view, idx, revision)
-            })
-            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                if ev.click_count() > 1
-                    || this.shelf.revision != revision
-                    || this.shelf.loading()
-                    || this.workspace.mode != StudioMode::Authoring
-                    || this.workspace.arena.browser_tab != ArenaBrowserTab::Files
-                    || this.midi_routing() != MidiRouting::Perform
-                    || this.drawer.is_some()
-                    || this.workspace.arena.show_shortcuts
-                    || this
-                        .file_browser
-                        .entries()
-                        .get(idx)
-                        .is_none_or(|e| e.path != path)
-                {
-                    return;
-                }
-                this.focus_handle.focus(window);
-                if is_dir {
-                    this.open_folder(path.clone(), window, cx);
-                } else if media {
-                    this.open_browser_media(idx, path.clone(), cx);
-                } else {
-                    this.open_file(&path, cx);
-                }
-                cx.notify();
-            }))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .min_w_0()
-                    .child(icon_svg(icon, px(11.0), kind_col))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(crate::theme::ui_px(11.0))
-                            .text_color(to_gpui_rgb(p.arena_text()))
-                            .truncate()
-                            .child(entry.name.clone()),
-                    ),
-            )
+        list.flex_1()
+            .min_h(px(min_rows as f32 * rows.height() + 2.))
             .child(
                 div()
-                    .font_family(crate::theme::mono_family())
-                    .text_size(crate::theme::ui_px(9.0))
-                    .text_color(to_gpui_rgb(p.arena_muted()))
-                    .flex_shrink_0()
-                    .child(size_str),
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        gpui::uniform_list(
+                            SharedString::from(format!("fb-files-{revision}")),
+                            row_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|row| this.file_row(rows, row, revision, cx))
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(scroll.clone())
+                        .size_full(),
+                    )
+                    .child(gpui_component::scroll::Scrollbar::vertical(scroll)),
             )
     }
 }

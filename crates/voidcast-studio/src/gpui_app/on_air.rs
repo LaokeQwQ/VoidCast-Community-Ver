@@ -61,6 +61,10 @@ pub(super) struct SafetyHold {
 }
 
 impl SafetyHold {
+    pub(super) fn in_progress(&self) -> bool {
+        self.press.is_some() || self.armed() || self.wait_for_up
+    }
+
     pub(super) fn armed(&self) -> bool {
         self.confirm_until.is_some()
     }
@@ -227,6 +231,12 @@ impl ResourceMonitor {
             stop,
             worker,
         }
+    }
+
+    pub(super) fn try_report_sample(&self) -> Option<(Instant, ResourceMetrics)> {
+        let sample = *self.latest.try_read().ok()?;
+        let at = sample.sampled_at?;
+        (at.elapsed() < Duration::from_secs(5)).then_some((at, sample))
     }
 
     pub(super) fn snapshot(&self) -> ResourceMetrics {
@@ -604,7 +614,11 @@ fn inspect_plain_file(path: &Path) -> FileState {
             match crate::resolume::ancestor_metadata(&current) {
                 Ok(m) if crate::resolume::is_link(&m) => return FileState::Unknown,
                 #[cfg(target_os = "macos")]
-                Ok(m) if std::os::macos::fs::MetadataExt::st_flags(&m) & 0x4000_0000 != 0 => {
+                Ok(m)
+                    if crate::smart_assist::portable::mac_dataless(
+                        std::os::macos::fs::MetadataExt::st_flags(&m),
+                    ) =>
+                {
                     return FileState::Unknown;
                 }
                 Ok(m) => {
@@ -1396,6 +1410,7 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn dispatch_program(&mut self) {
+        self.observe_program_pass();
         if self.emergency_cut_latched {
             return;
         }
@@ -1443,7 +1458,7 @@ impl VoidCastStudioView {
         let now = Instant::now();
         if let Some(left) = self.on_air_hold.remaining(now) {
             let millis = left.as_millis();
-            return format!("{label} · {}.{:03} s", millis / 1000, millis % 1000);
+            return format!("{label} · {}.{} s", millis / 1000, (millis % 1000) / 100);
         }
         let hint = self.tr(crate::msg::desk::HOLD_3S);
         if let Some(deadline) = self.on_air_hold.confirm_until {
@@ -1451,7 +1466,7 @@ impl VoidCastStudioView {
                 .saturating_duration_since(now)
                 .as_millis()
                 .div_ceil(1000);
-            return format!("{label} · {hint} ({seconds}s)");
+            return format!("{label} · 2/2 · {seconds}s");
         }
         format!("{label} · {hint}")
     }
@@ -1466,6 +1481,7 @@ impl VoidCastStudioView {
         let ticking = hold.press.is_some() || hold.armed();
         let down = cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
             if window.is_window_active() && this.hold_action() == action {
+                this.cancel_auto_folder();
                 this.on_air_hold.begin(action, Instant::now());
                 cx.notify();
             }
@@ -1593,6 +1609,7 @@ impl VoidCastStudioView {
             HoldAction::Preflight | HoldAction::Reset => self.begin_on_air_preflight(cx),
             HoldAction::Unlock => self.flash(self.tr(crate::msg::desk::RELEASE_THEN_HOLD_AGAIN_3_SECONDS)),
             HoldAction::ConfirmExit => {
+                self.auto_reset();
                 self.workspace.exit_on_air();
                 self.stage_output.set_on_air(false);
                 self.picture_guard.reset();
@@ -1606,8 +1623,10 @@ impl VoidCastStudioView {
         self.launch.clear();
         self.stage_press = Default::default();
         self.emergency_cut_latched = true;
+        self.dmx.set_manual(true);
         self.network_panel.emergency_stop_outputs();
         self.stage_output.close();
+        self.auto_reset();
         self.stop_click_monitor();
         self.output_delay.clear();
         self.output_settings.cancel();
@@ -1635,6 +1654,7 @@ impl VoidCastStudioView {
     }
 
     pub(super) fn begin_on_air_preflight(&mut self, cx: &mut Context<Self>) {
+        self.cancel_auto_folder();
         self.network_panel.meter.cancel();
         self.cancel_safety_gesture();
         if super::beginner_blocks_external_output(self.beginner_practice) {
@@ -1650,6 +1670,7 @@ impl VoidCastStudioView {
             cx.notify();
             return;
         }
+        self.auto_stop();
         self.cancel_pending_warm_stills();
         self.stop_auto_drum();
         self.close_pad_editor();
@@ -1818,6 +1839,7 @@ impl VoidCastStudioView {
                 self.stage_output.set_on_air(true);
                 self.picture_guard.reset();
                 self.drawer = None;
+                self.auto_enter_show();
                 // A change of layout is not consent to start launching from taps.
                 self.launch.clear();
                 self.workspace.arena.show_shortcuts = false;

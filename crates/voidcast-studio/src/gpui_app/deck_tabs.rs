@@ -38,12 +38,26 @@ const SWATCHES: [(&str, &str); TRACK_COLOR_PALETTE.len()] = [
     crate::msg::shared::SILVER,
 ];
 
-fn color(index: Option<u8>, fallback: Color) -> Color {
-    index
-        .and_then(|i| TRACK_COLOR_PALETTE.get(usize::from(i)))
-        .copied()
-        .map(Color::hex)
-        .unwrap_or(fallback)
+// The stored swatch stays unchanged. Like the layer faders, silver and
+// other pale swatches need darker ink on the light rehearsal surface.
+pub(super) fn tab_tint(index: Option<u8>, theme: StudioTheme) -> Color {
+    let Some(&rgb) = index.and_then(|i| TRACK_COLOR_PALETTE.get(usize::from(i))) else {
+        return theme.palette.arena_teal_bright();
+    };
+    let tint = Color::hex(rgb);
+    match theme.mode {
+        crate::theme::ThemeMode::DarkStudio => tint,
+        crate::theme::ThemeMode::WarmLight => Color::rgb(tint.r / 2, tint.g / 2, tint.b / 2),
+    }
+}
+
+pub(super) fn tab_fill(active: bool, hovered: bool) -> f32 {
+    match (active, hovered) {
+        (false, false) => 0.08,
+        (false, true) => 0.14,
+        (true, false) => 0.20,
+        (true, true) => 0.25,
+    }
 }
 
 fn editable(ws: &StudioWorkspace) -> bool {
@@ -166,16 +180,37 @@ fn tab_width(width: f32, count: usize, add: bool) -> f32 {
     ((budget - reserve + 2.) / count).floor().min(132.) - 2.
 }
 
-fn short_title(title: &str, index: usize, width: f32) -> String {
+const TAB_PADDING: f32 = 4.;
+const TAB_MARKER: f32 = 4.;
+const TAB_GAP: f32 = 4.;
+const TAB_INSETS: f32 = 2. * (1. + TAB_PADDING) + TAB_MARKER + TAB_GAP;
+
+pub(super) fn bare_deck_title<'a>(title: &'a str, page: &str) -> &'a str {
+    title
+        .strip_prefix(page)
+        .and_then(|tail| tail.strip_prefix(" · "))
+        .unwrap_or(title)
+}
+
+fn short_title(title: &str, page: &str, index: usize, width: f32) -> String {
     if width < 50. {
         return (index + 1).to_string();
     }
-    let qualifier = format!("Deck {} · ", index + 1);
-    let text = title.strip_prefix(&qualifier).unwrap_or(title);
-    layer_strip::pad_caption(text, width - 10., 11.)
+    let text = bare_deck_title(title, page);
+    let em = f32::from(crate::theme::compact_px(11.));
+    let caption = layer_strip::pad_caption(text, width - TAB_INSETS, em);
+    // Never truncate the number off a generated label.
+    if title == page && caption != page {
+        return (index + 1).to_string();
+    }
+    caption
 }
 
 impl VoidCastStudioView {
+    pub(super) fn deck_page_label(&self, index: usize) -> String {
+        format!("{} {}", self.tr(crate::msg::shared::DECK), index + 1)
+    }
+
     fn inherited_deck_title(&self, index: usize) -> String {
         if let Some(name) = self
             .workspace
@@ -189,26 +224,26 @@ impl VoidCastStudioView {
         match index {
             0 => self.desk_copy().starter_deck_name.to_owned(),
             1 => self.desk_copy().deck_2_name.to_owned(),
-            _ => format!("Deck {}", index + 1),
+            _ => self.deck_page_label(index),
         }
     }
 
-    fn deck_title(&self, index: usize) -> String {
+    pub(super) fn deck_title(&self, index: usize) -> String {
         self.workspace
             .deck_name(index)
             .map(str::to_owned)
             .unwrap_or_else(|| self.inherited_deck_title(index))
     }
 
-    fn deck_tab_hint(&self, index: usize) -> String {
+    pub(super) fn deck_tab_hint(&self, index: usize) -> String {
         let name = self.deck_title(index);
         let detail = Tally::read(&self.workspace, index).label(self.locale == Locale::EnUs);
-        let heading = if name.starts_with(&format!("Deck {}", index + 1)) {
+        let page = self.deck_page_label(index);
+        let mut tip = if name == page || name.starts_with(&format!("{page} · ")) {
             name
         } else {
-            format!("Deck {} · {name}", index + 1)
+            format!("{page} · {name}")
         };
-        let mut tip = heading;
         if let Some(key) = ["[", "]"].get(index) {
             tip.push_str(&format!("  ·  {key}"));
         }
@@ -325,30 +360,22 @@ impl VoidCastStudioView {
         for index in 0..count {
             let active = ws.arena.active_deck == index;
             let name = self.deck_title(index);
-            let tint = color(ws.deck_color(index), p.arena_teal_bright());
+            let tint = tab_tint(ws.deck_color(index), self.theme);
+            let caption = short_title(&name, &self.deck_page_label(index), index, width);
             let owner = cx.weak_entity();
             let tip_owner = owner.clone();
             let mut tab = h_flex()
                 .id(SharedString::from(format!("deck-tab-{index}")))
-                .relative()
                 .flex_shrink_0()
                 .w(px(width))
                 .h(px(21.))
                 .items_center()
-                .justify_center()
                 .rounded(px(5.))
                 .border_1()
-                .border_color(to_gpui_rgb(if active {
-                    p.arena_teal_bright()
-                } else {
-                    p.arena_seam()
-                }))
-                .bg(if active {
-                    to_gpui_hsla_alpha(p.arena_teal(), 0.20)
-                } else {
-                    to_gpui_hsla_alpha(p.arena_control(), 1.)
-                })
-                .px(px(4.))
+                .border_color(to_gpui_hsla_alpha(tint, if active { 1. } else { 0.26 }))
+                .bg(to_gpui_hsla_alpha(tint, tab_fill(active, false)))
+                .px(px(TAB_PADDING))
+                .gap(px(TAB_GAP))
                 .overflow_hidden()
                 .text_size(crate::theme::compact_px(11.))
                 .line_height(px(14.))
@@ -360,22 +387,20 @@ impl VoidCastStudioView {
                 .text_color(to_gpui_rgb(p.arena_text()))
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .child(short_title(&name, index, width)),
+                        .flex_shrink_0()
+                        .w(px(TAB_MARKER))
+                        .h(px(if active { 15. } else { 11. }))
+                        .rounded(px(TAB_MARKER / 2.))
+                        .bg(to_gpui_rgb(tint)),
                 )
-                .when(active || ws.deck_color(index).is_some(), |tab| {
-                    tab.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(4.))
-                            .right(px(4.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(to_gpui_rgb(tint)),
-                    )
-                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_center()
+                        .truncate()
+                        .child(caption),
+                )
                 .tooltip(move |window, cx| {
                     let text = tip_owner
                         .upgrade()
@@ -386,7 +411,10 @@ impl VoidCastStudioView {
             if self.deck_navigation_allowed() {
                 tab = tab
                     .cursor_pointer()
-                    .hover(move |el| el.border_color(to_gpui_rgb(p.arena_teal_bright())))
+                    .hover(move |el| {
+                        el.bg(to_gpui_hsla_alpha(tint, tab_fill(active, true)))
+                            .border_color(to_gpui_hsla_alpha(tint, if active { 1. } else { 0.64 }))
+                    })
                     .stage_control(press::Hit::Deck(index), cx, move |v, event, window, cx| {
                         if event.click_count() <= 1 {
                             v.navigate_page(index, window, cx);

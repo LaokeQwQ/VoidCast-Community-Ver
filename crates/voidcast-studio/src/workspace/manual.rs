@@ -142,11 +142,23 @@ pub(crate) struct PictureRoute {
     capture: Option<(u16, bool)>,
     pub(crate) columns: [Option<u16>; STAGE_LAYERS.len()],
     pub(crate) opacity: [f32; STAGE_LAYERS.len()],
+    // A capture uses the strip fader but never a held pad opacity.
+    pad_gain: [f32; STAGE_LAYERS.len()],
     pub(crate) master: f32,
     pub(crate) crossfader: f32,
 }
 
 impl PictureRoute {
+    pub(crate) fn project_pad(&mut self, index: usize, col: Option<u16>, gain: f32) {
+        self.columns[index] = col;
+        self.pad_gain[index] = gain;
+    }
+
+    pub(crate) fn project_fader(&mut self, index: usize, value: f32) {
+        self.opacity[index] = value.clamp(0., 1.);
+        self.pad_gain[index] = 1.;
+    }
+
     // A capture owns its row even on upload failure. Never reveal a pad
     // behind it. A caption, FX or audio pad is not a backing picture.
     pub(super) fn visible(&self, ws: &StudioWorkspace, index: usize) -> bool {
@@ -173,8 +185,14 @@ impl PictureRoute {
         if live {
             return true;
         }
-        let Some(col) = self.columns[index] else { return false };
-        ws.clip_matrix.slot(layer, col).is_some_and(|s| s.has_media && s.offline_path.is_none())
+        let Some(col) = self.columns[index] else {
+            return false;
+        };
+        self.pad_gain[index] > 0.
+            && ws
+                .clip_matrix
+                .slot(layer, col)
+                .is_some_and(|s| s.has_media && s.offline_path.is_none())
             && ws.picture_pad(layer, col)
             && ws.slot_role_compatible(layer, col)
             && ws.clip_transport((layer, col)).is_some_and(|t| t.opacity > 0.)
@@ -522,6 +540,7 @@ impl StudioWorkspace {
         PictureRoute {
             capture: None,
             columns: STAGE_LAYERS.map(|l| self.running_slot(l).map(|s| s.column)),
+            pad_gain: STAGE_LAYERS.map(|l| self.auto_layer_gain(l)),
             opacity: STAGE_LAYERS.map(|l| {
                 self.clip_matrix.layer_opacity.get(usize::from(l)).copied().unwrap_or(1.)
             }),
@@ -587,7 +606,7 @@ impl StudioWorkspace {
         }
         let before = signals.route(self);
         let mut after = before;
-        after.columns[i] = Some(col);
+        after.project_pad(i, Some(col), 1.);
         before.loses_picture(self, &after)
     }
 
@@ -653,7 +672,7 @@ impl StudioWorkspace {
             }
             picture |= kind != AssetKind::Effect;
             *action = SceneLane::Launch(slot.id);
-            route.columns[i] = Some(col);
+            route.project_pad(i, Some(col), 1.);
         }
         picture.then_some(plan)
     }

@@ -7,6 +7,15 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod effects;
+mod relink;
+pub(crate) use relink::Claims;
+mod migration;
+#[cfg(test)]
+mod migration_tests;
+pub use effects::FxChain;
+pub use migration::{BatchPlan, MigrationReport, Tile, TileIndex};
+
 const MAX_XML: u64 = 32 * 1024 * 1024;
 const MAX_NODES: u32 = 600_000;
 const MAX_CLIPS: usize = 8192;
@@ -26,13 +35,16 @@ pub struct Composition {
     pub default_deck: usize,
     pub decks: Vec<Deck>,
     pub layers: BTreeMap<u16, Layer>,
+    pub fx: FxChain,
     pub effect_count: usize,
+    pub animation_count: usize,
     pub groups: usize,
     pub audio_tracks: usize,
 }
 
 #[derive(Debug)]
 pub struct Layer {
+    pub fx: FxChain,
     pub name: String,
     pub blend: Option<BlendMode>,
     pub opacity: Option<f32>,
@@ -49,8 +61,17 @@ pub struct Deck {
     pub clips: BTreeMap<(u16, u16), Clip>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    pub path: PathBuf,
+    pub size: (u32, u32),
+}
+
 #[derive(Debug)]
 pub struct Clip {
+    pub fx: FxChain,
+    /// A verified proxy is only a proposed replacement until explicit import.
+    pub proxy: Option<Result<Proxy, String>>,
     pub name: String,
     pub size: Option<(u32, u32)>,
     pub original: String,
@@ -63,6 +84,9 @@ pub struct Clip {
 pub enum Source {
     Linked(PathBuf),
     Relinked(PathBuf),
+    /// A proposed match shared by distinct originals. It is NOT a usable
+    /// file until approved for this individual clip.
+    Shared(PathBuf),
     Missing,
     Ambiguous,
     Blocked,
@@ -70,8 +94,14 @@ pub enum Source {
 }
 
 impl Clip {
+    pub fn proxy(&self) -> Option<&Proxy> {
+        self.proxy.as_ref()?.as_ref().ok()
+    }
+
     pub fn usable_path(&self) -> Option<&Path> {
-        if matches!(self.check, Some(Err(_))) {
+        if let Some(proxy) = self.proxy() {
+            Some(proxy.path.as_path())
+        } else if matches!(self.check, Some(Err(_))) {
             None
         } else {
             self.source.path()
@@ -118,6 +148,7 @@ fn title(n: Node<'_, '_>) -> Option<String> {
                 .filter(|s| !s.trim().is_empty() && *s != n.tag_name().name())
         })
         .map(label)
+        .filter(|name| !name.is_empty())
 }
 
 fn dimensions(n: Node<'_, '_>) -> Option<(u32, u32)> {
@@ -168,6 +199,7 @@ fn parse_layer(n: Node<'_, '_>, row: u16) -> Layer {
         .and_then(|v| v.parse().ok())
         .filter(|o| (0.0..=1.0).contains(o));
     Layer {
+        fx: FxChain::read(n),
         name: title(n).unwrap_or_else(|| format!("Layer {}", row + 1)),
         blend,
         opacity,
@@ -195,13 +227,15 @@ fn parse_clip(n: Node<'_, '_>, resolver: &mut Resolver) -> Result<Clip, String> 
     } else {
         "Audio"
     });
-    media_clip(
+    let mut clip = media_clip(
         title(n),
         video.and_then(dimensions),
         filename,
         unsupported,
         resolver,
-    )
+    )?;
+    clip.fx = FxChain::read(n);
+    Ok(clip)
 }
 
 fn media_clip(
@@ -223,7 +257,9 @@ fn media_clip(
     let name =
         title.unwrap_or_else(|| label(original.rsplit(['/', '\\']).next().unwrap_or("Clip")));
     Ok(Clip {
-        name,
+        fx: FxChain::default(),
+        proxy: None,
+        name: if name.is_empty() { "Clip".into() } else { name },
         size,
         original,
         source,
@@ -257,6 +293,7 @@ fn legacy_layer(node: Node<'_, '_>, row: u16) -> Layer {
         .and_then(|v| v.attribute("curValue")?.parse().ok())
         .filter(|o| (0.0..=1.0).contains(o));
     Layer {
+        fx: FxChain::default(),
         name: legacy_title(node).unwrap_or_else(|| format!("Layer {}", row + 1)),
         blend: None,
         opacity,
@@ -501,6 +538,15 @@ impl Composition {
                 v.has_tag_name("AudioFile")
             })
             .count();
+        if root.is_some() {
+            let mut claims = Claims::default();
+            for clip in decks.iter().flat_map(|deck| deck.clips.values()) {
+                claims.observe(&clip.original, &clip.source);
+            }
+            for clip in decks.iter_mut().flat_map(|deck| deck.clips.values_mut()) {
+                claims.defer(&mut clip.source);
+            }
+        }
         Ok(Self {
             path: path.to_owned(),
             name,
@@ -511,6 +557,8 @@ impl Composition {
             decks,
             default_deck,
             effect_count,
+            fx: FxChain::read(comp),
+            animation_count: effects::animation_count(comp),
             groups,
             audio_tracks,
         })
@@ -583,6 +631,17 @@ pub(crate) fn local_reference(value: &str) -> bool {
     })
 }
 
+// Input is a validated, slash-normalized local reference. A Windows
+// drive on Unix (or a POSIX root on Windows) is only an offline identifier.
+// Never pass it to absolute(), join() or filesystem probes on this host.
+pub(crate) fn foreign_absolute_reference(reference: &str) -> bool {
+    if cfg!(windows) {
+        reference.starts_with('/')
+    } else {
+        reference.contains(':')
+    }
+}
+
 pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -608,7 +667,7 @@ pub(crate) fn system_temp_root(path: &Path) -> Option<PathBuf> {
     let link = fs::read_link(path).ok()?;
     (fs::symlink_metadata(private).ok()?.is_dir()
         && (link == target || link == Path::new("private").join(name)))
-        .then_some(target)
+    .then_some(target)
 }
 
 pub(crate) fn ancestor_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
@@ -708,12 +767,7 @@ impl Resolver {
 
     fn lookup(&self, reference: &str) -> Source {
         let source = Path::new(reference);
-        let foreign = if cfg!(windows) {
-            reference.starts_with('/')
-        } else {
-            reference.contains(':')
-        };
-        if !foreign {
+        if !foreign_absolute_reference(reference) {
             let p = self.base.join(source);
             if p.to_str().is_some()
                 && plain_path(&p)
@@ -767,10 +821,16 @@ pub struct Selection {
     pub target: usize,
     pub apply_bpm: bool,
     pub apply_layers: bool,
+    pub apply_fx: bool,
+    /// Zero denotes the legacy four-lane single-page layout. A batch
+    /// explicitly records the mask of picture-capable target tracks.
+    pub picture_mask: u8,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Issue {
+    NoSpace,
+    TrackRole,
     Selection,
     OnAir,
     Take,
@@ -785,6 +845,7 @@ pub const ROWS: u16 = STAGE_LAYERS.len() as u16;
 pub struct Page<'a> {
     pub deck: &'a Deck,
     pub row: u16,
+    pub rows: u16,
     pub col: u16,
     pub target_column: u16,
     pub selection: Selection,
@@ -794,9 +855,13 @@ pub struct Page<'a> {
 impl Composition {
     pub fn page(&self, selection: Selection) -> Result<Page<'_>, Issue> {
         let deck = self.decks.get(selection.deck).ok_or(Issue::Selection)?;
+        if selection.picture_mask >= 1 << ROWS {
+            return Err(Issue::Selection);
+        }
+        let rows = selection.rows();
         let row = selection
             .layer_page
-            .checked_mul(ROWS)
+            .checked_mul(rows)
             .ok_or(Issue::Selection)?;
         let col = selection
             .column_page
@@ -811,6 +876,7 @@ impl Composition {
         Ok(Page {
             deck,
             row,
+            rows,
             col,
             target_column: selection.target as u16 * DECK_COLUMNS,
             selection,
@@ -819,13 +885,34 @@ impl Composition {
     }
 }
 
+impl Selection {
+    pub fn rows(self) -> u16 {
+        if self.picture_mask == 0 {
+            ROWS
+        } else {
+            self.picture_mask.count_ones() as u16
+        }
+    }
+    fn targets(self) -> impl Iterator<Item = usize> {
+        (0..STAGE_LAYERS.len())
+            .filter(move |idx| self.picture_mask == 0 || self.picture_mask & (1 << idx) != 0)
+    }
+}
+
 impl<'a> Page<'a> {
+    fn target_index(&self, row: u16) -> Result<usize, Issue> {
+        self.selection
+            .targets()
+            .nth((row - self.row) as usize)
+            .ok_or(Issue::Selection)
+    }
+
     pub fn clips(&self) -> impl Iterator<Item = ((u16, u16), &'a Clip)> + '_ {
         let start = self.row;
         self.deck
             .clips
             .range((self.col, 0)..(self.col + DECK_COLUMNS, 0))
-            .filter(move |((_, r), _)| (start..start + ROWS).contains(r))
+            .filter(move |((_, r), _)| (start..start + self.rows).contains(r))
             .map(|(&k, v)| (k, v))
     }
 
@@ -838,7 +925,7 @@ impl<'a> Page<'a> {
                 Source::Linked(_) | Source::Relinked(_) if clip.usable_path().is_some() => {
                     files += 1
                 }
-                Source::Missing | Source::Ambiguous => missing += 1,
+                Source::Missing | Source::Ambiguous | Source::Shared(_) => missing += 1,
                 _ => skipped += 1,
             }
         }
@@ -854,7 +941,7 @@ impl<'a> Page<'a> {
         if ws.mode != StudioMode::Authoring || ws.tally.structural_locked || ws.tally.on_air {
             return Err(Issue::OnAir);
         }
-        if ws.arena.take_active || ws.arena.take_target.is_some() {
+        if ws.arena.take_active || ws.arena.take_returning || ws.arena.take_target.is_some() {
             return Err(Issue::Take);
         }
         // The source is independent of the current show. Recheck the exact
@@ -883,6 +970,19 @@ impl<'a> Page<'a> {
                 replace += 1;
             }
         }
+        // A default L4 is often an FX track. Single-page mode keeps the
+        // original arrangement and advertises the conflict before commit.
+        for ((_, row), clip) in self.clips() {
+            if clip.usable_path().is_some() {
+                let layer = STAGE_LAYERS[self.target_index(row)?];
+                if !ws
+                    .track_role(layer)
+                    .is_some_and(|role| crate::smart_assist::AssetKind::Video.fits(role))
+                {
+                    return Err(Issue::TrackRole);
+                }
+            }
+        }
         // Layer controls and tempo affect every deck, unlike imported clips.
         if (self.selection.apply_layers || self.selection.apply_bpm)
             && STAGE_LAYERS
@@ -909,7 +1009,12 @@ impl<'a> Page<'a> {
         }
         draft.arena.imported_names[dest] = Some(self.deck.name.clone());
         draft.arena.imported_layers[dest] = Default::default();
-        for (idx, model) in STAGE_LAYERS.into_iter().enumerate() {
+        for (idx, model) in self
+            .selection
+            .targets()
+            .map(|i| STAGE_LAYERS[i])
+            .enumerate()
+        {
             draft.arena.imported_layers[dest][model as usize] = self
                 .project
                 .layers
@@ -922,10 +1027,10 @@ impl<'a> Page<'a> {
         }
         let mut total = 0;
         for ((c, r), clip) in self.clips() {
-            let layer = STAGE_LAYERS[(r - self.row) as usize];
+            let layer = STAGE_LAYERS[self.target_index(r)?];
             let col = self.target_column + c - self.col;
             let Some(path) = clip.usable_path() else {
-                if matches!(clip.source, Source::Missing | Source::Ambiguous) {
+                if clip.source.pending() {
                     let raw = clip.original.replace('\\', "/");
                     let path = if raw.contains(':') || raw.starts_with('/') {
                         raw
@@ -943,9 +1048,32 @@ impl<'a> Page<'a> {
                         .slot_mut(layer, col)
                         .ok_or(Issue::Selection)?;
                     slot.label = clip.name.clone();
+                    if path.len() > MAX_PATH_BYTES {
+                        return Err(Issue::Selection);
+                    }
                     slot.offline_path = Some(path);
+                    slot.clip_effects = self
+                        .mapped_fx(r, clip)
+                        .into_iter()
+                        .map(|(_, fx)| fx.clone())
+                        .collect();
                 }
                 continue;
+            };
+            if path.as_os_str().len() > MAX_PATH_BYTES {
+                return Err(Issue::Selection);
+            }
+            let (size, codec) = if let Some(proxy) = clip.proxy() {
+                (Some(proxy.size), "h264".to_owned())
+            } else {
+                (
+                    clip.size,
+                    clip.check
+                        .as_ref()
+                        .and_then(|v| v.as_ref().ok())
+                        .cloned()
+                        .unwrap_or_else(|| ext(path).to_ascii_uppercase()),
+                )
             };
             draft
                 .place_slot_media(
@@ -953,18 +1081,21 @@ impl<'a> Page<'a> {
                     col,
                     path.to_string_lossy().into_owned(),
                     clip.name.to_owned(),
-                    clip.check
-                        .as_ref()
-                        .and_then(|v| v.as_ref().ok())
-                        .cloned()
-                        .unwrap_or_else(|| ext(path).to_ascii_uppercase()),
-                    clip.size.unwrap_or_default(),
+                    codec,
+                    size.unwrap_or_default(),
                 )
-                .map_err(|_| Issue::Selection)?;
-            // File type is only a container hint. Never invent missing dimensions.
-            if let Some(slot) = draft.clip_matrix.slot_mut(layer, col) {
-                slot.media_dims = clip.size;
-            }
+                .map_err(|_| Issue::TrackRole)?;
+            // Never invent missing dimensions or write global FX.
+            let slot = draft
+                .clip_matrix
+                .slot_mut(layer, col)
+                .ok_or(Issue::Selection)?;
+            slot.media_dims = size;
+            slot.clip_effects = self
+                .mapped_fx(r, clip)
+                .into_iter()
+                .map(|(_, fx)| fx.clone())
+                .collect();
             total += 1;
         }
         for offset in 0..DECK_COLUMNS {
@@ -976,7 +1107,10 @@ impl<'a> Page<'a> {
                 .or_else(|| {
                     self.deck
                         .clips
-                        .range((self.col + offset, self.row)..(self.col + offset, self.row + ROWS))
+                        .range(
+                            (self.col + offset, self.row)
+                                ..(self.col + offset, self.row + self.rows),
+                        )
                         .any(|(_, clip)| clip.usable_path().is_some())
                         .then(|| format!("{} · {}", self.deck.name, self.col + offset + 1))
                 });
@@ -991,7 +1125,12 @@ impl<'a> Page<'a> {
             }
         }
         if self.selection.apply_layers {
-            for (offset, target) in STAGE_LAYERS.into_iter().enumerate() {
+            for (offset, target) in self
+                .selection
+                .targets()
+                .map(|i| STAGE_LAYERS[i])
+                .enumerate()
+            {
                 if let Some(layer) = self.project.layers.get(&(self.row + offset as u16)) {
                     if let Some(blend) = layer.blend {
                         draft.arena.layer_strips[target as usize].blend = blend;
@@ -1192,7 +1331,12 @@ mod tests {
         assert_eq!(ws.clip_matrix.slots, before);
         assert_eq!(page.apply(&mut ws, true), Ok(1));
         for column in [10, 14] {
-            assert!(ws.clip_matrix.slot(3, column).unwrap().clip_effects.is_empty());
+            assert!(ws
+                .clip_matrix
+                .slot(3, column)
+                .unwrap()
+                .clip_effects
+                .is_empty());
         }
         assert_eq!(ws.arena.layer_effects[2], [preset]);
     }

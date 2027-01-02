@@ -9,7 +9,7 @@ use std::io::Write;
 
 pub(crate) const MAX_BYTES: u64 = 1_048_576;
 
-/// Refuse an import if even the embedded lyrics alone cannot fit. This
+/// Refuse an import if embedded documents alone cannot fit. This
 /// lower bound is independent of the eventual save location, file references
 /// and edited labels. Count compact JSON bytes, including escaping and timing
 /// records, without cloning documents or allocating an output buffer on the UI.
@@ -30,6 +30,13 @@ pub(crate) fn lyric_fits(ws: &StudioWorkspace, pad: &LyricVisual) -> bool {
     }
 
     let mut budget = Remaining(MAX_BYTES);
+    if ws.auto_show.as_ref().is_some_and(|timeline| {
+        serde_json::to_writer(&mut budget, timeline).is_err()
+    }) || ws.drum_phrases.as_ref().is_some_and(|slots| {
+        serde_json::to_writer(&mut budget, slots).is_err()
+    }) {
+        return false;
+    }
     std::iter::once(pad)
         .chain(
             ws.clip_matrix

@@ -16,6 +16,8 @@ impl VoidCastStudioView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let enabled = enabled && (!self.phrases.book.busy() || matches!(edit, Edit::Dismiss));
+        let revision = self.phrases.revision;
+        let project = self.phrases.project;
         self.keycap(id, label, active)
             .h(px(if self.window_size.1 < 700. { 26. } else { 30. }))
             .px(px(if self.window_size.0 < 1150. { 7. } else { 11. }))
@@ -24,7 +26,10 @@ impl VoidCastStudioView {
             .when(!enabled, |v| v.opacity(0.42).cursor_default())
             .when(enabled, |v| {
                 v.on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                    if !matches!(edit, Edit::Write(_)) || ev.click_count() == 1 {
+                    if project == this.workspace.arena.project_generation
+                        && revision == this.phrases.revision
+                        && (!matches!(edit, Edit::Write(_)) || ev.click_count() == 1)
+                    {
                         this.edit_phrase(edit, window, cx);
                     }
                 }))
@@ -41,6 +46,7 @@ impl VoidCastStudioView {
         let p = self.theme.palette;
         let enabled = self.transport_ready(action);
         let surface = self.phrases.surface;
+        let show = self.phrases.book.in_show();
         let project = self.phrases.project;
         let active = enabled && matches!(action, Transport::Start(_, false));
         let live = surface == Surface::Live;
@@ -72,6 +78,7 @@ impl VoidCastStudioView {
                     if action == Transport::Stop
                         || (ev.click_count() == 1
                             && surface == this.phrases.surface
+                            && show == this.phrases.book.in_show()
                             && project == this.workspace.arena.project_generation)
                     {
                         this.submit_transport(action, window, cx);
@@ -155,7 +162,12 @@ impl VoidCastStudioView {
         } else if !live && desk.work[i].changed {
             (self.tr(crate::msg::performance::DRAFT), p.arena_amber_text())
         } else if desk.book.get(i).is_some() {
-            (self.tr(crate::msg::performance::SAVED), p.arena_text())
+            let status = if desk.book.in_show() {
+                crate::msg::performance::IN_SHOW
+            } else {
+                crate::msg::performance::SAVED
+            };
+            (self.tr(status), p.arena_text())
         } else {
             (self.tr(crate::msg::shared::EMPTY_QUICK_PREVIEW), p.arena_muted())
         }
@@ -295,11 +307,32 @@ impl VoidCastStudioView {
         let dirty = desk.phrases.work[i].changed;
         let exists = desk.phrases.book.get(i).is_some();
         let writable = desk.phrases.book.writable() && !active;
-        let mut menu = context_ui::panel(menu, p, desk.tr(crate::msg::performance::LOCAL_PHRASE), LETTERS[i]);
+        let show = desk.phrases.book.in_show();
+        let heading = if show {
+            crate::msg::performance::SHOW_PHRASE
+        } else {
+            crate::msg::performance::LOCAL_PHRASE
+        };
+        let mut menu = context_ui::panel(menu, p, desk.tr(heading), LETTERS[i]);
         menu = menu
             .item(item(
                 context_ui::action(p, "icons/grid.svg", desk.tr(crate::msg::performance::EDIT_DRAFT), ""),
                 Edit::Select(i),
+            ))
+            .item(item(
+                context_ui::action(
+                    p,
+                    "icons/grid.svg",
+                    desk.tr(if show {
+                        crate::msg::performance::DRAFT_FROM_LOCAL
+                    } else {
+                        crate::msg::performance::DRAFT_FROM_SHOW
+                    }),
+                    LETTERS[i],
+                )
+                .disabled(desk.phrases.other_phrase(i).is_none()
+                    || desk.phrases.other_phrase(i) == desk.phrases.work[i].phrase()),
+                Edit::OtherBank,
             ))
             .item(item(
                 context_ui::action(
@@ -326,6 +359,19 @@ impl VoidCastStudioView {
                     .disabled(desk.phrases.work[i].phrase().is_none()),
                 Edit::Empty,
             ));
+        for (redo, label) in [
+            (false, crate::msg::performance::UNDO_SHOW_PHRASE),
+            (true, crate::msg::performance::REDO_SHOW_PHRASE),
+        ] {
+            if let Some(slot) = desk.phrases.book.history_slot(redo) {
+                let protected = desk.workspace.arena.drum.phrase_protected(slot as u64 + 1);
+                menu = menu.item(item(
+                    context_ui::action(p, "icons/history.svg", desk.tr(label), LETTERS[slot])
+                        .disabled(protected || desk.phrases.work[slot].changed),
+                    Edit::ShowHistory(redo),
+                ));
+            }
+        }
         if active {
             return menu.separator().item(
                 context_ui::action(
@@ -356,7 +402,11 @@ impl VoidCastStudioView {
                 context_ui::danger(
                     p,
                     "icons/trash.svg",
-                    desk.tr(crate::msg::performance::REMOVE_FAVORITE),
+                    desk.tr(if show {
+                        crate::msg::performance::REMOVE_SHOW_PHRASE
+                    } else {
+                        crate::msg::performance::REMOVE_FAVORITE
+                    }),
                     LETTERS[i],
                 )
                 .disabled(!exists || !writable),
@@ -414,7 +464,11 @@ impl VoidCastStudioView {
         if let Some((request, _)) = desk.confirm.filter(|(_, until)| *until > now) {
             return (
                 if matches!(request, Write::Delete(_)) {
-                    self.tr(crate::msg::performance::CONFIRM_REMOVAL_ESC_CANCEL)
+                    self.tr(if desk.book.in_show() {
+                        crate::msg::performance::CONFIRM_REMOVE_SHOW_PHRASE
+                    } else {
+                        crate::msg::performance::CONFIRM_REMOVAL_ESC_CANCEL
+                    })
                 } else {
                     self.tr(crate::msg::performance::CONFIRM_REPLACEMENT_ESC_CANCEL)
                 },
@@ -575,6 +629,8 @@ impl VoidCastStudioView {
             } else {
                 self.tr(crate::msg::shared::REPLACE_SURFACE)
             }
+        } else if !saved && desk.book.in_show() {
+            self.tr(crate::msg::performance::ADD_SHOW_PHRASE)
         } else if !saved {
             self.tr(crate::msg::shared::SAVE_SURFACE)
         } else if target.is_some() && changed {
@@ -583,6 +639,8 @@ impl VoidCastStudioView {
             self.tr(crate::msg::performance::COPY)
         } else if changed {
             self.tr(crate::msg::shared::REPLACE)
+        } else if desk.book.in_show() {
+            self.tr(crate::msg::performance::IN_SHOW)
         } else {
             self.tr(crate::msg::performance::SAVED)
         };
@@ -833,6 +891,23 @@ impl VoidCastStudioView {
         for i in 0..4 {
             cards = cards.child(self.phrase_card(i, false, cx));
         }
+        let mut banks = h_flex().items_center().gap(px(2.)).flex_shrink_0();
+        for (show, id, label) in [
+            (true, "phr-bank-show", crate::msg::performance::PHRASE_BANK_SHOW),
+            (false, "phr-bank-local", crate::msg::performance::PHRASE_BANK_LOCAL),
+        ] {
+            let current = self.phrases.book.in_show() == show;
+            let label = self.tr(label);
+            let text = if !current && self.phrases.hidden_drafts() != 0 {
+                format!("{label} •")
+            } else {
+                label.to_owned()
+            };
+            banks = banks.child(
+                self.phrase_edit_key(id, text, Edit::Bank(show), current, true, cx)
+                    .px(px(6.))
+            );
+        }
         let section = h_flex()
             .w_full()
             .items_center()
@@ -844,12 +919,13 @@ impl VoidCastStudioView {
                     .font_weight(FontWeight::BOLD)
                     .child(self.tr(crate::msg::shared::PHRASES)),
             )
-            .child(
+            .child(banks)
+            .when(dock >= 680., |v| v.child(
                 div()
                     .text_size(crate::theme::compact_px(12.))
                     .text_color(to_gpui_rgb(p.arena_muted()))
                     .child(format!("{:.1} BPM", self.workspace.arena.bpm)),
-            )
+            ))
             .child(
                 div()
                     .w(px(1.))
@@ -955,7 +1031,11 @@ impl VoidCastStudioView {
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_size(crate::theme::ui_px(15.))
-                    .child(self.tr(crate::msg::shared::PHRASES)),
+                    .child(self.tr(if self.phrases.book.in_show() {
+                        crate::msg::performance::SHOW_PHRASE
+                    } else {
+                        crate::msg::performance::LOCAL_PHRASE
+                    })),
             )
             .child(
                 div()

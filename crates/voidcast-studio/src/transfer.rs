@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Refuse to start an older helper before it opens a cache or a LAN socket.
+const MANIFEST_FORMAT: &str = "v2:ML-DSA-65";
 const MAX_LINE: usize = 32 * 1024;
 const MAX_SIZE: u64 = 64 << 30;
 
@@ -37,8 +39,23 @@ pub enum Event {
         path: PathBuf,
         size: u64,
     },
-    Error(String),
+    Error(Failure),
     Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    PublisherKey,
+    ManifestVersion,
+    SignatureMismatch,
+    OutdatedHelper,
+    Detail(String),
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Detail(message.to_owned())
+    }
 }
 
 #[derive(Deserialize)]
@@ -60,6 +77,7 @@ enum Wire {
         size: u64,
     },
     Error {
+        code: Option<String>,
         message: String,
     },
 }
@@ -109,7 +127,16 @@ fn decode(line: &[u8], cache: &Path) -> Option<Event> {
     };
     match serde_json::from_slice::<Wire>(line).ok()? {
         Wire::Ready { message } => Some(Event::Ready(text(message))),
-        Wire::Error { message } => Some(Event::Error(text(message))),
+        Wire::Error { code, message } => Some(Event::Error(match code.as_deref() {
+            Some("publisher_key") => Failure::PublisherKey,
+            Some("manifest_version") => Failure::ManifestVersion,
+            Some("media_signature") => Failure::SignatureMismatch,
+            // Pre-v2 helpers do not emit error codes.
+            None if message == "flag provided but not defined: -require-format" => {
+                Failure::OutdatedHelper
+            }
+            _ => Failure::Detail(text(message)),
+        })),
         Wire::Progress { source, done, size } if size_ok(&source, size) && done <= size => {
             Some(Event::Progress { source, done, size })
         }
@@ -264,6 +291,7 @@ impl Transfer {
         let cache = std::path::absolute(config.home.join("cache")).map_err(|e| e.to_string())?;
         let mut command = Command::new(helper);
         command
+            .args(["--require-format", MANIFEST_FORMAT])
             .arg("--require-inline-manifest")
             .arg("--cache")
             .arg(&cache)
@@ -459,6 +487,29 @@ mod tests {
     }
 
     #[test]
+    fn signature_failures_are_actionable_without_parsing_translated_text() {
+        for (code, failure) in [
+            ("publisher_key", Failure::PublisherKey),
+            ("manifest_version", Failure::ManifestVersion),
+            ("media_signature", Failure::SignatureMismatch),
+            ("future", Failure::Detail("detail".into())),
+        ] {
+            let json = serde_json::json!({"event":"error","code":code,"message":"detail"});
+            assert_eq!(
+                decode(json.to_string().as_bytes(), Path::new(".")),
+                Some(Event::Error(failure))
+            );
+        }
+        assert_eq!(
+            decode(
+                br#"{"event":"error","message":"flag provided but not defined: -require-format"}"#,
+                Path::new(".")
+            ),
+            Some(Event::Error(Failure::OutdatedHelper))
+        );
+    }
+
+    #[test]
     fn transfer_jobs_contain_only_bounded_document_bytes() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("媒体清单.voidasset.json");
@@ -583,6 +634,13 @@ mod tests {
         assert!(missing.poll().is_none());
         drop(missing);
 
+        let legacy_key = home.join("legacy.pub");
+        fs::write(&legacy_key, b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+        let mut legacy = Transfer::spawn(cfg.clone(), &helper, &legacy_key).unwrap();
+        assert_eq!(wait_for(&mut legacy), Event::Error(Failure::PublisherKey));
+        assert_eq!(wait_for(&mut legacy), Event::Stopped);
+        drop(legacy);
+
         assert!(sign()
             .arg("keygen")
             .arg("--private")
@@ -652,6 +710,14 @@ mod tests {
             }
         }
         worker.join().unwrap();
+        let old_manifest = home.join("legacy.voidasset.json");
+        fs::write(&old_manifest, br#"{"asset":{"version":1},"signature":""}"#).unwrap();
+        service.fetch(&old_manifest).unwrap();
+        assert_eq!(
+            wait_for(&mut service),
+            Event::Error(Failure::ManifestVersion)
+        );
+        // A rejected old manifest must not block a fresh, valid request.
         service.fetch(&manifest).unwrap();
         assert!(matches!(wait_for(&mut service),Event::Done{source,..} if source=="cache"));
         service.fetch(&home.join("missing.json")).unwrap();

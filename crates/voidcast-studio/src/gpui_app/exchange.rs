@@ -463,9 +463,9 @@ impl VoidCastStudioView {
                     self.inspect_column(dest);
                 }
                 self.flash(format!(
-                    "{} · Deck {} / {} {} · {}",
+                    "{} · {} / {} {} · {}",
                     item.name,
-                    dest / DECK_COLUMNS + 1,
+                    self.deck_page_label(usize::from(dest / DECK_COLUMNS)),
                     self.tr(crate::msg::shared::COLUMN),
                     dest % DECK_COLUMNS + 1,
                     if self.board_column() == Some(dest) {

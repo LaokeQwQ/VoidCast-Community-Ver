@@ -14,22 +14,34 @@ pub(super) fn follows_device(backend: Backend) -> bool {
 }
 
 fn has_buffer_control(backend: Backend) -> bool {
-    !matches!(backend, Backend::Asio | Backend::Jack) && (cfg!(windows) || !follows_device(backend))
+    audio::Panel::available(backend) && (cfg!(windows) || !follows_device(backend))
 }
 
-// Relative to the analyzer's normalized full-mix envelope, not the
-// selected instrument, post-gain route or a hardware peak / clipping meter.
-fn input_db(frames: u64, envelope: f32) -> Option<i16> {
-    if frames == 0 || !envelope.is_finite() || envelope < 0. {
-        return None;
+// Only the readout uses decibels. Inputs are true PCM amplitudes before
+// trim, not musical feature levels or a normalized speaker volume.
+fn input_db(value: f32) -> Option<i16> {
+    (value.is_finite() && value >= 0.)
+        .then(|| (20. * value.clamp(0.001, 1.).log10()).round() as i16)
+}
+
+fn meter_values(levels: Option<(f32, f32)>) -> Option<(i16, i16)> {
+    let (rms, peak) = levels?;
+    Some((input_db(rms)?, input_db(peak)?))
+}
+
+fn db_text(value: Option<i16>) -> String {
+    match value {
+        None => "—".to_owned(),
+        Some(-60) => "≤−60".to_owned(),
+        Some(db) => db.to_string(),
     }
-    Some((20. * envelope.clamp(0.001, 1.).log10()).round() as i16)
 }
 
 #[derive(Clone, Copy)]
 enum Choice {
     Backend(Backend),
     Device(usize),
+    Page(usize),
     Rate(u32),
     Frames(u32),
     Continuous(bool),
@@ -87,10 +99,13 @@ impl VoidCastStudioView {
     ) -> gpui::Stateful<Div> {
         let panel = &self.network_panel.audio;
         let backend = panel.draft.backend;
-        let profile = (!matches!(choice, Choice::Device(_) | Choice::Backend(_)))
-            .then(|| panel.draft.clone());
+        let profile = (!matches!(
+            choice,
+            Choice::Device(_) | Choice::Page(_) | Choice::Backend(_)
+        ))
+        .then(|| panel.draft.clone());
         let expected = match choice {
-            Choice::Device(i) => panel
+            Choice::Device(i) | Choice::Page(i) => panel
                 .devices
                 .as_ref()
                 .and_then(|list| list.entries.get(i))
@@ -104,17 +119,22 @@ impl VoidCastStudioView {
                     cx.notify();
                     return;
                 }
-                if this.drawer != Some(Drawer::Network) || !this.audio_edit_allowed() {
+                if this.drawer != Some(Drawer::Network)
+                    || !this.network_panel.section.audio()
+                    || !this.audio_edit_allowed()
+                {
                     return;
                 }
                 let panel = &mut this.network_panel.audio;
                 if panel.draft.backend != backend
-                    || profile.as_ref().is_some_and(|source| panel.profile() != Some(source))
+                    || profile
+                        .as_ref()
+                        .is_some_and(|source| panel.profile() != Some(source))
                 {
                     return;
                 }
                 match choice {
-                    Choice::Device(i) => {
+                    Choice::Device(i) | Choice::Page(i) => {
                         // A scan may have replaced this row between mouse-down and release.
                         let Some(d) = panel.devices.as_ref().and_then(|list| list.entries.get(i))
                         else {
@@ -126,13 +146,18 @@ impl VoidCastStudioView {
                         {
                             return;
                         }
+                        if matches!(choice, Choice::Page(_)) {
+                            panel.browse(i);
+                            cx.notify();
+                            return;
+                        }
                         let changed = panel.draft.device != d.name;
                         panel.select(i);
                         if changed {
-                            panel.restore_gain(&this.prefs.audio_inputs);
+                            panel.restore_profile(&this.prefs.audio_inputs, false);
                         }
                     }
-                    Choice::Rate(n) if backend != Backend::Jack && !follows_device(backend) => {
+                    Choice::Rate(n) if audio::Panel::available(backend) && !follows_device(backend) => {
                         panel.draft.set_input_rate(n);
                         // DirectShow requires a duration before it reveals the
                         // native clock. Native mode follows both parameters.
@@ -140,15 +165,14 @@ impl VoidCastStudioView {
                             panel.draft.set_buffer_samples(0);
                         }
                     }
-                    Choice::Frames(n)
-                        if has_buffer_control(backend) =>
-                    {
+                    Choice::Frames(n) if has_buffer_control(backend) => {
                         panel.draft.set_buffer_samples(n);
                     }
                     Choice::Continuous(on) => panel.draft.continuous = on,
                     Choice::AutoGain(on) => panel.draft.auto_gain = on,
                     _ => return,
                 }
+                panel.cancel_switch();
                 cx.notify();
             }))
     }
@@ -156,10 +180,23 @@ impl VoidCastStudioView {
     fn audio_backends(&self, cx: &mut Context<Self>) -> Div {
         let backend = self.network_panel.audio.draft.backend;
         let mut row = h_flex().w_full().gap(px(5.)).flex_wrap().items_center();
-        for (i, (b, label)) in [
-            (MIC, self.tr(crate::msg::shared::MICROPHONE)),
-            (Backend::SystemOutput, self.tr(crate::msg::shared::SYSTEM_AUDIO)),
-            (Backend::AppOutput, self.tr(crate::msg::shared::APP_AUDIO)),
+        let p = self.theme.palette;
+        for (i, (b, icon, label)) in [
+            (
+                MIC,
+                "icons/mic.svg",
+                self.tr(crate::msg::shared::MICROPHONE),
+            ),
+            (
+                Backend::SystemOutput,
+                "icons/monitor.svg",
+                self.tr(crate::msg::shared::SYSTEM_AUDIO),
+            ),
+            (
+                Backend::AppOutput,
+                "icons/layers.svg",
+                self.tr(crate::msg::shared::APP_AUDIO),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -168,13 +205,24 @@ impl VoidCastStudioView {
                 row = row.child(
                     self.pick_audio(
                         format!("in-host-{i}"),
-                        label,
+                        "",
                         backend == b,
                         Choice::Backend(b),
                         cx,
                     )
                     .h(px(32.))
-                    .px(px(14.)),
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .child(icon_svg(
+                        icon,
+                        px(14.),
+                        if backend == b {
+                            p.arena_active_clip_text()
+                        } else {
+                            p.arena_text()
+                        },
+                    ))
+                    .child(label),
                 );
             }
         }
@@ -206,12 +254,22 @@ impl VoidCastStudioView {
 
     fn audio_hint(&self, backend: Backend, empty: bool) -> &'static str {
         match backend {
-            Backend::SystemOutput | Backend::AppOutput if cfg!(target_os = "macos") && empty => self.tr(crate::msg::inputs::NO_SOURCES_CHECK_RECORDING_ACCESS_PRIVACY),
-            Backend::AppOutput if empty => self.tr(crate::msg::inputs::NO_APPS_FOUND_START_PLAYBACK_APP),
-            Backend::AppOutput => self.tr(crate::msg::inputs::ONLY_SELECTED_APP_ANALYZED_IF_MISSING),
-            Backend::SystemOutput if empty => self.tr(crate::msg::inputs::NO_PLAYBACK_DEVICE_SELECT_SPEAKERS_HEADPHONES),
+            Backend::SystemOutput | Backend::AppOutput if cfg!(target_os = "macos") && empty => {
+                self.tr(crate::msg::inputs::NO_SOURCES_CHECK_RECORDING_ACCESS_PRIVACY)
+            }
+            Backend::AppOutput if empty => {
+                self.tr(crate::msg::inputs::NO_APPS_FOUND_START_PLAYBACK_APP)
+            }
+            Backend::AppOutput => {
+                self.tr(crate::msg::inputs::ONLY_SELECTED_APP_ANALYZED_IF_MISSING)
+            }
+            Backend::SystemOutput if empty => {
+                self.tr(crate::msg::inputs::NO_PLAYBACK_DEVICE_SELECT_SPEAKERS_HEADPHONES)
+            }
             Backend::SystemOutput => self.tr(crate::msg::inputs::CHOOSE_OUTPUT_YOU_HEAR_SIGNAL_NOT),
-            MIC if empty && cfg!(windows) => self.tr(crate::msg::inputs::NO_MIC_FOUND_CHECK_SOUND_INPUTS),
+            MIC if empty && cfg!(windows) => {
+                self.tr(crate::msg::inputs::NO_MIC_FOUND_CHECK_SOUND_INPUTS)
+            }
             MIC if empty => self.tr(crate::msg::inputs::NO_MIC_FOUND_CHECK_SOUND_INPUTS_CONTROLS),
             MIC => self.tr(crate::msg::inputs::CHOOSE_MIC_INTERFACE_SCANNING_DOES_NOT),
             _ => self.tr(crate::msg::inputs::DIRECTSHOW_INPUT_CONNECT_ENABLE_RECORDING_DEVICE),
@@ -236,37 +294,83 @@ impl VoidCastStudioView {
             );
         }
 
+        let page_size = audio::Panel::PAGE_SIZE;
+        let start = panel.page_start();
+        let p = self.theme.palette;
         let empty = count == 0 && panel.devices.is_some();
-        let hint = if count == 0 && !empty && !panel.draft.device.is_empty() {
-            format!(
-                "{}  ·  {}",
-                self.tr(crate::msg::inputs::EDITING_SOURCE),
-                panel.draft.display_name()
-            )
-        } else {
-            self.audio_hint(backend, empty).to_owned()
-        };
-        let mut line = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(6.))
-            .child(self.body_text(hint).flex_1().min_w_0());
-        let start = index / 3 * 3;
-        if count > 3 {
-            let prev = if start > 0 {
-                start - 3
+        let mut line = h_flex().w_full().items_center().gap(px(6.));
+        if count == 0 && panel.issue.is_none() {
+            let hint = if !empty && !panel.draft.device.is_empty() {
+                format!(
+                    "{} · {}",
+                    self.tr(crate::msg::inputs::EDITING_SOURCE),
+                    panel.draft.display_name()
+                )
             } else {
-                (count - 1) / 3 * 3
+                self.audio_hint(backend, empty).to_owned()
             };
-            let next = if start + 3 < count { start + 3 } else { 0 };
+            line = line.child(self.body_text(hint).flex_1().min_w_0());
+        } else {
+            line = line.child(self.body_text(self.tr(crate::msg::audio::CONFIGURE)));
+            if count > 0 {
+                let hint = self.audio_hint(backend, false);
+                line = line.child(
+                    div()
+                        .id("audio-source-help")
+                        .child(icon_svg("icons/help.svg", px(14.), p.arena_muted()))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                        }),
+                );
+            }
+            line = line.child(div().flex_1());
+        }
+        if count > page_size {
+            let prev = if start > 0 {
+                start - page_size
+            } else {
+                (count - 1) / page_size * page_size
+            };
+            let next = if start + page_size < count {
+                start + page_size
+            } else {
+                0
+            };
+            let button =
+                |id: &'static str, icon, page, hint: &'static str, cx: &mut Context<Self>| {
+                    self.pick_audio(id, "", false, Choice::Page(page), cx)
+                        .w(px(30.))
+                        .px(px(0.))
+                        .gap(px(0.))
+                        .child(icon_svg(icon, px(15.), p.arena_text()))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                        })
+                };
             line = line
-                .child(self.pick_audio("in-prev", "‹", false, Choice::Device(prev), cx))
-                .child(self.body_text(format!(
-                    "{}–{} / {count}",
-                    start + 1,
-                    (start + 3).min(count)
-                )))
-                .child(self.pick_audio("in-next", "›", false, Choice::Device(next), cx));
+                .child(button(
+                    "in-prev",
+                    "icons/chevron-left.svg",
+                    prev,
+                    self.tr(crate::msg::audio::PREV_PAGE),
+                    cx,
+                ))
+                .child(
+                    self.body_text(format!(
+                        "{}–{} / {count}",
+                        start + 1,
+                        (start + page_size).min(count)
+                    ))
+                    .text_center()
+                    .font_family(crate::theme::mono_family()),
+                )
+                .child(button(
+                    "in-next",
+                    "icons/chevron-right.svg",
+                    next,
+                    self.tr(crate::msg::audio::NEXT_PAGE),
+                    cx,
+                ));
         }
         let refresh = if backend == Backend::AppOutput {
             self.tr(crate::msg::inputs::SCAN_APPS)
@@ -275,20 +379,26 @@ impl VoidCastStudioView {
         } else {
             self.tr(crate::msg::inputs::SCAN_INPUTS)
         };
-        rows = rows.child(line.child(self.pick_audio(
-            "in-scan",
-            refresh,
-            false,
-            Choice::Backend(backend),
-            cx,
-        )));
-        // Keep three direct choices on screen at 960 × 600. Arrows select the next or previous page.
-        for (i, device) in devices.iter().enumerate().skip(start).take(3) {
+        rows = rows.child(
+            line.child(
+                self.pick_audio("in-scan", refresh, false, Choice::Backend(backend), cx)
+                    .child(icon_svg("icons/refresh.svg", px(13.), p.arena_text())),
+            ),
+        );
+        // Browsing is never a selection. The action row names the selected
+        // source and links back when it is on another page.
+        for (i, device) in devices.iter().enumerate().skip(start).take(page_size) {
             let selected = i == index && panel.draft.device == device.name;
-            let current = panel
-                .source()
-                .is_some_and(|s| s.backend == device.backend && s.device == device.name);
+            let current = panel.source().is_some_and(|s| {
+                s.backend == device.backend
+                    && s.device == device.name
+            });
             let label = device.label.clone();
+            let text = if selected {
+                p.arena_active_clip_text()
+            } else {
+                p.arena_text()
+            };
             rows = rows.child(
                 self.pick_audio(
                     format!("in-device-{i}"),
@@ -304,10 +414,12 @@ impl VoidCastStudioView {
                 .px(px(12.))
                 .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                 .when(current, |row| {
-                    row.child(self.tr(crate::msg::inputs::CURRENT_INPUT))
+                    row.child(icon_svg("icons/radio.svg", px(14.), text))
+                        .child(self.tr(crate::msg::inputs::CURRENT_INPUT))
                 })
                 .when(selected && !current, |row| {
-                    row.child(self.tr(crate::msg::inputs::SELECTED))
+                    row.child(icon_svg("icons/check.svg", px(14.), text))
+                        .child(self.tr(crate::msg::inputs::SELECTED))
                 })
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
@@ -321,7 +433,11 @@ impl VoidCastStudioView {
         let draft = &self.network_panel.audio.draft;
         let mut rows = v_flex().w_full().gap(px(6.));
         if follows_device(draft.backend) && !has_buffer_control(draft.backend) {
-            return rows.child(self.body_text(self.tr(crate::msg::inputs::RATE_BUFFER_FOLLOW_SYSTEM_START_ANALYSIS)));
+            return rows.child(
+                self.body_text(
+                    self.tr(crate::msg::inputs::RATE_BUFFER_FOLLOW_SYSTEM_START_ANALYSIS),
+                ),
+            );
         }
         let mut format = h_flex()
             .w_full()
@@ -334,12 +450,7 @@ impl VoidCastStudioView {
             );
         for rate in [0, 44_100, 48_000, 96_000] {
             let caption = if rate == 0 {
-                if draft.backend == Backend::DirectShow {
-                    self.tr(crate::msg::inputs::AUTO_BUFFER)
-                } else {
-                    self.tr(crate::msg::shared::AUTO)
-                }
-                .to_owned()
+                self.tr(crate::msg::shared::AUTO).to_owned()
             } else {
                 format!("{} kHz", rate as f32 / 1000.)
             };
@@ -353,9 +464,27 @@ impl VoidCastStudioView {
         }
         if !follows_device(draft.backend) {
             rows = rows.child(format);
+        } else {
+            rows = rows.child(
+                h_flex()
+                    .gap(px(9.))
+                    .items_center()
+                    .child(
+                        self.body_text(self.tr(crate::msg::inputs::SAMPLE_RATE))
+                            .min_w(px(100.)),
+                    )
+                    .child(
+                        self.body_text(self.tr(crate::msg::audio::CLOCK_DEVICE))
+                            .text_color(to_gpui_rgb(self.theme.palette.arena_text())),
+                    ),
+            );
         }
         if draft.backend == Backend::DirectShow && draft.sample_rate_hz == 0 {
-            return rows.child(self.body_text(self.tr(crate::msg::inputs::RATE_BUFFER_FOLLOW_INPUT_CHOOSE_ANALYSIS)));
+            return rows.child(
+                self.body_text(
+                    self.tr(crate::msg::inputs::RATE_BUFFER_FOLLOW_INPUT_CHOOSE_ANALYSIS),
+                ),
+            );
         }
         let host = &self.network_panel.audio;
         let clock = host
@@ -371,10 +500,17 @@ impl VoidCastStudioView {
             .gap(px(5.))
             .child(
                 self.body_text(self.tr(crate::msg::inputs::BUFFER_SAMPLES))
-                .min_w(px(100.)),
+                    .min_w(px(100.))
+                    .id("buffer-help")
+                    .tooltip({
+                        let tip = self.tr(crate::msg::audio::TIP_SAMPLES);
+                        move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                        }
+                    }),
             );
         let presets = [0, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
-        for n in presets.into_iter().take(9) {
+        for n in presets {
             let caption = if n == 0 {
                 self.tr(crate::msg::shared::AUTO).to_owned()
             } else {
@@ -459,121 +595,220 @@ impl VoidCastStudioView {
             )
     }
 
-    fn input_level_strip(&self, current: &Profile, db: Option<i16>) -> Div {
-        let p = self.theme.palette;
+    pub(super) fn audio_switch_row(&self, from_shelf: bool, cx: &mut Context<Self>) -> Div {
+        let id = if from_shelf {
+            "shelf-switch"
+        } else {
+            "f8-switch"
+        };
         let host = &self.network_panel.audio;
-        let level = db.map_or(0., |d| f32::from(d + 60) / 60.);
-        let value = match db {
-            None => "—".to_owned(),
-            Some(-60) => "≤ −60 dB".to_owned(),
-            Some(d) => format!("{d} dB"),
+        let cancel = host.checking().is_some();
+        let Some(source) = host.checking().or_else(|| host.reconnect_option()) else {
+            return div();
         };
-        let hint = if host.releasing() || host.waiting_on_driver() {
-            self.tr(crate::msg::inputs::WAITING_DRIVER)
-        } else if db.is_none() {
-            self.tr(crate::msg::inputs::WAITING_AUDIO_FRAMES)
-        } else if host.warm() {
-            self.tr(crate::msg::inputs::METER_ONLY_VISUAL_RESPONSE_PAUSED)
-        } else if db == Some(-60) {
-            match current.backend {
-                Backend::AppOutput => {
-                    self.tr(crate::msg::inputs::PLAY_AUDIO_SELECTED_APP)
-                }
-                Backend::SystemOutput => {
-                    self.tr(crate::msg::inputs::CHECK_ACTIVE_PLAYBACK_DEVICE)
-                }
-                _ => self.tr(crate::msg::inputs::CHECK_MUTE_INPUT_GAIN),
-            }
-        } else if self.workspace.arena.beat_response.sensitivity == 0 {
-            self.tr(crate::msg::inputs::RESPONSE_SENSITIVITY_AT_0)
+        let expected = source.clone();
+        if from_shelf && !cancel && !self.prefs.audio_inputs.contains(&expected) {
+            return div();
+        }
+        let label = if cancel {
+            format!(
+                "{} · {}",
+                self.tr(crate::msg::audio::CHECK_SWITCH),
+                source.display_name()
+            )
         } else {
-            self.tr(crate::msg::inputs::DOTS_MARK_DETECTED_HITS)
+            source.display_name().to_owned()
         };
-        let color = if level == 0. {
-            p.arena_amber_text()
-        } else if host.warm() {
-            p.arena_muted()
+        let action = self.tr(if cancel {
+            crate::msg::shared::CANCEL
         } else {
-            p.arena_teal_bright()
-        };
+            crate::msg::audio::RESUME_INPUT
+        });
         h_flex()
             .w_full()
             .min_w_0()
             .items_center()
-            .gap(px(8.))
-            .child(self.body_text(if current.auto_gain {
-                self.tr(crate::msg::inputs::AFTER_GAIN)
-            } else {
-                self.tr(crate::msg::inputs::INPUT_LEVEL)
-            }))
+            .gap(px(6.))
             .child(
-                div()
+                self.body_text(label)
                     .flex_1()
                     .min_w_0()
-                    .h(px(7.))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .bg(to_gpui_rgb(p.arena_control()))
+                    .truncate()
+                    .text_color(to_gpui_rgb(self.theme.palette.arena_amber_text())),
+            )
+            .child(
+                self.keycap(id, action, false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if cancel {
+                            if this.network_panel.audio.checking() == Some(&expected) {
+                                this.network_panel.audio.cancel_switch();
+                            }
+                        } else if this.network_panel.audio.reconnect_option() == Some(&expected)
+                            && this.audio_edit_allowed()
+                        {
+                            if !from_shelf {
+                                this.network_panel.audio.edit(&expected);
+                            }
+                            this.enable_audio_source(&expected, from_shelf);
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn input_level_strip(&self, current: &Profile, levels: Option<(i16, i16)>) -> Div {
+        let p = self.theme.palette;
+        let host = &self.network_panel.audio;
+        let (rms, peak) = levels.unzip();
+        let width = |db: i16| gpui::relative(f32::from(db + 60) / 60.);
+        let hot = peak.is_some_and(|db| db >= -1);
+        let color = if hot {
+            p.arena_amber_text()
+        } else {
+            p.arena_teal_bright()
+        };
+        let hint = if host.releasing() || host.waiting_on_driver() {
+            Some(crate::msg::inputs::WAITING_DRIVER)
+        } else if host.warm() {
+            Some(crate::msg::inputs::METER_ONLY_VISUAL_RESPONSE_PAUSED)
+        } else if hot {
+            Some(crate::msg::audio::NEAR_CLIP)
+        } else if peak == Some(-60) || levels.is_none() {
+            Some(match current.backend {
+                Backend::AppOutput => crate::msg::inputs::PLAY_AUDIO_SELECTED_APP,
+                Backend::SystemOutput => crate::msg::inputs::CHECK_ACTIVE_PLAYBACK_DEVICE,
+                _ if levels.is_none() => crate::msg::inputs::WAITING_AUDIO_FRAMES,
+                _ => crate::msg::inputs::CHECK_MUTE_INPUT_GAIN,
+            })
+        } else if self.workspace.arena.beat_response.sensitivity == 0 {
+            Some(crate::msg::inputs::RESPONSE_SENSITIVITY_AT_0)
+        } else {
+            None
+        };
+        let tip = self.tr(crate::msg::audio::LEVELS_TIP);
+        let meter = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(9.))
+            .rounded(px(3.))
+            .overflow_hidden()
+            .bg(to_gpui_rgb(p.arena_control()))
+            .child(
+                div()
+                    .h_full()
+                    .w(width(rms.unwrap_or(-60)))
+                    .bg(to_gpui_rgb(p.arena_teal())),
+            )
+            .when_some(peak.filter(|db| *db > -60), |bar, db| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(width(db))
+                        .border_r_2()
+                        .border_color(to_gpui_rgb(color)),
+                )
+            });
+        let reading = format!(
+            "RMS {:>4}   {} {:>4} dBFS",
+            db_text(rms),
+            self.tr(crate::msg::audio::PEAK),
+            db_text(peak)
+        );
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(3.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(9.))
+                    .items_center()
+                    .id("audio-input-level")
+                    .child(self.body_text(self.tr(crate::msg::inputs::INPUT_LEVEL)))
+                    .child(meter)
                     .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(level))
-                            .rounded(px(4.))
-                            .bg(to_gpui_rgb(color)),
-                    ),
+                        self.body_text(reading)
+                            .font_family(crate::theme::mono_family())
+                            .w(px(208.))
+                            .text_size(px(12.))
+                            .text_right()
+                            .text_color(to_gpui_rgb(if levels.is_some() {
+                                color
+                            } else {
+                                p.arena_muted()
+                            })),
+                    )
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                    }),
             )
+            // Keep the clickable rows still when a brief transient reaches full scale.
             .child(
-                self.body_text(value)
-                    .w(px(78.))
-                    .text_right()
-                    .font_family(crate::theme::mono_family())
-                    .text_color(to_gpui_rgb(color)),
-            )
-            .child(
-                self.body_text(hint)
-                    .w(px(264.))
-                    .text_right()
-                    .text_size(px(12.)),
+                self.body_text(hint.map_or("", |key| self.tr(key)))
+                    .h(px(17.))
+                    .w_full()
+                    .truncate()
+                    .text_size(px(11.)),
             )
     }
 
     pub(in crate::gpui_app) fn render_audio_input(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let host = &self.network_panel.audio;
-        let db = host
-            .features()
-            .and_then(|raw| input_db(raw.frames_processed, raw.envelope));
+        let levels = meter_values(host.input_levels());
         let (status, color) = if host.releasing() || host.waiting_on_driver() {
             (self.audio_badge(), p.arena_amber_text())
-        } else if host.source().is_none() {
+        } else if host.source().is_none() || host.warm() {
             (self.audio_badge(), p.arena_muted())
-        } else if db.is_none() {
-            (
-                self.tr(crate::msg::shared::WAITING_SIGNAL),
-                p.arena_amber_text(),
-            )
-        } else if host.warm() {
-            (self.audio_badge(), p.arena_muted())
-        } else if db == Some(-60) {
-            (self.tr(crate::msg::inputs::VERY_LOW_INPUT), p.arena_amber_text())
+        } else if let Some((_, peak)) = levels {
+            if peak >= -1 {
+                (self.tr(crate::msg::audio::HOT_INPUT), p.arena_amber_text())
+            } else if peak <= -60 {
+                (
+                    self.tr(crate::msg::inputs::VERY_LOW_INPUT),
+                    p.arena_amber_text(),
+                )
+            } else {
+                (self.audio_badge(), p.arena_teal_bright())
+            }
         } else {
-            (self.audio_badge(), p.arena_teal_bright())
+            (self.audio_badge(), p.arena_amber_text())
         };
+        let local = self.tr(crate::msg::inputs::LOCAL_ANALYSIS_ONLY_NO_RECORDING_PLAYBACK);
         let mut top = h_flex()
             .w_full()
             .items_center()
             .gap(px(6.))
             .flex_wrap()
             .child(self.heading(self.tr(crate::msg::inputs::LIVE_AUDIO)))
+            .child(div().size(px(7.)).rounded(px(4.)).bg(to_gpui_rgb(color)))
             .child(self.body_text(status).text_color(to_gpui_rgb(color)))
-            .child(div().flex_1());
+            .child(div().flex_1())
+            .child(
+                self.body_text(self.tr(if host.testing() {
+                    crate::msg::audio::TEST_CLOSE
+                } else {
+                    crate::msg::audio::INPUT_ONLY
+                }))
+                .id("audio-source-local")
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(local).build(w, cx)),
+            );
         if host.source().is_some() {
             top = top.child(
-                self.keycap("f8-stop", self.tr(crate::msg::shared::STOP_INPUT_CONTROLS), false)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.stop_audio_input();
-                        cx.notify();
-                    })),
+                self.keycap(
+                    "f8-stop",
+                    self.tr(crate::msg::shared::STOP_INPUT_CONTROLS),
+                    false,
+                )
+                .child(icon_svg("icons/stop.svg", px(12.), p.arena_text()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.stop_audio_input();
+                    cx.notify();
+                })),
             );
         }
         let mut rows = v_flex()
@@ -585,20 +820,7 @@ impl VoidCastStudioView {
             .child(top);
         if let Some(current) = host.source() {
             let name = current.display_name().to_owned();
-            let mut text = source_details(current, self.prefs.english);
-            if let Some((rate, frames)) = host.driver_format().filter(|(rate, _)| *rate > 0) {
-                let label = if matches!(current.backend, Backend::AppOutput | Backend::DirectShow)
-                    || cfg!(target_os = "macos")
-                {
-                    self.tr(crate::msg::inputs::ANALYSIS)
-                } else {
-                    self.tr(crate::msg::shared::ACTUAL)
-                };
-                text.push_str(&format!("   /   {label} {rate} Hz"));
-                if frames > 0 {
-                    text.push_str(&format!(" · {frames} samples"));
-                }
-            }
+            let text = self.input_details(current);
             rows = rows
                 .child(
                     h_flex()
@@ -623,7 +845,7 @@ impl VoidCastStudioView {
                         ),
                 )
                 .child(self.body_text(text))
-                .child(self.input_level_strip(current, db))
+                .child(self.input_level_strip(current, levels))
                 .child(self.render_audio_levels(true));
             let gaps = host.dropouts();
             if gaps > 0 {
@@ -646,20 +868,77 @@ impl VoidCastStudioView {
                 }),
             );
         }
-        // Put the first actionable control above the fold. Once connected,
-        // keep the live meters and band controls together when browsing devices.
-        let setup = self.audio_setup(cx);
-        let response = v_flex().w_full().min_w_0().gap(px(7.))
-            .child(self.render_band_picker("f8", cx))
-            .child(self.body_text(self.tr(crate::msg::inputs::SELECT_PICTURE_LAYER_THEN_OPEN_LAYER)))
-            .child(self.body_text(self.tr(crate::msg::inputs::DRUM_INCLUDES_KICKS_SNARES_CYMBALS_AUTO)));
-        let rule = div().h(px(1.)).w_full().bg(to_gpui_rgb(p.arena_control()));
-        if host.source().is_some() {
-            rows = rows.child(response).child(rule).child(setup);
-        } else {
-            rows = rows.child(setup).child(rule).child(response);
+        if host.checking().is_some() || host.reconnect_option().is_some() {
+            rows = rows.child(self.audio_switch_row(false, cx));
         }
-        rows.child(self.body_text(self.tr(crate::msg::inputs::VOCAL_INST_ARE_ESTIMATES_FOLLOW_AUDIO)))
+        let band_hint = format!(
+            "{} {} {}",
+            self.tr(crate::msg::inputs::SELECT_PICTURE_LAYER_THEN_OPEN_LAYER),
+            self.tr(crate::msg::inputs::DRUM_INCLUDES_KICKS_SNARES_CYMBALS_AUTO),
+            self.tr(crate::msg::inputs::VOCAL_INST_ARE_ESTIMATES_FOLLOW_AUDIO)
+        );
+        rows.child(self.audio_setup(cx))
+            .child(div().h(px(1.)).w_full().bg(to_gpui_rgb(p.arena_control())))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .id("input-band-help")
+                    .child(self.heading(self.tr(crate::msg::audio::RESPONSE_GROUP)))
+                    .child(icon_svg("icons/help.svg", px(14.), p.arena_muted()))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(band_hint.clone()).build(w, cx)
+                    }),
+            )
+            .child(self.render_band_picker("f8", cx))
+    }
+
+    fn audio_format_toggle(&self, cx: &mut Context<Self>) -> Div {
+        let panel = &self.network_panel.audio;
+        let draft = &panel.draft;
+        if follows_device(draft.backend) && !has_buffer_control(draft.backend) {
+            return self.audio_format_rows(cx);
+        }
+        let p = self.theme.palette;
+        let expanded = panel.format_open;
+        let tip = self.tr(crate::msg::audio::TIP_SAMPLES);
+        let clock = panel
+            .source()
+            .filter(|s| s.same_endpoint(draft))
+            .and_then(|_| panel.driver_format())
+            .map(|(rate, _)| rate);
+        let summary = draft_format(draft, self.prefs.english, clock);
+        let icon = if expanded {
+            "icons/chevron-down.svg"
+        } else {
+            "icons/chevron-right.svg"
+        };
+        let toggle = self
+            .keycap("audio-format-open", "", false)
+            .w_full()
+            .gap(px(6.))
+            .justify_start()
+            .child(icon_svg(icon, px(14.), p.arena_text()))
+            .child(self.tr(crate::msg::audio::FORMAT_SETTINGS))
+            .child(
+                self.body_text(summary)
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
+                    .truncate(),
+            )
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.drawer == Some(Drawer::Network) && this.network_panel.section.audio() {
+                    this.network_panel.audio.format_open = !expanded;
+                    cx.notify();
+                }
+            }));
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(toggle)
+            .when(expanded, |row| row.child(self.audio_format_rows(cx)))
     }
 
     fn audio_setup(&self, cx: &mut Context<Self>) -> Div {
@@ -685,26 +964,47 @@ impl VoidCastStudioView {
                     .text_color(to_gpui_rgb(p.arena_amber())),
             );
         }
+        let Some(profile) = host.profile() else {
+            return rows;
+        };
+        let on_shelf = cfg!(target_os = "macos")
+            && matches!(draft.backend, Backend::SystemOutput | Backend::AppOutput);
+        let keep = self.tr(if on_shelf {
+            crate::msg::inputs::ENABLE_ANALYSIS_THEN_TAP_PAD_EJECT
+        } else {
+            crate::msg::inputs::OPENS_FIRST_USE_EJECT_KEEPS_INPUT
+        });
+        let demand = self.tr(if on_shelf {
+            crate::msg::inputs::CLOSING_F8_ENDS_TEST_ENABLE_SOURCES
+        } else {
+            crate::msg::inputs::F8_TEST_ENDS_CLOSE_SOURCES_STAY
+        });
         let gain_hint = self.tr(crate::msg::inputs::BALANCES_ANALYSIS_SIGNAL_ONLY_START_APPLY);
         let mut action = h_flex()
             .w_full()
             .items_center()
             .flex_wrap()
             .gap(px(6.))
-            .child(self.pick_audio(
-                "in-hold",
-                self.tr(crate::msg::inputs::CONTINUOUS),
-                draft.continuous,
-                Choice::Continuous(true),
-                cx,
-            ))
-            .child(self.pick_audio(
-                "in-demand",
-                self.tr(crate::msg::inputs::DEMAND),
-                !draft.continuous,
-                Choice::Continuous(false),
-                cx,
-            ))
+            .child(
+                self.pick_audio(
+                    "in-hold",
+                    self.tr(crate::msg::inputs::CONTINUOUS),
+                    draft.continuous,
+                    Choice::Continuous(true),
+                    cx,
+                )
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(keep).build(w, cx)),
+            )
+            .child(
+                self.pick_audio(
+                    "in-demand",
+                    self.tr(crate::msg::inputs::DEMAND),
+                    !draft.continuous,
+                    Choice::Continuous(false),
+                    cx,
+                )
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(demand).build(w, cx)),
+            )
             .child(
                 self.pick_audio(
                     "in-auto-gain",
@@ -718,16 +1018,53 @@ impl VoidCastStudioView {
                 }),
             )
             .child(div().flex_1());
-        if let Some(profile) = host.profile() {
+        if host.devices.is_some()
+            && host.selected / audio::Panel::PAGE_SIZE
+                != host.page_start() / audio::Panel::PAGE_SIZE
+        {
+            let hint = self.tr(crate::msg::audio::OFF_PAGE);
+            let name = host
+                .devices
+                .as_ref()
+                .and_then(|d| d.entries.get(host.selected))
+                .map_or_else(|| profile.display_name(), |d| d.label.as_str());
+            let title = format!(
+                "{} · {:02}   {}",
+                self.tr(if host.source() == Some(profile) {
+                    crate::msg::inputs::CURRENT_INPUT
+                } else {
+                    crate::msg::audio::SOURCE_DRAFT
+                }),
+                host.selected + 1,
+                name
+            );
+            rows = rows.child(
+                self.pick_audio(
+                    "audio-back-selection",
+                    "",
+                    false,
+                    Choice::Page(host.selected),
+                    cx,
+                )
+                .w_full()
+                .justify_start()
+                .child(icon_svg("icons/arrow-up.svg", px(14.), p.arena_text()))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx)),
+            );
+        }
+        {
             let saved = self
                 .prefs
                 .audio_inputs
                 .iter()
                 .any(|s| s.same_endpoint(profile));
-            if host.source() != Some(profile) || host.warm() {
+            if host.checking() != Some(profile) && (host.source() != Some(profile) || host.warm()) {
                 let label = match host.source() {
                     None => self.tr(crate::msg::inputs::START_ANALYSIS),
-                    Some(current) if current == profile => self.tr(crate::msg::inputs::RESUME_ANALYSIS),
+                    Some(current) if current == profile => {
+                        self.tr(crate::msg::inputs::RESUME_ANALYSIS)
+                    }
                     Some(current) if current.same_endpoint(profile) => {
                         self.tr(crate::msg::inputs::APPLY_CHANGES)
                     }
@@ -735,17 +1072,23 @@ impl VoidCastStudioView {
                 };
                 let selected = profile.clone();
                 let section = self.network_panel.section;
-                action = action.child(self.keycap("in-start", label, true).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if this.drawer == Some(Drawer::Network)
-                            && this.network_panel.section == section
-                            && this.network_panel.audio.profile() == Some(&selected)
-                        {
-                            this.enable_audio_source(&selected, false);
-                            cx.notify();
-                        }
-                    },
-                )));
+                action = action.child(
+                    self.keycap("in-start", label, true)
+                        .child(icon_svg(
+                            "icons/play.svg",
+                            px(13.),
+                            p.arena_active_clip_text(),
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.drawer == Some(Drawer::Network)
+                                && this.network_panel.section == section
+                                && this.network_panel.audio.profile() == Some(&selected)
+                            {
+                                this.enable_audio_source(&selected, false);
+                                cx.notify();
+                            }
+                        })),
+                );
             }
             let selected = profile.clone();
             action = action.child(
@@ -768,30 +1111,13 @@ impl VoidCastStudioView {
                 })),
             );
         }
-        if host.profile().is_some() {
-            rows = rows.child(action)
-                .child(self.audio_format_rows(cx))
-                .child(self.body_text(if cfg!(target_os = "macos")
-                    && matches!(draft.backend, Backend::SystemOutput | Backend::AppOutput)
-                {
-                    if draft.continuous {
-                        self.tr(crate::msg::inputs::ENABLE_ANALYSIS_THEN_TAP_PAD_EJECT)
-                    } else {
-                        self.tr(crate::msg::inputs::CLOSING_F8_ENDS_TEST_ENABLE_SOURCES)
-                    }
-                } else if draft.continuous {
-                self.tr(crate::msg::inputs::OPENS_FIRST_USE_EJECT_KEEPS_INPUT)
-            } else {
-                self.tr(crate::msg::inputs::F8_TEST_ENDS_CLOSE_SOURCES_STAY)
-            }));
-        }
-        rows.child(self.body_text(self.tr(crate::msg::inputs::LOCAL_ANALYSIS_ONLY_NO_RECORDING_PLAYBACK)))
+        rows.child(action).child(self.audio_format_toggle(cx))
     }
 }
 
 #[cfg(test)]
 mod meter_tests {
-    use super::{gain_caption, input_db};
+    use super::{db_text, gain_caption, input_db, meter_values};
 
     #[test]
     fn auto_gain_switch_names_both_states_in_each_language() {
@@ -803,15 +1129,16 @@ mod meter_tests {
 
     #[test]
     fn input_meter_distinguishes_silent_frames_from_no_stream() {
-        assert_eq!(input_db(0, 0.), None);
-        assert_eq!(input_db(0, 1.), None);
+        assert_eq!(meter_values(None), None);
+        assert_eq!(meter_values(Some((0., 0.))), Some((-60, -60)));
+        assert_eq!(meter_values(Some((0.5, 1.))), Some((-6, 0)));
+        assert_eq!(db_text(None), "—");
+        assert_eq!(db_text(Some(-60)), "≤−60");
         for bad in [f32::NAN, f32::INFINITY, -0.01] {
-            assert_eq!(input_db(1, bad), None);
+            assert_eq!(input_db(bad), None);
         }
-        assert_eq!(input_db(1, 0.), Some(-60));
-        assert_eq!(input_db(1, 0.0002), Some(-60));
-        assert_eq!(input_db(1, 0.01), Some(-40));
-        assert_eq!(input_db(1, 0.5), Some(-6));
-        assert_eq!(input_db(1, 1.2), Some(0));
+        assert_eq!(input_db(0.0002), Some(-60));
+        assert_eq!(input_db(0.01), Some(-40));
+        assert_eq!(input_db(1.2), Some(0));
     }
 }

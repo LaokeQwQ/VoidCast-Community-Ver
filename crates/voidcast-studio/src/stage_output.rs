@@ -161,6 +161,35 @@ impl DisplayIdentity {
     }
 }
 
+// Windows DisplayId is an ordinal. For an already-visible projector only,
+// survive a pure renumbering, never a device replacement, HWND migration,
+// mode/role change or an ambiguous device-interface snapshot. Opening and
+// menu confirmations must still use the original strict DisplayTarget.
+fn renumbered_fullscreen_host<'a>(
+    last: &DisplayIdentity,
+    displays: impl Iterator<Item = (&'a DisplayIdentity, Option<usize>)>,
+    actual: Option<usize>,
+) -> Option<usize> {
+    let (handle, interface) = last.panel.as_ref()?;
+    if *handle == 0 || interface.is_empty() || last.physical.is_none() || actual != Some(*handle) {
+        return None;
+    }
+    let mut found = None;
+    for (index, (identity, monitor)) in displays.enumerate() {
+        let same_path = identity
+            .panel
+            .as_ref()
+            .is_some_and(|(_, path)| path.eq_ignore_ascii_case(interface.as_ref()));
+        if monitor == actual || same_path {
+            if found.is_some() || monitor != actual || !same_path || !last.accepts(identity, true) {
+                return None;
+            }
+            found = Some(index);
+        }
+    }
+    found
+}
+
 // A movable Stage can be dragged, or change DPI on the same physical
 // panel. Do not mistake an ordinal reuse or an unplug-induced fallback to
 // the operator's screen for an intentional drag. Fullscreen never uses this.
@@ -492,6 +521,8 @@ struct ExitGuard {
     // A closing key can repeat into the desk before the user lets go.
     closed_by: Option<ExitKey>,
     unexpected: bool,
+    #[cfg(feature = "studio-pro")]
+    lost_index: Option<usize>,
 }
 
 impl ExitGuard {
@@ -968,6 +999,11 @@ impl StageOutputChannel {
         self.open_flag.store(false, Ordering::Release);
         self.fullscreen_flag.store(false, Ordering::Release);
         if let Ok(mut current) = self.active_display.lock() {
+            // Capture the diagnostic ordinal at close, never on the frame path.
+            #[cfg(feature = "studio-pro")]
+            {
+                state.lost_index = current.as_ref().map(|display| display.index);
+            }
             *current = None;
         }
         if let Ok(mut slot) = self.mailbox.lock() {
@@ -1117,7 +1153,7 @@ impl StageOutputChannel {
                 } else {
                     "VoidCast · Virtual Screen"
                 });
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !fullscreen {
                     level::enable_resize(window);
                 }
@@ -1188,15 +1224,21 @@ impl StageOutputWindow {
         let actual = level::presentable(window)
             .then(|| stage_monitor(window, cx))
             .flatten();
-        if self.channel.is_fullscreen() {
-            return target.still_present(&displays, true)
-                && (actual.is_none() || actual == target.monitor);
-        }
-        let Some(index) = windowed_host(
-            &target.identity,
-            displays.iter().map(|d| (&d.identity, d.monitor)),
-            actual,
-        ) else {
+        let fullscreen = self.channel.is_fullscreen();
+        let hosts = displays.iter().map(|d| (&d.identity, d.monitor));
+        let index = if fullscreen {
+            if target.still_present(&displays, true) {
+                return actual.is_none() || actual == target.monitor;
+            }
+            if !self.channel.visible_projector() || target.monitor != actual {
+                return false;
+            }
+            renumbered_fullscreen_host(&target.identity, hosts, actual)
+                .filter(|&i| i != target.index)
+        } else {
+            windowed_host(&target.identity, hosts, actual)
+        };
+        let Some(index) = index else {
             return false;
         };
         let next = &displays[index];
@@ -1205,7 +1247,9 @@ impl StageOutputWindow {
             // another session's display label or the fullscreen keyboard proxy.
             {
                 let _guard = self.channel.exit_state();
-                if !self.channel.is_current(self.generation) || self.channel.is_fullscreen() {
+                if !self.channel.is_current(self.generation)
+                    || self.channel.is_fullscreen() != fullscreen
+                {
                     return false;
                 }
                 if let Ok(mut current) = self.channel.active_display.lock() {
@@ -1904,6 +1948,71 @@ mod tests {
         current.uuid = None;
         assert!(!current.accepts(&current, true));
         assert!(current.accepts(&current, false));
+    }
+
+    #[test]
+    fn visible_projector_survives_only_verified_ordinal_changes() {
+        let c = DisplayIdentity {
+            uuid: Some(33),
+            panel: Some((303, "panel-c".into())),
+            primary: false,
+            bounds: Bounds::default(),
+            physical: Some([1920, 1080]),
+        };
+        let mut desk = c.clone();
+        desk.panel = Some((101, "desk".into()));
+        desk.primary = true;
+        let mut b = c.clone();
+        b.panel = Some((202, "panel-b".into()));
+        let abc = [(&desk, Some(101)), (&b, Some(202)), (&c, Some(303))];
+        let ac = [(&desk, Some(101)), (&c, Some(303))];
+        assert_eq!(
+            renumbered_fullscreen_host(&c, abc.into_iter(), Some(303)),
+            Some(2)
+        );
+        assert_eq!(
+            renumbered_fullscreen_host(&c, ac.into_iter(), Some(303)),
+            Some(1)
+        );
+        assert_eq!(
+            renumbered_fullscreen_host(&b, ac.into_iter(), Some(303)),
+            None
+        );
+        assert_eq!(
+            renumbered_fullscreen_host(&c, ac.into_iter(), Some(101)),
+            None
+        );
+        assert_eq!(renumbered_fullscreen_host(&c, ac.into_iter(), None), None);
+        assert_eq!(
+            renumbered_fullscreen_host(&c, [(&c, None)].into_iter(), Some(303)),
+            None
+        );
+        let mut other = c.clone();
+        other.panel = Some((303, "different".into()));
+        let verify = |candidate: &DisplayIdentity| {
+            renumbered_fullscreen_host(&c, [(candidate, Some(303))].into_iter(), Some(303))
+        };
+        assert_eq!(verify(&other), None); // reused HMONITOR, name, resolution and UUID
+        other = c.clone();
+        other.primary = true;
+        assert_eq!(verify(&other), None);
+        other = c.clone();
+        other.bounds.origin.x = px(1.);
+        assert_eq!(verify(&other), None);
+        other = c.clone();
+        other.panel = None;
+        assert_eq!(verify(&other), None);
+        other = c.clone();
+        other.panel = Some((404, "PANEL-C".into()));
+        let duplicates = [(&c, Some(303)), (&other, Some(404))];
+        assert_eq!(
+            renumbered_fullscreen_host(&c, duplicates.into_iter(), Some(303)),
+            None
+        );
+        assert_eq!(
+            renumbered_fullscreen_host(&c, duplicates.into_iter().rev(), Some(303)),
+            None
+        );
     }
 
     #[test]

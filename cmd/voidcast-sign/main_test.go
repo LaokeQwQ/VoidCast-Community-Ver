@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"io"
@@ -25,6 +26,16 @@ func TestPublish(t *testing.T) {
 	}
 	if _, err := os.Stat(manifest); err != nil {
 		t.Fatal(err)
+	}
+	var status bytes.Buffer
+	verify := []string{"verify", "--public", pub, "--file", args[4], "--manifest", manifest}
+	if err := run(verify, &status); err != nil || !bytes.Contains(status.Bytes(), []byte("ML-DSA-65")) {
+		t.Fatalf("verify: %v, %s", err, status.String())
+	}
+	for _, args := range [][]string{verify[:5], {"verify", "--private", key}, {"verify", "--public", key, "--file", verify[4], "--manifest", manifest}, {"verify", "--public", pub, "--file", pub, "--manifest", manifest}} {
+		if err := run(args, io.Discard); err == nil {
+			t.Error("verification should fail", args)
+		}
 	}
 	if err := run(args, io.Discard); err == nil {
 		t.Fatal("overwrote manifest")

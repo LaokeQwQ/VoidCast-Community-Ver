@@ -4,6 +4,7 @@ use crate::fx::Rack;
 
 mod audition;
 mod commands;
+mod order;
 
 const STEPS: usize = 32;
 
@@ -50,6 +51,7 @@ pub(super) struct History {
     cursor: usize,
     revision: u64,
     drag: Option<Slider>,
+    motion: Option<order::Motion>,
 }
 
 impl History {
@@ -73,6 +75,7 @@ impl History {
             self.owner = Some(key);
             self.drag = None;
         }
+        self.motion = None;
         self.frames.truncate(self.cursor + 1);
         if slider.is_some() && self.drag == slider && self.cursor > 0 {
             if self.frames[self.cursor - 1] == *after {
@@ -155,8 +158,9 @@ impl History {
         kind: u8,
         up: bool,
     ) -> bool {
-        self.change(scope, ws, key, None, |ws| {
-            if ws.mode != StudioMode::Authoring {
+        let mut motion = None;
+        let moved = self.change(scope, ws, key, None, |ws| {
+            if !order::unlocked(key, ws) {
                 return false;
             }
             let Some(rack) = key.target.rack(ws) else {
@@ -165,18 +169,20 @@ impl History {
             let Some(from) = rack.iter().position(|slot| slot.kind_id == kind) else {
                 return false;
             };
-            let Some(to) = from
-                .checked_add_signed(if up { -1 } else { 1 })
-                .filter(|&i| i < rack.len())
-            else {
+            let Some((to, other)) = order::neighbor(rack, from, up) else {
                 return false;
             };
             let Some(rack) = key.target.rack_mut(ws) else {
                 return false;
             };
             rack.swap(from, to);
+            motion = Some(order::Motion::new(key, (from, other), (to, kind)));
             true
-        })
+        });
+        if moved {
+            self.motion = motion;
+        }
+        moved
     }
 
     // Both apply_rack and swap_rack save the outgoing program in previous.
@@ -230,6 +236,7 @@ impl History {
             return false;
         };
         rack.clone_from(&self.frames[next]);
+        self.motion = None;
         self.cursor = next;
         self.revision = self.revision.wrapping_add(1);
         self.drag = None;
@@ -309,56 +316,6 @@ impl VoidCastStudioView {
             );
         }
         group
-    }
-
-    pub(super) fn fx_order(&self, key: Key, kind: u8, cx: &mut Context<Self>) -> Option<Div> {
-        let rack = key.target.rack(&self.workspace)?;
-        if self.fx_name_pending()
-            || self.workspace.mode != StudioMode::Authoring
-            || rack.len() < 2
-            || self.midi_routing() != MidiRouting::Perform
-        {
-            return None;
-        }
-        let from = rack.iter().position(|s| s.kind_id == kind)?;
-        let mut order = h_flex().flex_shrink_0().gap(px(2.));
-        for (up, label, tip) in [
-            (true, "↑", self.tr(crate::msg::fx_history::MOVE_FX_UP)),
-            (false, "↓", self.tr(crate::msg::fx_history::MOVE_FX_DOWN)),
-        ] {
-            let enabled = if up { from > 0 } else { from + 1 < rack.len() };
-            order = order.child(
-                self.keycap(
-                    format!("fx-order-{}-{up}", fx_identity((key, kind))),
-                    label,
-                    false,
-                )
-                .h(px(22.))
-                .w(px(22.))
-                .px_0()
-                .when(!enabled, |b| b.opacity(0.45).cursor_default())
-                .when(enabled, |b| {
-                    b.tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.fx_name_pending()
-                            && this.midi_routing() == MidiRouting::Perform
-                            && this.fx_history.reorder(
-                                this.fx_scope,
-                                &mut this.workspace,
-                                key,
-                                kind,
-                                up,
-                            )
-                        {
-                            cx.notify();
-                        }
-                    }))
-                }),
-            );
-        }
-        Some(order)
     }
 }
 

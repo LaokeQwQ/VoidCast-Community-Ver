@@ -19,19 +19,66 @@ const INSPECT: [Page; 4] = [
     Tools(Inspector::Effects),
     Tools(Inspector::Knobs),
 ];
-const LIBRARY: [Page; 5] = [
+const LIBRARY: [Page; 6] = [
     Library(Browser::Files),
     Library(Browser::Effects),
+    Library(Browser::Generators),
     Library(Browser::Sources),
     Library(Browser::MidiMap),
     Library(Browser::Outputs),
 ];
 // No duplicate FX tabs in the full editor: the rack and library are peers.
-const EXPANDED: [Page; 10] = [
+const EXPANDED: [Page; 11] = [
     Clip, INSPECT[0], INSPECT[1], INSPECT[2], INSPECT[3], LIBRARY[0], LIBRARY[2], LIBRARY[3],
-    LIBRARY[4], Pads,
+    LIBRARY[4], LIBRARY[5], Pads,
 ];
+
+// Keep all hit targets equal and stationary as the selection changes. On
+// narrow rails rely on the glyph and full tooltip rather than clipped words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabFace {
+    Icon,
+    Short,
+    Full,
+}
+
+fn tab_face(width: f32, count: usize, controls: usize, big: bool, english: bool) -> TabFace {
+    let count = count as f32;
+    // Rail padding + gaps + either 23px controls or the Back / Esc key.
+    let reserved = if big {
+        14. + 3. * count + 156. + 6.
+    } else {
+        4. + count + 24. * controls as f32
+    };
+    let cell = (width - reserved) / count;
+    let (short, full) = if english { (90., 142.) } else { (65., 84.) };
+    if cell >= full {
+        TabFace::Full
+    } else if cell >= short {
+        TabFace::Short
+    } else {
+        TabFace::Icon
+    }
+}
+
 impl Page {
+    fn icon(self) -> &'static str {
+        match self {
+            Clip => "icons/film.svg",
+            Pads => "icons/grid.svg",
+            Tools(Inspector::Composition) => "icons/sliders.svg",
+            Tools(Inspector::Layer | Inspector::NodeGraph) => "icons/layers.svg",
+            Tools(Inspector::Effects) => "icons/wave.svg",
+            Tools(Inspector::Knobs) => "icons/settings.svg",
+            Library(Browser::Files) => "icons/folder.svg",
+            Library(Browser::Effects) => "icons/zap.svg",
+            Library(Browser::Generators) => "icons/generate.svg",
+            Library(Browser::Sources) => "icons/radio.svg",
+            Library(Browser::MidiMap) => "icons/midi.svg",
+            Library(Browser::Outputs) => "icons/projector.svg",
+        }
+    }
+
     fn expand(self) -> Self {
         match self {
             Library(Browser::Effects) => Tools(Inspector::Effects),
@@ -118,6 +165,15 @@ impl Page {
                 },
                 v.tr(crate::msg::dock_tabs::FX_LIBRARY),
             ),
+            Library(Browser::Generators) => (
+                "br-tab-generators",
+                if compact {
+                    v.tr(crate::msg::dock_tabs::CREATE)
+                } else {
+                    v.tr(crate::msg::dock_tabs::GENERATORS)
+                },
+                v.tr(crate::msg::dock_tabs::GENERATORS_HELP),
+            ),
             Library(Browser::Sources) => (
                 "br-tab-src",
                 if compact {
@@ -125,11 +181,13 @@ impl Page {
                 } else {
                     s.tab_sources
                 },
-                v.tr(crate::msg::dock_tabs::BUILT_EXTERNAL_SOURCES),
+                v.tr(crate::msg::dock_tabs::SOURCE_SIGNALS),
             ),
-            Library(Browser::MidiMap) => {
-                ("br-tab-midi", s.tab_midi, v.tr(crate::msg::dock_tabs::MIDI_MAPPINGS))
-            }
+            Library(Browser::MidiMap) => (
+                "br-tab-midi",
+                s.tab_midi,
+                v.tr(crate::msg::dock_tabs::MIDI_MAPPINGS),
+            ),
             Library(Browser::Outputs) => (
                 "br-tab-out",
                 if compact {
@@ -185,7 +243,7 @@ impl Dock {
     fn include_browser(&self, ws: &StudioWorkspace, layout: &mut Arrangement) {
         if self.transient(ws, *layout) {
             let i = Panel::Browser as usize;
-            // Give the five tabs and return button room on a 960 px desk.
+            // Give the six tabs and return button room on a 960 px desk.
             // A hidden pane's old width may be tiny or dominate the layout.
             let rest: u32 = layout
                 .panels()
@@ -230,7 +288,11 @@ fn cycle(pages: &[Page], page: Page, reverse: bool) -> Page {
     pages[(i + if reverse { pages.len() - 1 } else { 1 }) % pages.len()]
 }
 fn expanded_list(perform: bool) -> &'static [Page] {
-    if perform { &EXPANDED } else { &EXPANDED[..9] }
+    if perform {
+        &EXPANDED
+    } else {
+        &EXPANDED[..EXPANDED.len() - 1]
+    }
 }
 
 impl VoidCastStudioView {
@@ -462,13 +524,19 @@ impl VoidCastStudioView {
         &self,
         page: Page,
         active: Page,
-        compact: bool,
+        face: TabFace,
         big: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let p = self.theme.palette;
         let picked = page == active;
+        let compact = face == TabFace::Short;
         let (id, text, desc) = page.label(self, compact, big);
+        let ink = if picked {
+            p.arena_teal_bright()
+        } else {
+            p.arena_muted()
+        };
         let help = self.tr(crate::msg::dock_tabs::DOUBLE_CLICK_EXPAND);
         let zoomable = self.tabs_allowed() && !big;
         div()
@@ -492,11 +560,8 @@ impl VoidCastStudioView {
             } else {
                 p.arena_header()
             }))
-            .text_color(to_gpui_rgb(if picked {
-                p.arena_teal_bright()
-            } else {
-                p.arena_muted()
-            }))
+            .text_color(to_gpui_rgb(ink))
+            .gap(px(4.))
             .when(!picked, |item| {
                 item.hover(move |h| {
                     h.bg(to_gpui_rgb(p.arena_control_hover()))
@@ -504,7 +569,8 @@ impl VoidCastStudioView {
                 })
             })
             .when(picked, |item| {
-                item.relative().children(self.tab_mark(id, matches!(page, Library(_)), big))
+                item.relative()
+                    .children(self.tab_mark(id, matches!(page, Library(_)), big))
             })
             .active(move |style| style.border_color(to_gpui_rgb(p.arena_text())))
             .cursor_pointer()
@@ -521,23 +587,26 @@ impl VoidCastStudioView {
                     v.show_tab(page, big || (zoomable && event.click_count() == 2), w, cx);
                 }
             }))
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .font_weight(if picked {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_size(crate::theme::compact_px(if big {
-                        13.
-                    } else if compact {
-                        11.5
-                    } else {
-                        12.
-                    }))
-                    .child(text),
-            )
+            .child(icon_svg(page.icon(), px(if big { 17. } else { 16. }), ink))
+            .when(face != TabFace::Icon, |item| {
+                item.child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_weight(if picked {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_size(crate::theme::compact_px(if compact {
+                            11.5
+                        } else if big {
+                            13.
+                        } else {
+                            12.
+                        }))
+                        .child(text),
+                )
+            })
     }
     pub(super) fn expand_control(
         &self,
@@ -597,18 +666,26 @@ impl VoidCastStudioView {
             return None;
         }
         let perform = self.prefs.desk_kind() == Layout::Perform;
-        let compact = width < if self.prefs.english { 460. } else { 331. };
+        let expand = self.expand_control(active, cx);
+        let count = INSPECT.len() + usize::from(perform) + usize::from(combined);
+        let face = tab_face(
+            width,
+            count,
+            usize::from(expand.is_some()),
+            false,
+            self.prefs.english,
+        );
         let mut bar = self.rail();
         if perform {
-            bar = bar.child(self.tab(Pads, active, compact, false, cx));
+            bar = bar.child(self.tab(Pads, active, face, false, cx));
         }
         if combined {
-            bar = bar.child(self.tab(Clip, active, compact, false, cx));
+            bar = bar.child(self.tab(Clip, active, face, false, cx));
         }
         for page in INSPECT {
-            bar = bar.child(self.tab(page, active, compact, false, cx));
+            bar = bar.child(self.tab(page, active, face, false, cx));
         }
-        Some(bar.children(self.expand_control(active, cx)))
+        Some(bar.children(expand))
     }
     pub(super) fn browser_tabs(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
         if self.expanded_page().is_some() {
@@ -616,11 +693,14 @@ impl VoidCastStudioView {
         }
         let active = Library(self.workspace.arena.browser_tab);
         let mut bar = self.rail();
-        let compact = width < if self.prefs.english { 430. } else { 352. };
+        let expand = self.expand_control(active, cx);
+        let close = self.transient_browser_visible() && !self.workspace.arena.show_midi_map;
+        let controls = usize::from(expand.is_some()) + usize::from(close);
+        let face = tab_face(width, LIBRARY.len(), controls, false, self.prefs.english);
         for page in LIBRARY {
-            bar = bar.child(self.tab(page, active, compact, false, cx));
+            bar = bar.child(self.tab(page, active, face, false, cx));
         }
-        if self.transient_browser_visible() && !self.workspace.arena.show_midi_map {
+        if close {
             let p = self.theme.palette;
             let hint = self.tr(crate::msg::dock_tabs::HIDE_TEMPORARY_BROWSER);
             let project = self.workspace.arena.project_generation;
@@ -651,7 +731,7 @@ impl VoidCastStudioView {
                     })),
             );
         }
-        Some(bar.children(self.expand_control(active, cx)))
+        Some(bar.children(expand))
     }
     pub(super) fn render_focused_dock(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let p = self.theme.palette;
@@ -679,8 +759,9 @@ impl VoidCastStudioView {
             })),
         );
         let pages = expanded_list(self.prefs.desk_kind() == Layout::Perform);
+        let face = tab_face(self.window_size.0, pages.len(), 0, true, self.prefs.english);
         for &tab in pages {
-            tabs = tabs.child(self.tab(tab, page, self.window_size.0 < 1290., true, cx));
+            tabs = tabs.child(self.tab(tab, page, face, true, cx));
         }
         let right = match page {
             Pads => self.render_jam_panel(cx).into_any_element(),
@@ -756,6 +837,7 @@ mod tests {
         let original = prefs.arrangement();
         for tab in [
             Browser::Files,
+            Browser::Generators,
             Browser::Sources,
             Browser::Effects,
             Browser::Outputs,
@@ -808,6 +890,54 @@ mod tests {
         dock.sync(&ws);
         assert!(!dock.transient(&ws, hidden));
         assert_eq!(dock.page, None);
+    }
+
+    #[test]
+    fn narrow_rails_reserve_return_controls_before_choosing_labels() {
+        for english in [true, false] {
+            assert_eq!(tab_face(240., 6, 1, false, english), TabFace::Icon);
+            assert_eq!(
+                tab_face(260., LIBRARY.len(), 2, false, english),
+                TabFace::Icon
+            );
+            assert_eq!(
+                tab_face(1920., EXPANDED.len(), 0, true, english),
+                TabFace::Full
+            );
+        }
+        assert_eq!(tab_face(960., EXPANDED.len(), 0, true, true), TabFace::Icon);
+        assert_eq!(
+            tab_face(960., EXPANDED.len(), 0, true, false),
+            TabFace::Short
+        );
+        assert_eq!(
+            tab_face(430., LIBRARY.len(), 1, false, false),
+            TabFace::Short
+        );
+        assert_eq!(
+            tab_face(430., LIBRARY.len(), 2, false, false),
+            TabFace::Icon
+        );
+    }
+
+    #[test]
+    fn both_editor_rails_use_distinct_embedded_icons_and_keep_generators_separate() {
+        use gpui::AssetSource;
+        for pages in [&LIBRARY[..], expanded_list(true), expanded_list(false)] {
+            let mut seen = std::collections::HashSet::new();
+            for page in pages {
+                assert!(seen.insert(page.icon()));
+                assert!(crate::icons::StudioAssets
+                    .load(page.icon())
+                    .unwrap()
+                    .is_some());
+            }
+            let create = Library(Browser::Generators);
+            let inputs = Library(Browser::Sources);
+            assert!(pages.contains(&create) && pages.contains(&inputs));
+            assert_eq!(cycle(pages, create, false), inputs);
+            assert_eq!(cycle(pages, inputs, true), create);
+        }
     }
 
     #[test]

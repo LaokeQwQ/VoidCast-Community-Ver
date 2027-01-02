@@ -43,7 +43,7 @@ fn temperature(value: f32) -> Option<f32> {
 }
 
 impl Snapshot {
-    fn with_system(mut self, data: ResourceMetrics) -> Self {
+    pub(super) fn with_system(mut self, data: ResourceMetrics) -> Self {
         if data.rates_ready {
             self.cpu_pct = percentage(data.cpu_percent);
         }
@@ -107,11 +107,15 @@ impl Sampler {
     }
 
     fn recent(&self) -> Option<Snapshot> {
+        self.reading().map(|(_, data)| data)
+    }
+
+    fn reading(&self) -> Option<(Instant, Snapshot)> {
         if self.stop.load(Ordering::Acquire) {
             return None;
         }
         let (at, data) = (*self.latest.try_lock().ok()?)?;
-        (at.elapsed() < MAX_AGE).then_some(data)
+        (at.elapsed() < MAX_AGE).then_some((at, data))
     }
 }
 
@@ -153,6 +157,13 @@ impl Meter {
         }
         self.worker = Sampler::start(adapter);
         self.retry = self.worker.is_none().then(|| Instant::now() + RESTART);
+    }
+
+    pub(super) fn report_reading(&self) -> Option<(Instant, Snapshot)> {
+        if !self.enabled {
+            return None;
+        }
+        self.worker.as_ref()?.reading()
     }
 
     pub(super) fn snapshot(&self, resources: ResourceMetrics) -> Snapshot {

@@ -637,6 +637,19 @@ impl VoidCastStudioView {
         let cell = if empty {
             let is_fx = self.workspace.track_role(layer_u16) == Some(TrackRole::Effect);
             cell
+                .when(self.can_drop_shelf_file(origin), |cell| {
+                    cell.drag_over::<file_shelf::ShelfDrag>(move |style, _, _, _| {
+                        style.border_2().border_color(to_gpui_rgb(p.arena_teal_bright()))
+                            .bg(to_gpui_rgb(p.arena_control_hover()))
+                    })
+                    .on_drop::<file_shelf::ShelfDrag>(cx.listener(move |this, drag: &file_shelf::ShelfDrag, window, cx| {
+                        cx.stop_propagation();
+                        if window.is_window_active() {
+                            this.focus_handle.focus(window);
+                            this.drop_shelf_file(origin, drag, cx);
+                        }
+                    }))
+                })
                 .drag_over::<FxDrag>(move |style, _, _, _| {
                     let edge = if is_fx { p.arena_teal_bright() } else { p.arena_amber() };
                     style.border_2().border_color(to_gpui_rgb(edge))

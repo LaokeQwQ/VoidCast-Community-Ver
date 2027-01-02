@@ -22,11 +22,16 @@ impl Pick {
     }
 }
 
-fn layer_badge(ws: &StudioWorkspace) -> String {
+fn layer_badge(ws: &StudioWorkspace, english: bool) -> String {
     let deck = ws.arena.active_deck + 1;
+    let (page, layer) = if english {
+        (crate::msg::shared::DECK.1, crate::msg::effects::LAYER.1)
+    } else {
+        (crate::msg::shared::DECK.0, crate::msg::effects::LAYER.0)
+    };
     match track_index_for_layer(ws.arena.selected_layer) {
-        Some(i) => format!("Deck {deck} · L{}", i + 1),
-        None => format!("Deck {deck}"),
+        Some(i) => format!("{page} {deck} · {layer} {}", i + 1),
+        None => format!("{page} {deck}"),
     }
 }
 
@@ -44,8 +49,13 @@ fn placement_hint(dest: &MediaDestination, english: bool) -> String {
         (false, true) => "选中空位",
         (false, false) => "首个空位",
     };
-    let fx = if dest.preset.is_empty() { "" } else { " + FX" };
-    format!("{label} {pad:02}{fx}")
+    let mut hint = format!("{label} {pad:02}");
+    if !dest.preset.is_empty() {
+        let (zh, en) = crate::msg::shared::FX;
+        hint.push_str(" + ");
+        hint.push_str(if english { en } else { zh });
+    }
+    hint
 }
 
 impl VoidCastStudioView {
@@ -111,6 +121,34 @@ impl VoidCastStudioView {
                         },
                     ));
                 }
+                menu = menu.separator();
+                for (drawer, icon, label, key) in [
+                    (
+                        Drawer::AutoShow,
+                        "icons/arrange.svg",
+                        desk.tr(crate::msg::desk::AUTO_STUDIO_MENU),
+                        if cfg!(target_os = "macos") { "⇧⌘A" } else { "Ctrl+Shift+A" },
+                    ),
+                    (
+                        Drawer::Community,
+                        "icons/community.svg",
+                        desk.tr(crate::msg::desk::COMMUNITY),
+                        "F7",
+                    ),
+                ] {
+                    let owner = owner.clone();
+                    menu = menu.item(context_ui::action(p, icon, label, key).on_click(
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if this.context_editable()
+                                    && this.workspace.arena.project_generation == project
+                                {
+                                    this.show_drawer(Some(drawer), window, cx);
+                                }
+                            });
+                        },
+                    ));
+                }
                 menu
             })
     }
@@ -147,8 +185,6 @@ impl VoidCastStudioView {
         let owner = cx.weak_entity();
         let available = self.context_editable();
         button
-            .gap(px(3.))
-            .child(icon_svg("icons/chevron-down.svg", px(11.), p.arena_muted()))
             .when(!available, |b| b.opacity(0.6).cursor_default())
             .studio_choice(cx, move |menu: PopupMenu, _, cx| {
                 let Some(view) = owner.upgrade() else {
@@ -161,7 +197,7 @@ impl VoidCastStudioView {
                     menu,
                     p,
                     desk.tr(crate::msg::desk::IMAGES_VIDEOS),
-                    layer_badge(ws),
+                    layer_badge(ws, desk.locale == Locale::EnUs),
                 );
                 if let Some(reason) = desk.import_block() {
                     menu = menu.label(reason);
@@ -266,7 +302,8 @@ mod tests {
         let mut ws = StudioWorkspace::new();
         ws.select_deck(1);
         assert!(ws.select_empty_pad(3, 17));
-        assert_eq!(layer_badge(&ws), "Deck 2 · L3");
+        assert_eq!(layer_badge(&ws, true), "Deck 2 · Layer 3");
+        assert_eq!(layer_badge(&ws, false), "素材页 2 · 图层 3");
         ws.clip_matrix
             .slot_mut(3, 17)
             .unwrap()
@@ -274,7 +311,7 @@ mod tests {
             .push(crate::fx::new_slot(0).unwrap());
         let one = Pick::One.target(&ws, None).unwrap();
         assert_eq!(placement_hint(&one, true), "Selected 08 + FX");
-        assert_eq!(placement_hint(&one, false), "选中空位 08 + FX");
+        assert_eq!(placement_hint(&one, false), "选中空位 08 + 效果");
         let files = Pick::Files.target(&ws, None).unwrap();
         let folder = Pick::Folder.target(&ws, None).unwrap();
         assert!(files == folder);

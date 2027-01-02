@@ -220,6 +220,8 @@ class PackageTests(unittest.TestCase):
         version = self.prepare_copy()
 
         def run(*args, **kwargs):
+            if args[1] == "--print-format":
+                return media_format
             if args[1] == "--edition":
                 return edition
             if args[1] == "--audio-backends":
@@ -237,6 +239,10 @@ class PackageTests(unittest.TestCase):
         self.run_check.side_effect = run
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
                 patch.object(package, "check_binary"), contextlib.redirect_stdout(io.StringIO()):
+            media_format = "v1"
+            with self.assertRaisesRegex(RuntimeError, "ML-DSA-65"):
+                package.test_copy(self.contents.parent, self.base, version, False, package.CPU)
+            media_format = "v2:ML-DSA-65"
             edition = "other"
             with self.assertRaisesRegex(RuntimeError, "Wrong Studio edition"):
                 package.test_copy(self.contents.parent, self.base, version, False, package.CPU)
@@ -274,7 +280,7 @@ class PackageTests(unittest.TestCase):
         checks.reset_mock(side_effect=True)
         self.run_check.reset_mock()
         lesson = json.dumps({"clips": [{"online": True}] * 13})
-        self.run_check.side_effect = [None, None, None, "community", None,
+        self.run_check.side_effect = [None, "v2:ML-DSA-65", None, None, "community", None,
                                       "coreaudio,system-output,app-output", lesson, lesson]
         report = verify()
         self.bridge.assert_called_once_with(self.contents, self.base, self.run_check.call_args.kwargs["env"], "x86_64")
@@ -283,7 +289,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(report["smoke_test"], "arch -x86_64")
         self.assertEqual(checks.call_args_list, [call(bins / name, "x86_64") for name in package.TOOLS])
         probes = self.run_check.call_args_list[1:]
-        self.assertEqual([cmd.args[3] for cmd in probes], ["-version", "-version", "--edition",
+        self.assertEqual([cmd.args[3] for cmd in probes], ["--print-format", "-version", "-version", "--edition",
                          "--self-test", "--audio-backends", "--inspect-show", "--inspect-show"])
         for cmd in probes:
             self.assertEqual(cmd.args[:2], ("/usr/bin/arch", "-x86_64"))

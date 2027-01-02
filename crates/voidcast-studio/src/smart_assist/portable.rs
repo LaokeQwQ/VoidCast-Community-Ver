@@ -376,13 +376,19 @@ pub(crate) fn local_mount(path: &Path) -> bool {
     mac_local(name, mounts)
 }
 
+/// A cloud stub can advertise a non-zero logical size. Reject it before
+/// ranking a folder as well as on the actual open, without fetching data.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_dataless(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
 #[cfg(target_os = "macos")]
 fn open_regular(path: &Path, stopped: &impl Fn() -> bool) -> Option<File> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::MetadataExt,
     };
-    const DATALESS: u32 = 0x4000_0000;
     let mut current = File::open("/").ok()?;
     let mut parts = path.strip_prefix("/").ok()?.components().peekable();
     while let Some(part) = parts.next() {
@@ -411,7 +417,7 @@ fn open_regular(path: &Path, stopped: &impl Fn() -> bool) -> Option<File> {
         }
         let before = unsafe { info.assume_init() };
         let kind = if leaf { libc::S_IFREG } else { libc::S_IFDIR };
-        if before.st_mode & libc::S_IFMT != kind || before.st_flags & DATALESS != 0 {
+        if before.st_mode & libc::S_IFMT != kind || mac_dataless(before.st_flags) {
             return None;
         }
         let flags = libc::O_RDONLY
@@ -429,7 +435,7 @@ fn open_regular(path: &Path, stopped: &impl Fn() -> bool) -> Option<File> {
         let meta = current.metadata().ok()?;
         if meta.dev() != before.st_dev as u64
             || meta.ino() != before.st_ino
-            || std::os::macos::fs::MetadataExt::st_flags(&meta) & DATALESS != 0
+            || mac_dataless(std::os::macos::fs::MetadataExt::st_flags(&meta))
         {
             return None;
         }
@@ -451,6 +457,14 @@ fn open_regular(_: &Path, _: &impl Fn() -> bool) -> Option<File> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn mac_cloud_only_clips_do_not_take_up_preview_slots() {
+        assert!(mac_dataless(0x4000_0000));
+        assert!(mac_dataless(0x4000_0001));
+        assert!(!mac_dataless(0));
+        assert!(!mac_dataless(0x8000_0001));
+    }
 
     #[test]
     fn versioned_samples_fit_the_budget_and_stop_between_reads() {

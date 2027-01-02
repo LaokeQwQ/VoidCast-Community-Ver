@@ -3,7 +3,6 @@ package transfer
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +20,7 @@ var (
 
 type Config struct {
 	Cache      string
-	Key        ed25519.PublicKey
+	Key        PublisherKey
 	Workers    int
 	DownloadIP string
 	LANIP      string
@@ -38,7 +37,7 @@ type Progress func(source string, done, size int64)
 
 type Service struct {
 	cache    string
-	key      ed25519.PublicKey
+	key      PublisherKey
 	workers  int
 	origin   *http.Client
 	peer     *peer
@@ -49,7 +48,7 @@ type Service struct {
 // New starts only the selected LAN listener, and only when explicitly enabled.
 // An unavailable LAN card leaves the origin download path usable.
 func New(cfg Config) (*Service, string, error) {
-	if len(cfg.Key) != ed25519.PublicKeySize || cfg.Cache == "" || cfg.Workers < 1 || cfg.Workers > 16 {
+	if cfg.Key.public == nil || cfg.Cache == "" || cfg.Workers < 1 || cfg.Workers > 16 {
 		return nil, "", errors.New("expected cache, trusted public key and 1-16 workers")
 	}
 	local := net.ParseIP(cfg.DownloadIP).To4()

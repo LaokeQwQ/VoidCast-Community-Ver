@@ -97,6 +97,7 @@ impl VoidCastStudioView {
     }
 
     fn switch_cover(&mut self, cover: Cover) {
+        self.auto_stop();
         let queued = self.workspace.arena.audition.next_beat;
         if !switch(&mut self.workspace, cover, self.emergency_cut_latched) {
             self.flash(self.tr(crate::msg::desk::RESET_EMERGENCY_CUT_FIRST));

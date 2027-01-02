@@ -120,6 +120,7 @@ pub(crate) fn mood_tags(name: &str, shader: Option<u8>, color: Option<Rgb>) -> V
 
 /// Approximate the hue of the main non-transparent region from the cached
 /// BGRA8 poster. Sample at most 97 pixels and never lock a decoder or GPU.
+#[cfg(any(feature = "gpui-ui", test))]
 pub(crate) fn poster_color(bytes: &[u8]) -> Option<Rgb> {
     if !bytes.len().is_multiple_of(4) || bytes.is_empty() {
         return None;

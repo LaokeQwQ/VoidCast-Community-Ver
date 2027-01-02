@@ -1,0 +1,64 @@
+<Composition name="Fixture" currentDeckIndex="1">
+  <VideoTrack>
+    <RenderPass type="RenderPassChain">
+      <RenderPass type="DryWetEffect">
+        <RenderPass type="ShiftRGB" baseType="Effect">
+          <Params><ParamRange name="Distance" value="0.5"/></Params>
+        </RenderPass>
+        <ChoosableMixer name="Mixer"><RenderPass type="Alpha" baseType="Mixer"/></ChoosableMixer>
+      </RenderPass>
+      <RenderPass type="VendorFX" baseType="Effect"/>
+    </RenderPass>
+  </VideoTrack>
+  <Layer layerIndex="0" name="Light">
+    <VideoTrack><RenderPass type="RenderPassChain">
+      <RenderPass type="HueRotate" baseType="Effect">
+        <Params><ParamRange name="Hue Rotate" value="180"/></Params>
+      </RenderPass>
+    </RenderPass></VideoTrack>
+  </Layer>
+  <Deck deckIndex="1" name="Next">
+    <Clip layerIndex="0" columnIndex="0"><PreloadData><VideoFile value="local.mov"/></PreloadData></Clip>
+    <Clip layerIndex="1" columnIndex="1"><PreloadData><VideoFile value="https://invalid.example/no.mp4"/></PreloadData></Clip>
+  </Deck>
+  <Deck deckIndex="0" name="Intro">
+    <ColumnAttributes index="10" name="Drop"/>
+    <Clip layerIndex="0" columnIndex="0" name="Beam">
+      <VideoTrack>
+        <RenderPass type="RenderPassChain">
+          <RenderPass type="DryWetEffect" name="Renamed by DJ">
+            <Params name="Params"><ParamRange name="Opacity" value="0">
+              <PhaseSourceTimeline><Beats_d numManualBeats="4"/></PhaseSourceTimeline>
+              <BehaviourDouble><Modifier><ModifierEnvelope>
+                <points><point x="0" y="0"/><point x="0.5" y="1"/><point x="1" y="0"/></points>
+              </ModifierEnvelope></Modifier></BehaviourDouble>
+            </ParamRange></Params>
+            <RenderPass type="ShiftRGB" baseType="Effect">
+              <Params><ParamRange name="Distance" value="0.25"/></Params>
+            </RenderPass>
+            <ChoosableMixer name="Mixer"><RenderPass type="Add" baseType="Mixer"/></ChoosableMixer>
+          </RenderPass>
+          <RenderPass type="Invert" baseType="Effect" bypassed="1"/>
+          <RenderPass type="Invert" baseType="Effect"/>
+          <RenderPass type="Mirror" baseType="Effect">
+            <Params><ParamRange name="Amount" value="NaN"/></Params>
+          </RenderPass>
+        </RenderPass>
+        <PrimarySource><VideoSource type="VideoFormatReaderSource" width="1920" height="1080">
+          <VideoFormatReaderSource fileName="local.mov"/>
+        </VideoSource></PrimarySource>
+      </VideoTrack>
+    </Clip>
+    <Clip layerIndex="5" columnIndex="10" name="Missing">
+      <PreloadData><VideoFile value="moved/lost.mov"/></PreloadData>
+    </Clip>
+  </Deck>
+  <Deck deckIndex="2" name="Wire">
+    <Clip layerIndex="0" columnIndex="0"><VideoTrack><PrimarySource>
+      <VideoSource type="WireVideoSource"/>
+    </PrimarySource></VideoTrack></Clip>
+  </Deck>
+  <Deck deckIndex="3" name="Sparse">
+    <Clip layerIndex="255" columnIndex="4095"><PreloadData><VideoFile value="remote/last.mov"/></PreloadData></Clip>
+  </Deck>
+</Composition>

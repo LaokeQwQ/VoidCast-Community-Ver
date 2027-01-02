@@ -5,7 +5,6 @@
 //! never a claim about a person's emotions. No decoder or network I/O occurs
 //! in the ranker. Recommendations always explain their source.
 
-#[cfg(any(feature = "gpui-ui", test))]
 pub(crate) mod materials;
 #[cfg(any(feature = "gpui-ui", test))]
 pub(crate) mod memory;

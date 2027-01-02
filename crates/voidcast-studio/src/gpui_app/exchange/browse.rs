@@ -585,9 +585,9 @@ impl VoidCastStudioView {
                     self.keycap(
                         "look-stage",
                         format!(
-                            "{}  ·  Deck {} / {} {}",
+                            "{}  ·  {} / {} {}",
                             self.tr(crate::msg::exchange::STAGE),
-                            dest / DECK_COLUMNS + 1,
+                            self.deck_page_label(usize::from(dest / DECK_COLUMNS)),
                             self.tr(crate::msg::shared::COL),
                             dest % DECK_COLUMNS + 1
                         ),

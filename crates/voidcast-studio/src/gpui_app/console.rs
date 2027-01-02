@@ -9,11 +9,19 @@ mod projects;
 mod strip;
 
 pub(super) use global_tools::compact_title_lights;
+pub(super) use strip::ToolState;
 
 // Only non-interactive islands make up the caption. Do not cover the
 // menu, window controls or On-Air hold targets with an overlapping hitbox.
 pub(super) fn title_region(region: Div) -> Div {
     super::window_move::caption(region)
+}
+
+/// First child of a relative drawer header. GPUI hit-tests in reverse paint
+/// order. Every interactive sibling must occlude this background, including
+/// the padding of its button; passive labels and gaps remain draggable.
+pub(super) fn title_backdrop() -> Div {
+    title_region(div().absolute().inset_0())
 }
 
 pub(super) fn title_spacer() -> Div {
@@ -54,6 +62,7 @@ impl Feedback {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Drawer {
+    AutoShow,
     About,
     Deck,
     Welcome,
@@ -142,6 +151,9 @@ impl VoidCastStudioView {
         self.dock.close();
         self.beginner_tools_for = None;
         self.prefs.layout = layout;
+        if !self.beginner_practice && matches!(layout, Layout::Studio | Layout::Beginner) {
+            self.set_auto_advanced(layout == Layout::Studio);
+        }
         self.perform_inspector = false;
         self.workspace.arena.show_dj_booth = self.prefs.arrangement().booth;
         self.persist_preferences();
@@ -270,6 +282,7 @@ impl VoidCastStudioView {
         if mode != Some(Drawer::About) {
             self.lab.disarm();
         }
+        self.auto_editor_transition(mode);
         self.drawer = mode;
         self.refresh_output_tab(window, cx);
         self.exchange.confirm = None;
@@ -393,8 +406,8 @@ impl VoidCastStudioView {
 
     fn layout_label(&self, kind: Layout) -> &'static str {
         match kind {
-            Layout::Beginner => self.tr(crate::msg::shared::BEGINNER),
-            Layout::Studio => self.tr(crate::msg::shared::STUDIO),
+            Layout::Beginner => self.tr(crate::msg::practice::SIMPLE),
+            Layout::Studio => self.tr(crate::msg::practice::PROFESSIONAL),
             Layout::Perform => self.tr(crate::msg::shared::LIVE_LAYOUT),
             Layout::Browse => self.tr(crate::msg::shared::BROWSE),
             Layout::Custom => self.tr(crate::msg::shared::CUSTOM),
@@ -425,162 +438,283 @@ impl VoidCastStudioView {
         row
     }
 
-    pub(super) fn render_console_bar(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_console_bar(&self, fullscreen: bool, cx: &mut Context<Self>) -> Div {
+        #[cfg(target_os = "macos")]
+        let _ = fullscreen;
         let press = self.cover_press();
         let p = self.theme.palette;
         let live = &self.workspace.arena;
-        let width = self.window_size.0;
-        let strip = strip::Strip::at(width, self.prefs.english, self.prefs.hardware_meter);
-        let strip::Strip { wide, compact, tight, .. } = strip;
+        let diagnostics = self.diagnostics_chip();
+        let strip = strip::Strip::at(
+            self.window_size.0,
+            self.prefs.english,
+            self.prefs.hardware_meter,
+            diagnostics.is_some(),
+        );
         let mut bar = h_flex()
             .w_full()
             .h(px(46.))
             .flex_shrink_0()
             .items_center()
-            .gap(px(if compact { 4. } else { 6. }))
-            .px(px(9.))
+            .gap(px(4.))
+            .px(px(8.))
             .bg(to_gpui_rgb(p.arena_panel()))
             .border_t_1()
             .border_color(to_gpui_rgb(p.arena_seam()))
-            .when(!strip.abbreviated, |bar| bar.child(
-                title_region(h_flex().h_full())
-                    .flex_shrink_0().items_center().gap(px(6.)).mr(px(4.))
-                    .child(div().font_weight(FontWeight::BOLD).text_size(px(15.)).child("VoidCast"))
-                    .child(div().text_size(crate::theme::compact_px(10.))
-                        .font_weight(FontWeight::SEMIBOLD).text_color(to_gpui_rgb(p.arena_teal_bright()))
-                        .child(if wide { "COMMUNITY" } else { "CE" }))))
-            .when(!live.show_midi_map, |bar| bar.child(self.pad_mode_key(cx)));
-        let live_index = self.gpu.live_input_layer()
+            .when(strip.brand, |bar| {
+                bar.child(
+                    title_region(h_flex().h_full())
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .mr(px(4.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(15.))
+                                .child("VoidCast"),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::compact_px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgb(p.arena_teal_bright()))
+                                .child(if strip.wide { "COMMUNITY" } else { "CE" }),
+                        ),
+                )
+            })
+            .when(!live.show_midi_map, |bar| {
+                bar.child(self.pad_mode_key(strip.modes, cx))
+            });
+        let live_index = self
+            .gpu
+            .live_input_layer()
             .and_then(|l| STAGE_LAYERS.iter().position(|&v| v == l));
         #[cfg(any(windows, target_os = "macos"))]
         let audio_active = self.network_panel.audio.source().is_some();
         #[cfg(not(any(windows, target_os = "macos")))]
         let audio_active = false;
+        let mut tools = h_flex().flex_none().items_center().gap(px(2.));
         for (id, kind, path, label, tip) in [
-            ("tool-3", Drawer::Network, "icons/radio.svg", self.tr(crate::msg::desk::INPUTS),
-                self.tr(crate::msg::desk::AUDIO_VIDEO_CONNECTIONS_F8)),
-            ("tool-2", Drawer::Community, "icons/layers.svg", self.tr(crate::msg::desk::COMMUNITY),
-                self.tr(crate::msg::desk::SCENE_LIBRARY_PLUGINS_F7)),
+            (
+                "tool-autoshow",
+                Drawer::AutoShow,
+                "icons/arrange.svg",
+                "AutoShow",
+                self.tr(crate::msg::desk::AUTO_STUDIO_OPEN),
+            ),
+            (
+                "tool-3",
+                Drawer::Network,
+                "icons/radio.svg",
+                self.tr(crate::msg::desk::INPUTS),
+                self.tr(crate::msg::desk::AUDIO_VIDEO_CONNECTIONS_F8),
+            ),
+            (
+                "tool-2",
+                Drawer::Community,
+                "icons/community.svg",
+                self.tr(crate::msg::desk::COMMUNITY),
+                self.tr(crate::msg::desk::SCENE_LIBRARY_PLUGINS_F7),
+            ),
         ] {
+            if kind == Drawer::Community && !strip.community {
+                continue;
+            }
             let open = self.drawer == Some(kind);
+            let width = if kind == Drawer::AutoShow { strip.auto } else { strip.tools };
             let input = kind == Drawer::Network;
             let active = open || (input && (live_index.is_some() || audio_active));
-            let caption = if strip.icon_tools { String::new() }
-                else if let Some(i) = live_index.filter(|_| input) { format!("{label} L{}",i+1) }
-                else { label.to_owned() };
-            bar = bar.child(self.keycap(id, caption, active)
-                .gap(px(if strip.icon_tools { 0. } else { 5. }))
-                .px(px(if compact { 7. } else { 9. }))
-                .when(strip.icon_tools || !compact, |b| b.child(icon_svg(
-                    path, px(14.), if active { p.arena_active_clip_text() } else { p.arena_muted() })))
-                .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(tip).build(w,cx))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.show_drawer(if open { None } else { Some(kind) }, w, cx);
-                })));
+            let tip = if let Some(i) = live_index.filter(|_| input) {
+                format!("{tip} · {} {}", self.tr(crate::msg::effects::LAYER), i + 1)
+            } else {
+                tip.to_owned()
+            };
+            let state = if active {
+                ToolState::Selected
+            } else {
+                ToolState::Idle
+            };
+            tools = tools.child(
+                self.console_tool(id, path, label, tip, width, state)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.show_drawer(if open { None } else { Some(kind) }, w, cx);
+                    })),
+            );
         }
+        bar = bar.child(tools);
         if self.prefs.hardware_meter {
             bar = bar.child(self.hardware_strip());
         }
-        if !tight {
+        bar = bar.children(diagnostics);
+        if strip.progress {
             if self.conversions.running() {
-                bar = bar.child(self.keycap("running-conversion", self.conversions.badge(), false)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.show_drawer(Some(Drawer::Conversion), w, cx);
-                    })));
+                bar = bar.child(
+                    self.keycap("running-conversion", self.conversions.badge(), false)
+                        .max_w(px(112.))
+                        .truncate()
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.show_drawer(Some(Drawer::Conversion), w, cx);
+                        })),
+                );
             } else if let Some(progress) = self.network_panel.progress_label() {
                 bar = bar.child(self.body_text(progress).max_w(px(112.)).truncate());
             }
         }
         let mapping = midi_mapping_active(&self.workspace, self.preflight.is_some());
-        let bar = bar.child(title_spacer())
-        .when(!tight && self.network_panel.ndi_live(), |row| {
-            row.child(
-                self.body_text("NDI")
-                    .text_color(to_gpui_rgb(p.arena_teal_bright())),
-            )
-        })
-        .child(self.render_domo_badge(false, tight || width < 1140., cx))
-        .child(div().w(px(1.)).h(px(17.)).mx(px(2.)).bg(to_gpui_rgb(p.border)))
-        .child(
-            self.keycap(
-                "desk-freeze",
-                if mapping {
-                    self.tr(crate::msg::desk::MAP_FREEZE)
+        let cover_state = |target, active, tone| {
+            if mapping {
+                if self.midi_router.armed_target() == Some(target) {
+                    ToolState::Selected
                 } else {
-                    self.tr(crate::msg::desk::FREEZE_F)
-                },
-                if mapping {
-                    self.midi_router.armed_target() == Some(MidiTarget::Freeze)
-                } else {
-                    live.freeze_hold
-                },
-            )
-            .stage_control(press::Hit::Freeze, cx, move |this, ev, window, cx| {
-                this.click_cover(press, MidiTarget::Freeze, ev, window, cx);
-            }),
-        )
-        .child(
-            self.keycap(
-                "desk-blackout",
-                if mapping {
-                    self.tr(crate::msg::desk::MAP_BLACKOUT)
-                } else {
-                    self.tr(crate::msg::desk::BLACKOUT_B)
-                },
-                if mapping {
-                    self.midi_router.armed_target() == Some(MidiTarget::Blackout)
-                } else {
-                    live.blackout
-                },
-            )
-            .when(!mapping && live.blackout, |button| {
-                button
-                    .bg(to_gpui_rgb(p.arena_red()))
-                    .text_color(to_gpui_rgb(p.destructive_foreground))
-            })
-            .stage_control(press::Hit::Black, cx, move |this, ev, window, cx| {
-                this.click_cover(press, MidiTarget::Blackout, ev, window, cx);
-            }),
-        )
-        .when(!tight, |bar| bar.child(
-            self.keycap("desk-help", "?", false)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_shortcut_overlay(window);
-                    cx.notify();
-                })),
-        ));
-        #[cfg(not(target_os = "macos"))]
-        let bar = bar.child(
+                    ToolState::Idle
+                }
+            } else if active {
+                tone
+            } else {
+                ToolState::Idle
+            }
+        };
+        let freeze_tip = self.tr(if mapping {
+            crate::msg::desk::MAP_FREEZE
+        } else {
+            crate::msg::desk::FREEZE_F
+        });
+        let black_tip = self.tr(if mapping {
+            crate::msg::desk::MAP_BLACKOUT
+        } else {
+            crate::msg::desk::BLACKOUT_B
+        });
+        let spacer = || {
             div()
+                .flex_shrink_0()
                 .w(px(1.))
                 .h(px(18.))
-                .mx(px(2.))
-                .bg(to_gpui_rgb(p.arena_seam())),
-        )
-        .child(
-            self.keycap("window-minimize", "—", false)
-                .w(px(34.))
-                .on_click(|_, window, _| window.minimize_window()),
-        )
-        .child(
-            self.keycap("window-fullscreen", "", false)
-                .w(px(34.)).px(px(0.)).justify_center()
-                .child(icon_svg("icons/window-maximize.svg", px(15.), p.arena_text()))
-                .tooltip({
-                    let tip = self.tr(crate::msg::desk::TOGGLE_FULLSCREEN);
-                    move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx)
-                })
-                .on_click(|_, window, _| window.toggle_fullscreen()),
-        )
-        .child(
-            self.keycap("window-close", "×", false)
-                .w(px(34.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.allow_studio_close(cx) {
-                        window.remove_window();
-                    }
-                })),
+                .bg(to_gpui_rgb(p.arena_seam()))
+        };
+        let mut controls = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                self.console_tool(
+                    "desk-freeze",
+                    "icons/freeze.svg",
+                    self.tr(crate::msg::shared::FREEZE),
+                    freeze_tip,
+                    strip.covers,
+                    cover_state(MidiTarget::Freeze, live.freeze_hold, ToolState::Live),
+                )
+                .stage_control(
+                    press::Hit::Freeze,
+                    cx,
+                    move |this, ev, window, cx| {
+                        this.click_cover(press, MidiTarget::Freeze, ev, window, cx);
+                    },
+                ),
+            )
+            .child(
+                self.console_tool(
+                    "desk-blackout",
+                    "icons/blackout.svg",
+                    self.tr(crate::msg::shared::BLACKOUT),
+                    black_tip,
+                    strip.covers,
+                    cover_state(MidiTarget::Blackout, live.blackout, ToolState::Blackout),
+                )
+                .stage_control(
+                    press::Hit::Black,
+                    cx,
+                    move |this, ev, window, cx| {
+                        this.click_cover(press, MidiTarget::Blackout, ev, window, cx);
+                    },
+                ),
+            );
+        controls = controls.child(
+            self.console_tool(
+                "desk-help",
+                "icons/help.svg",
+                "",
+                format!("{} · F1", self.tr(crate::msg::keymap::KEYBOARD_SHORTCUTS)),
+                strip::ICON,
+                if live.show_shortcuts {
+                    ToolState::Selected
+                } else {
+                    ToolState::Idle
+                },
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_shortcut_overlay(window);
+                cx.notify();
+            })),
         );
+        let bar = bar
+            .child(title_spacer())
+            .when(strip.progress && self.network_panel.ndi_live(), |row| {
+                row.child(
+                    self.body_text("NDI")
+                        .text_color(to_gpui_rgb(p.arena_teal_bright())),
+                )
+            })
+            .child(self.render_domo_badge(false, !strip.progress, cx))
+            .child(spacer())
+            .child(controls);
+        #[cfg(not(target_os = "macos"))]
+        let bar = {
+            let (path, tip) = if fullscreen {
+                (
+                    "icons/window-restore.svg",
+                    self.tr(crate::msg::desk::EXIT_FULLSCREEN),
+                )
+            } else {
+                (
+                    "icons/window-expand.svg",
+                    self.tr(crate::msg::shared::FULLSCREEN),
+                )
+            };
+            let windows = h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    self.console_tool(
+                        "window-minimize",
+                        "icons/window-minimize.svg",
+                        "",
+                        self.tr(crate::msg::desk::MINIMIZE_WINDOW),
+                        strip::ICON,
+                        ToolState::Idle,
+                    )
+                    .on_click(|_, window, _| window.minimize_window()),
+                )
+                .child(
+                    self.console_tool(
+                        "window-fullscreen",
+                        path,
+                        "",
+                        tip,
+                        strip::ICON,
+                        ToolState::Idle,
+                    )
+                    .on_click(|_, window, _| window.toggle_fullscreen()),
+                )
+                .child(
+                    self.console_tool(
+                        "window-close",
+                        "icons/window-dismiss.svg",
+                        "",
+                        self.tr(crate::msg::desk::CLOSE_WINDOW),
+                        strip::ICON,
+                        ToolState::Close,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.allow_studio_close(cx) {
+                            window.remove_window();
+                        }
+                    })),
+                );
+            bar.child(spacer()).child(windows)
+        };
         bar
     }
 
@@ -726,7 +860,13 @@ impl VoidCastStudioView {
                     })),
             )
         } else {
-            side.child(icon_svg("icons/lock.svg", px(16.), p.arena_muted()))
+            if self.dmx.manual() {
+                side.child(icon_svg("icons/lock.svg", px(16.), p.arena_muted()))
+            } else {
+                // Reuse the existing lock badge cell. Never displace an
+                // emergency button or borrow the pending exit confirmation.
+                side.child(self.dmx_takeover(false, cx).w(stay_width).h(hit_height))
+            }
         };
         bar.child(
             self.cut_button("live-emergency-cut", self.tr(crate::msg::desk::EMERGENCY_CUT), cx)
@@ -759,6 +899,7 @@ impl VoidCastStudioView {
         let p = self.theme.palette;
         let (title, code, width, content) = match kind {
             Drawer::Deck => return self.render_deck_editor(cx),
+            Drawer::AutoShow => return self.render_auto_editor(cx),
             Drawer::About => return self.render_about(cx),
             Drawer::Welcome => return self.render_welcome(cx),
             Drawer::Resolume if self.welcome.importing() => return self.render_welcome_import(cx),
@@ -837,10 +978,12 @@ impl VoidCastStudioView {
                             .border_b_1()
                             .border_color(to_gpui_rgb(p.arena_seam()))
                             .relative()
+                            .child(title_backdrop())
                             .children(self.pane_mark(None))
                             .when(self.settings_tool, |bar| {
                                 bar.child(
                                     self.keycap("tool-back", self.tr(crate::msg::desk::SETTINGS_ESC), false)
+                                        .occlude()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.leave_tool(window, cx);
                                         })),
@@ -860,6 +1003,7 @@ impl VoidCastStudioView {
                                 } else {
                                     self.tr(crate::msg::shared::CLOSE_ESC)
                                 }, false)
+                                    .occlude()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_drawer(None, window, cx)
                                     })),

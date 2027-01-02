@@ -105,6 +105,9 @@ struct Sample {
 // cadence do not count as mailbox pressure.
 #[derive(Default)]
 pub(super) struct Pace {
+    // Invalidate the previous live rate on the first queued heartbeat,
+    // even if a newer live frame replaces it before the worker wakes.
+    pub(super) rate_epoch: u64,
     heartbeat: Option<Instant>,
     stats: Option<Sample>,
 }
@@ -126,6 +129,9 @@ impl Pace {
 
     pub(super) fn record(&mut self, now: Instant, standby: bool, skipped: bool) {
         if standby {
+            if self.heartbeat.is_none() {
+                self.rate_epoch = self.rate_epoch.wrapping_add(1);
+            }
             self.heartbeat = Some(now);
             return;
         }

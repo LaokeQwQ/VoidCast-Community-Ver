@@ -23,6 +23,7 @@ pub(super) enum Page {
     General,
     Picture,
     Outputs,
+    Lighting,
     Domo,
     Account,
 }
@@ -33,6 +34,7 @@ impl Page {
             Self::General => crate::msg::settings::GENERAL,
             Self::Picture => crate::msg::settings::TEXT_PREVIEW,
             Self::Outputs => crate::msg::settings::PROGRAM_OUTPUT,
+            Self::Lighting => crate::msg::desk::DMX_TITLE,
             Self::Domo => crate::msg::settings::DOMO_MOTION,
             Self::Account => crate::msg::settings::ACCOUNT_VERSION,
         };
@@ -44,6 +46,7 @@ impl Page {
             Self::General => "icons/sliders.svg",
             Self::Picture => "icons/image.svg",
             Self::Outputs => "icons/monitor.svg",
+            Self::Lighting => "icons/midi.svg",
             Self::Domo => "icons/sparkles.svg",
             Self::Account => "icons/folder.svg",
         }
@@ -136,8 +139,33 @@ struct Geometry {
 }
 
 impl Geometry {
+    const SHEET_WIDTH: f32 = 1160.;
+    const SHEET_HEIGHT: f32 = 836.;
+    // Desk top inset + borders + menu + console.
+    const CAPTION_BOTTOM: f32 = 8. + 2. + 30. + 46.;
+
     fn body_width(self, width: f32) -> f32 {
-        (width - 2. * self.outer).min(1160.) - 2. - self.rail - 2. * self.pad
+        (width - 2. * self.outer).min(Self::SHEET_WIDTH) - 2. - self.rail - 2. * self.pad
+    }
+
+    // Only the exposed part of the underlying desk title bar: the top
+    // strip and two side strips (x, y, width, height). Never reach into
+    // the centered sheet, even where it covers the bar on short laptops.
+    fn shade_captions(self, width: f32, height: f32) -> [(f32, f32, f32, f32); 3] {
+        let bottom = height.min(Self::CAPTION_BOTTOM);
+        let top = self
+            .outer
+            .max((height - Self::SHEET_HEIGHT) * 0.5)
+            .min(bottom);
+        let side = self
+            .outer
+            .max((width - Self::SHEET_WIDTH) * 0.5)
+            .min(width * 0.5);
+        [
+            (0., 0., width, top),
+            (0., top, side, bottom - top),
+            (width - side, top, side, bottom - top),
+        ]
     }
 
     fn radius(self) -> f32 {
@@ -237,11 +265,12 @@ impl VoidCastStudioView {
             .border_b_1()
             .border_color(to_gpui_rgb(p.arena_seam()))
             .relative()
+            .child(super::console::title_backdrop())
             .children(self.pane_mark(self.settings_ui.changed_at))
             .when(device.is_some(), |bar| {
-                bar.pl(px(g.pad)).child(self.device_back(cx))
+                bar.pl(px(g.pad)).child(self.device_back(cx).occlude())
             })
-            .child(super::console::title_region(
+            .child(
                 h_flex()
                     .h_full()
                     .flex_1()
@@ -255,7 +284,7 @@ impl VoidCastStudioView {
                             .truncate()
                             .text_size(ui_px(18.)),
                     ),
-            ));
+            );
         let readonly = self.prefs_warning.is_some();
         let now = Instant::now();
         if !readonly && self.settings_ui.rejected(now) {
@@ -278,6 +307,7 @@ impl VoidCastStudioView {
             if !readonly {
                 bar = bar.child(
                     self.keycap("prefs-retry", self.tr(crate::msg::settings::RETRY_SAVE), false)
+                        .occlude()
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.settings_visible()
                                 && view.settings_ui.can_retry(Instant::now())
@@ -312,11 +342,12 @@ impl VoidCastStudioView {
             && self.settings_ui.reset.is_none()
             && reset::changed(self.settings_page, &self.prefs)
         {
-            bar = bar.child(self.settings_reset_entry(cx));
+            bar = bar.child(self.settings_reset_entry(cx).occlude());
         }
         bar.child(
             h_flex()
                 .id("settings-close")
+                .occlude()
                 .items_center()
                 .justify_center()
                 .gap(px(9.))
@@ -351,6 +382,7 @@ impl VoidCastStudioView {
         } else {
             match self.settings_page {
                 Page::Outputs => self.tr(crate::msg::settings::APPLY_OUTPUTS_SEPARATELY),
+                Page::Lighting => self.tr(crate::msg::desk::DMX_SCOPE),
                 Page::General | Page::Picture => self.tr(crate::msg::settings::APPLIES_IMMEDIATELY_COMPUTER),
                 Page::Domo => self.tr(crate::msg::settings::DESK_ONLY),
                 Page::Account => self.tr(crate::msg::settings::LOCAL_PROFILE),
@@ -426,6 +458,7 @@ impl VoidCastStudioView {
         } else {
             match page {
                 Page::Outputs => body.child(self.render_output_settings(cx).flex_shrink_0()),
+                Page::Lighting => body.child(self.render_lighting(cx).flex_shrink_0()),
                 _ => {
                     for &row in page.rows() {
                         body = body.child(self.preference_row(row, g, cx));
@@ -433,6 +466,11 @@ impl VoidCastStudioView {
                     body
                 }
             }
+        };
+        let shade_height = if self.show_output_guard() {
+            self.window_size.1 - on_air::OUTPUT_GUARD_HEIGHT
+        } else {
+            self.window_size.1
         };
         v_flex()
             .id("settings-shade")
@@ -443,14 +481,24 @@ impl VoidCastStudioView {
             .items_center()
             .justify_center()
             .bg(to_gpui_hsla_alpha(Color::hex(0x040915), 0.72))
+            .children(
+                g.shade_captions(self.window_size.0, shade_height)
+                    .into_iter()
+                    .filter(|&(_, _, w, h)| w > 0. && h > 0.)
+                    .map(|(x, y, w, h)| {
+                        super::console::title_region(
+                            div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)),
+                        )
+                    }),
+            )
             .child(
                 h_flex()
                     .id("settings-sheet")
                     .relative()
                     .occlude()
                     .size_full()
-                    .max_w(px(1160.))
-                    .max_h(px(836.))
+                    .max_w(px(Geometry::SHEET_WIDTH))
+                    .max_h(px(Geometry::SHEET_HEIGHT))
                     .rounded(px(g.radius()))
                     .overflow_hidden()
                     .border_1()
@@ -523,6 +571,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_drag_strips_cover_only_the_exposed_desk_caption() {
+        // Compact, regular, centered on one axis, centered on both axes,
+        // and a monitor where the entire desk caption remains exposed.
+        for (w, h, left, top) in [
+            (960., 600., 8., 8.),
+            (1280., 720., 60., 8.),
+            (1120., 752., 24., 24.),
+            (1366., 768., 103., 24.),
+            (1281., 901., 60.5, 32.5),
+            (1920., 1080., 380., 122.),
+        ] {
+            let strips = Geometry::new(w, h).shade_captions(w, h);
+            for x in [0., left - 0.5, left, w / 2., w - left - 0.5, w - left, w - 0.5] {
+                for y in [0., top - 0.5, top, top + 40., 85.5, 86., h / 2.] {
+                    let hits = strips
+                        .iter()
+                        .filter(|&&(l, t, width, height)| {
+                            x >= l && x < l + width && y >= t && y < t + height
+                        })
+                        .count();
+                    let exposed = y < 86. && (y < top || x < left || x >= w - left);
+                    assert_eq!(hits, exposed as usize, "{w}x{h} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn short_laptop_leaves_room_for_english_output_and_workspace_controls() {
         for (w, h) in [(960., 600.), (1024., 768.), (1280., 720.), (1920., 1080.)] {
             let g = Geometry::new(w, h);
@@ -532,8 +608,8 @@ mod tests {
             let rail = g.header
                 + 37.
                 + 4. * if g.compact { 25. } else { 31. }
-                + 12. * if g.compact { 30. } else { 36. }
-                + 15. * if g.compact { 1. } else { 2. }
+                + 13. * if g.compact { 28. } else { 33. }
+                + 16. * if g.compact { 1. } else { 2. }
                 + 10.;
             assert!(rail <= (h - 2. * g.outer).min(836.) - 2., "{w}x{h}");
             assert!(h - 2. * g.outer - g.header - 40. >= 480.);

@@ -159,6 +159,13 @@ def stage_guide(folder, version):
         out.write(f"VoidCast Community 使用指南 · {version}\n{body}")
 
 
+def verify_transfer(helper):
+    # Reject stale transfer helpers before the MSI is created. This command
+    # never loads a publisher key, reads operator files or starts a listener.
+    value = invoke(helper, "--print-format", cwd=helper.parent, capture=True)
+    check(value.strip() == b"v2:ML-DSA-65", "Expected a v2 ML-DSA-65 transfer helper")
+
+
 def stage(args, folder):
     data = json.loads((args.studio / "BUILD-MANIFEST.json").read_text(encoding="utf-8-sig"))
     check(data["architecture"] == "x64" and data["platform"] == "windows"
@@ -178,6 +185,7 @@ def stage(args, folder):
         copy(args.studio / rel, folder / "Licenses" / rel, sums[rel])
     for rel in BRIDGES:
         copy(args.studio / rel, folder / "Runtime" / rel, sums[rel])
+    verify_transfer(folder / "Runtime" / "voidcast-transfer.exe")
     for rel, digest in MEDIA_SHA.items():
         copy(args.media / rel, folder / "Runtime" / rel, digest)
     for filename in NOTICES:

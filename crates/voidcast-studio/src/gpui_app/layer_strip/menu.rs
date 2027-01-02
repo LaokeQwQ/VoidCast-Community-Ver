@@ -292,7 +292,7 @@ impl VoidCastStudioView {
             _ => None,
         };
         menu.submenu_with_icon(
-            Some(context_ui::icon("icons/layers.svg")),
+            Some(context_ui::icon("icons/move.svg")),
             label,
             window,
             cx,
@@ -447,6 +447,7 @@ impl VoidCastStudioView {
                 window,
                 cx,
                 move |mut sub, _, _| {
+                    sub = sub.check_side(Side::Right);
                     for (group, name) in groups.iter().enumerate() {
                         let item = PopupMenuItem::new(name.clone())
                             .checked(usize::from(target.group) == group);
@@ -467,14 +468,13 @@ impl VoidCastStudioView {
                     window,
                     cx,
                     move |mut sub, _, _| {
-                        sub = sub.min_w(px(144.)).check_side(Side::Right);
+                        sub = sub.min_w(px(152.)).check_side(Side::Right);
                         for (color, &(zh, en)) in COLORS.iter().enumerate() {
                             let item =
                                 PopupMenuItem::element(move |_, _| {
                                     h_flex()
                                         .flex_1()
-                                        .gap(px(9.))
-                                        .h(px(27.))
+                                        .gap(px(8.))
                                         .items_center()
                                         .child(div().size(px(12.)).rounded(px(4.)).bg(to_gpui_rgb(
                                             Color::hex(TRACK_COLOR_PALETTE[color]),
@@ -501,6 +501,7 @@ impl VoidCastStudioView {
                         window,
                         cx,
                         move |mut sub, _, _| {
+                            sub = sub.check_side(Side::Right);
                             for blend in BlendMode::ALL {
                                 let item =
                                     PopupMenuItem::new(localized_blend_label(blend, strings))
@@ -520,6 +521,7 @@ impl VoidCastStudioView {
                     window,
                     cx,
                     move |mut sub, _, _| {
+                        sub = sub.check_side(Side::Right);
                         for (bus, label) in [
                             (CrossfaderBus::None, direct),
                             (CrossfaderBus::A, "A"),

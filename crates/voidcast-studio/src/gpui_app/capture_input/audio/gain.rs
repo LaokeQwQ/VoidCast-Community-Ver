@@ -10,8 +10,73 @@ const OPEN_RMS: f32 = 0.005;
 const CLOSE_RMS: f32 = 0.003;
 const CHANNELS: usize = 8;
 
+// Ten 20 ms buckets, including the current partial bucket. A sample-clocked
+// window retains transients across GUI refreshes, regardless of block size.
+// Accumulate channels separately so phase opposition never cancels a meter
+// and unconnected surround channels do not attenuate a mono source.
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    power: [f32; CHANNELS],
+    peak: f32,
+    frames: usize,
+}
+
+struct PcmMeter {
+    history: [Bucket; 10],
+    index: usize,
+    span: usize,
+}
+
+impl PcmMeter {
+    fn new(rate: u32) -> Self {
+        Self {
+            history: [Bucket::default(); 10],
+            index: 0,
+            span: (rate / 50).max(1) as usize,
+        }
+    }
+
+    fn push(&mut self, pcm: &[f32], channels: usize) -> u64 {
+        debug_assert!((1..=CHANNELS).contains(&channels));
+        for frame in pcm.chunks_exact(channels) {
+            if self.history[self.index].frames == self.span {
+                self.index = (self.index + 1) % self.history.len();
+                self.history[self.index] = Bucket::default();
+            }
+            let bucket = &mut self.history[self.index];
+            bucket.frames += 1;
+            for (dst, sample) in bucket.power.iter_mut().zip(frame) {
+                if sample.is_finite() {
+                    let v = sample.abs().min(1.);
+                    *dst += v * v;
+                    bucket.peak = bucket.peak.max(v);
+                }
+            }
+        }
+        let mut power = [0f32; CHANNELS];
+        let mut peak = 0f32;
+        let mut count = 0usize;
+        for bucket in &self.history {
+            peak = peak.max(bucket.peak);
+            count += bucket.frames;
+            for (sum, p) in power[..channels].iter_mut().zip(bucket.power) {
+                *sum += p;
+            }
+        }
+        let strongest = power.into_iter().fold(0f32, f32::max);
+        let rms = (strongest / count.max(1) as f32).sqrt().min(peak);
+        (u64::from(rms.to_bits()) << 32) | u64::from(peak.to_bits())
+    }
+}
+
+pub(super) fn unpack_levels(value: u64) -> (f32, f32) {
+    (f32::from_bits((value >> 32) as u32), f32::from_bits(value as u32))
+}
+
 pub(super) struct InputAnalyzer {
+    ltc: crate::timecode::PcmReader,
     analyzer: AudioAnalyzer,
+    meter: PcmMeter,
     trim: Trim,
 }
 
@@ -19,11 +84,16 @@ impl InputAnalyzer {
     pub(super) fn new(rate: u32, channels: u16) -> Self {
         let analyzer = AudioAnalyzer::new(rate, channels);
         let trim = Trim::new(analyzer.sample_rate_hz());
-        Self { analyzer, trim }
+        let meter = PcmMeter::new(analyzer.sample_rate_hz());
+        Self {
+            analyzer, meter, trim, ltc: Default::default(),
+        }
     }
 
     pub(super) fn reset(&mut self) {
         self.analyzer.reset();
+        self.ltc = Default::default();
+        self.meter = PcmMeter::new(self.analyzer.sample_rate_hz());
         self.trim = Trim::new(self.analyzer.sample_rate_hz());
     }
 
@@ -35,10 +105,15 @@ impl InputAnalyzer {
         self.analyzer.selection()
     }
 
-
     pub(super) fn process(&mut self, pcm: &mut [f32], mailbox: &Mailbox) -> AudioFeatures {
+        self.ltc.process(pcm, self.analyzer.channels(), self.analyzer.sample_rate_hz(), &mailbox.ltc);
+        self.analyze(pcm, mailbox)
+    }
+
+    fn analyze(&mut self, pcm: &mut [f32], mailbox: &Mailbox) -> AudioFeatures {
         let enabled = mailbox.auto_gain.load(Ordering::Acquire);
         let channels = self.analyzer.channels();
+        mailbox.pcm_levels.store(self.meter.push(pcm, channels), Ordering::Relaxed);
         self.trim.apply(pcm, channels, enabled);
         if channels == 1 {
             self.analyzer.process_mono(pcm)
@@ -191,6 +266,36 @@ mod tests {
         (0..(rate as f32 * seconds) as usize)
             .map(|i| amplitude * (step * i as f32).sin())
             .collect()
+    }
+
+    #[test]
+    fn meter_is_pre_trim_and_uses_the_loudest_channel_not_a_mono_sum() {
+        let mailbox = Mailbox::default();
+        mailbox.auto_gain.store(true, Ordering::Release);
+        let mut input = InputAnalyzer::new(48_000, 2);
+        let mut tone: Vec<_> = mono(48_000, 1., 0.02).into_iter().flat_map(|x| [x, -x]).collect();
+        for packet in tone.chunks_mut(254) {
+            input.process(packet, &mailbox);
+        }
+        let (rms, peak) = unpack_levels(mailbox.pcm_levels.load(Ordering::Relaxed));
+        assert!((rms - 0.02 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.0001);
+        assert!((peak - 0.02).abs() < 0.0001);
+        assert!(tone.iter().any(|&s| s > peak * 2.));
+        input.reset();
+        input.process(&mut [0.; 16], &mailbox);
+        assert_eq!(mailbox.pcm_levels.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn meter_keeps_short_peaks_and_releases_by_sample_count() {
+        let mut meter = PcmMeter::new(8_000);
+        let (rms, peak) = unpack_levels(meter.push(&[f32::NAN, -2., f32::INFINITY, 0.], 2));
+        assert_eq!(peak, 1.);
+        assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.0001);
+        assert_eq!(unpack_levels(meter.push(&[0.; 2 * 1598], 2)).1, 1.);
+        assert_eq!(meter.push(&[0.; 2], 2), 0);
+        let mut surround = PcmMeter::new(48_000);
+        assert_eq!(unpack_levels(surround.push(&[0., 0., 0.5, 0.], 4)), (0.5, 0.5));
     }
 
     #[test]

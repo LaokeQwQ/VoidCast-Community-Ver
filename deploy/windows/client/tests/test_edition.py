@@ -13,6 +13,16 @@ spec.loader.exec_module(build)
 
 
 class EditionTests(unittest.TestCase):
+    def test_exact_staged_transfer_format(self):
+        helper = Path("Client/Runtime/voidcast-transfer.exe")
+        with patch.object(build, "invoke", return_value=b"v2:ML-DSA-65\n") as probe:
+            build.verify_transfer(helper)
+            probe.assert_called_once_with(helper, "--print-format", cwd=helper.parent, capture=True)
+            for stale in (b"", b"v1", b"v2:ML-DSA-44"):
+                probe.return_value = stale
+                with self.assertRaisesRegex(ValueError, "ML-DSA-65"):
+                    build.verify_transfer(helper)
+
     base = ["--studio=s", "--media=m", "--notices=n", "--wix=w", "--out=o"]
 
     def test_variant_does_not_depend_on_qa_install_location(self):

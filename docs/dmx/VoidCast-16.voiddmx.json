@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "source": null,
+  "patches": [
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": "master_opacity"
+      },
+      "footprint": 16,
+      "offset": 0,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": "crossfader"
+      },
+      "footprint": 16,
+      "offset": 1,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "layer_opacity": 0
+        }
+      },
+      "footprint": 16,
+      "offset": 2,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "layer_opacity": 1
+        }
+      },
+      "footprint": 16,
+      "offset": 3,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "layer_opacity": 2
+        }
+      },
+      "footprint": 16,
+      "offset": 4,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "layer_opacity": 3
+        }
+      },
+      "footprint": 16,
+      "offset": 5,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "fx_opacity": 0
+        }
+      },
+      "footprint": 16,
+      "offset": 6,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "fx_parameter": 0
+        }
+      },
+      "footprint": 16,
+      "offset": 7,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 0
+        }
+      },
+      "footprint": 16,
+      "offset": 8,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 1
+        }
+      },
+      "footprint": 16,
+      "offset": 9,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 2
+        }
+      },
+      "footprint": 16,
+      "offset": 10,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 3
+        }
+      },
+      "footprint": 16,
+      "offset": 11,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 4
+        }
+      },
+      "footprint": 16,
+      "offset": 12,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 5
+        }
+      },
+      "footprint": 16,
+      "offset": 13,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 6
+        }
+      },
+      "footprint": 16,
+      "offset": 14,
+      "fine": false
+    },
+    {
+      "binding": {
+        "universe": 0,
+        "channel": 1,
+        "target": {
+          "column_trigger": 7
+        }
+      },
+      "footprint": 16,
+      "offset": 15,
+      "fine": false
+    }
+  ]
+}

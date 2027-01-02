@@ -130,14 +130,11 @@ def load_keys(catalog):
     return keys
 
 
-# Only fully qualified uses are supported. Mask comments and literals so a
-# commented-out call or a code example in a prompt cannot keep a dead ID alive.
 SKIP = re.compile(
     r'//[^\n]*|/\*|r(?P<fence>#{0,255})".*?"(?P=fence)|'
     r"'(?:\\.|[^'\\\n])'" r'|"(?:[^"\\]|\\.)*"', re.S
 )
 BLOCK = re.compile(r"/\*|\*/")
-REF = re.compile(r"\bcrate\s*::\s*msg\s*::\s*(\w+)\s*::\s*(\w+)(\s*!(?!=))?")
 TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+\w+\s*\{")
 UI = re.compile(r"\b(?:tr|t|flash|label|heading|body_text|hint|tooltip|title|placeholder|child|button)"
                 r"\s*\(\s*(?:format!\(\s*)?$")
@@ -161,32 +158,394 @@ def rust_code(text, spots=None):
               and token[0].startswith('"') and re.search(r"[\u3400-\u9fff]{2}", token[0])
               and UI.search(text[max(0, i - 80):i])):
             spots.append(1 + text.count("\n", 0, i))
-        chunks.append(" " + "\n" * text.count("\n", i, end))
+        chunks.append((" " if token[0].startswith(("//", "/*")) else "◊") + "\n" * text.count("\n", i, end))
         start = end
     return "".join(chunks) + text[start:]
+
+
+# This is a source lint, not a Rust front end. Resolve only paths with a
+# provable chain of imports back to crate::msg. E.g. a random enum's RESET
+# must never keep either desk.RESET or inputs.RESET alive.
+USE_OR_BLOCK = re.compile(
+    r"\buse\s+(?P<tree>[\w\s:,*{}]+);|\bmod\s+(?P<mod>\w+)\s*(?P<end>[;{])|[{}]"
+)
+PATH = re.compile(r"\b(?:\w+\s*::\s*)+\$?\w+")
+TOKEN = re.compile(r"\w+|::|=>|\S")
+MACRO = re.compile(r"\bmacro_rules\s*!\s*(\w+)\s*\{")
+BANG = re.compile(r"\s*!(?!=)")
+INVOCATION = re.compile(r"\b(\w+)\s*!\s*[({\[]")
+GROUP = {"(": ")", "[": "]", "{": "}"}
+
+
+def imports(tree):
+    """Flatten a Rust use tree into (local binding, path) pairs."""
+    tokens = TOKEN.findall(tree)
+    pos = 0
+
+    def take(value):
+        nonlocal pos
+        if pos >= len(tokens) or tokens[pos] != value:
+            return False
+        pos += 1
+        return True
+
+    def branch(base):
+        nonlocal pos
+        path = list(base)
+        take("::")
+        while True:
+            if take("{"):
+                while not take("}"):
+                    yield from branch(path)
+                    take(",")
+                return
+            if take("*"):
+                yield "*", tuple(path)
+                return
+            name = tokens[pos]
+            pos += 1
+            if name != "self" or not path:
+                path.append(name)
+            if not take("::"):
+                break
+        if take("as"):
+            name = tokens[pos]
+            pos += 1
+        elif name == "self":
+            name = path[-1]
+        if name != "_":
+            yield name, tuple(path)
+
+    try:
+        yield from branch([])
+    except IndexError as exc:
+        raise ValueError(f"invalid Rust import: {tree}") from exc
+
+
+def end_group(code, start):
+    close = [GROUP[code[start]]]
+    for i in range(start + 1, len(code)):
+        if code[i] in GROUP:
+            close.append(GROUP[code[i]])
+        elif code[i] == close[-1]:
+            close.pop()
+            if not close:
+                return i
+    raise ValueError("unterminated Rust token group")
+
+
+class Scope:
+    def __init__(self, parent=None, module=True):
+        self.parent = parent
+        self.module = self if module else parent.module
+        self.children = {}
+        self.named = defaultdict(list)
+        self.globs = []
+        self.macros = {}
+
+    def child(self, name):
+        if name not in self.children:
+            self.children[name] = Scope(self)
+        return self.children[name]
+
+
+def scopes(source, module):
+    """Collect imports before resolving uses, including use items inside functions."""
+    # Most braces (e.g. struct literals) do not need their own scope.
+    # Discover the few blocks declaring imports before walking them, so a
+    # local 'use' shadows the parent over its whole block, not just below it.
+    starts, nested = [], set()
+    for event in USE_OR_BLOCK.finditer(source):
+        if event["tree"] is not None:
+            if starts:
+                nested.add(starts[-1])
+        elif event[0].endswith("{"):
+            starts.append(event.start())
+        elif event[0] == "}" and starts:
+            starts.pop()
+
+    parts, stack = [], []
+    current = module
+    start = 0
+    for event in USE_OR_BLOCK.finditer(source):
+        tree, name, end = event.groups()
+        if tree is not None:
+            parts.append((start, event.start(), current))
+            start = event.end()
+            for alias, path in imports(tree):
+                if alias == "*":
+                    current.globs.append(path)
+                else:
+                    current.named[alias].append(path)
+        elif event[0].endswith("{"):
+            split = bool(name) or event.start() in nested
+            stack.append(split)
+            if split:
+                parts.append((start, event.start(), current))
+                current = current.child(name) if name else Scope(current, module=False)
+                start = event.end()
+        elif event[0] == "}" and stack and stack.pop():
+            parts.append((start, event.start(), current))
+            current = current.parent
+            start = event.end()
+    parts.append((start, len(source), current))
+    return parts
+
+
+def macro_pattern(pattern):
+    """Recognize fixed arguments and a trailing flat $(... ),* or + group.
+
+    The identifier forwarded to a catalog path must occupy the *same* place
+    as the metavariable in the matcher. Other argument identifiers are not
+    messages, even when spelled exactly like a key.
+    """
+    tokens = TOKEN.findall(pattern)
+
+    def unit(items):
+        fields = []
+        while items:
+            token = items.pop(0)
+            if token == "$":
+                if len(items) < 3 or items[1] != ":":
+                    raise ValueError(f"unsupported message macro pattern: {pattern}")
+                fields.append((items[0], items[2]))
+                del items[:3]
+            else:
+                fields.append((None, token))
+        return fields
+
+    repeat = re.search(r"\$\s*\(([^()]*)\)\s*([,;]?)\s*([+*])", pattern)
+    if repeat:
+        prefix = unit(TOKEN.findall(pattern[:repeat.start()]))
+        suffix = re.sub(r"\s", "", pattern[repeat.end():])
+        if suffix not in ("", "$(,)?", "$(;)?"):
+            raise ValueError(f"unsupported message macro pattern: {pattern}")
+        return prefix, unit(TOKEN.findall(repeat[1])), repeat[2], repeat[3] == "+"
+    return unit(tokens), [], "", False
+
+
+def macro_args(pattern, body):
+    prefix, repeat, separator, required = pattern
+    tokens = list(TOKEN.finditer(body))
+    result = defaultdict(list)
+    pos = 0
+
+    def consume(items):
+        nonlocal pos
+        for name, typ in items:
+            if pos >= len(tokens):
+                return False
+            token = tokens[pos]
+            pos += 1
+            if name is None:
+                if typ != token[0]:
+                    return False
+            elif typ == "ident" and not token[0].isidentifier():
+                return False
+            else:
+                result[name].append((token[0], token.start()))
+        return True
+
+    if not consume(prefix):
+        return None
+    if repeat:
+        if required and pos == len(tokens):
+            return None
+        while pos < len(tokens):
+            if not consume(repeat):
+                return None
+            if separator and pos < len(tokens):
+                if tokens[pos][0] != separator:
+                    return None
+                pos += 1
+    return result if pos == len(tokens) else None
+
+
+class RustReferences:
+    def __init__(self, keys):
+        self.keys = keys
+        self.domains = {key.split(".", 1)[0] for key in keys}
+        self.root = Scope()
+        self.files = []
+        self.cache = {}
+        self.used = set()
+        self.calls = 0
+        self.bare = set()
+
+    def add(self, rel, source):
+        # Both a.rs and a/mod.rs declare a; ordinary child modules do not
+        # inherit parent imports unless they explicitly import them.
+        path = Path(rel).with_suffix("").parts[1:]
+        if path in (("lib",), ("main",)) or path[-1] == "mod":
+            path = path[:-1]
+        module = self.root
+        for component in path:
+            module = module.child(component)
+        parts = scopes(source, module)
+        self.files.append((rel, source, parts))
+
+    def resolve(self, scope, path):
+        current = scope
+        for name in path:
+            if current is None:
+                return None
+            if isinstance(current, tuple):
+                current += (name,)
+            elif name == "crate":
+                current = self.root
+            elif name == "self":
+                current = current.module
+            elif name == "super":
+                current = current.module.parent
+            elif current is self.root and name == "msg":
+                current = ()
+            else:
+                current = self.binding(current, name)
+        return current
+
+    def binding(self, scope, name):
+        key = (scope, name)
+        if key in self.cache:
+            return self.cache[key]
+        self.cache[key] = None  # recursive glob or re-export
+        if name in scope.named:
+            values = {self.resolve(scope, path) for path in scope.named[name]}
+        elif name in scope.children:
+            values = {scope.children[name]}
+        else:
+            values = set()
+            for path in scope.globs:
+                base = self.resolve(scope, path)
+                if base == () and name not in self.domains:
+                    continue
+                if isinstance(base, tuple) and len(base) == 1 and f"{base[0]}.{name}" not in self.keys:
+                    continue
+                value = self.resolve(base, (name,))
+                if value is not None:
+                    values.add(value)
+            if not values and scope.module is not scope:
+                values.add(self.binding(scope.parent, name))
+        if len(values) == 1:
+            self.cache[key] = values.pop()
+        return self.cache[key]
+
+    def record(self, parts, macro, offset):
+        key = ".".join(parts)
+        kind = "format" if macro else "text"
+        if key not in self.keys or self.keys[key][1] != kind:
+            line = self.source.count("\n", 0, offset) + 1
+            raise ValueError(f"{self.rel}:{line}: expected {kind} key {key}")
+        self.used.add(key)
+        self.calls += 1
+
+    def definitions(self, code, scope):
+        # Capture the label metavariable and its catalog at the definition,
+        # not the invocation. A wrapper can use either an imported alias or
+        # a fully qualified path. Non-catalog macro_rules! are ignored.
+        for macro in MACRO.finditer(code):
+            end = end_group(code, macro.end() - 1)
+            arm = code[macro.end():end]
+            if "::$" not in re.sub(r"\s", "", arm):
+                continue
+            for opening in re.finditer(r"(?:^|;)\s*\(", arm):
+                close = end_group(arm, opening.end() - 1)
+                arrow = re.match(r"\s*=>\s*([({\[])", arm[close + 1:])
+                if not arrow:
+                    continue
+                start = close + arrow.end()
+                output = arm[start + 1:end_group(arm, start)]
+                labels = set()
+                for ref in PATH.finditer(output):
+                    path = tuple(re.split(r"\s*::\s*", ref[0]))
+                    if path[-1].startswith("$"):
+                        domain = self.resolve(scope, path[:-1])
+                        if isinstance(domain, tuple) and len(domain) == 1:
+                            labels.add((path[-1][1:], domain[0], is_macro(output, ref.end())))
+                if labels:
+                    matcher = macro_pattern(arm[opening.end():close])
+                    scope.macros.setdefault(macro[1], []).append((matcher, labels))
+
+    def wrappers(self, code, offset, scope):
+        for call in INVOCATION.finditer(code):
+            current = scope
+            while current and call[1] not in current.macros:
+                current = current.parent
+            if not current:
+                continue
+            body = code[call.end():end_group(code, call.end() - 1)]
+            for pattern, labels in current.macros[call[1]]:
+                args = macro_args(pattern, body)
+                if args is not None:
+                    for param, domain, macro in labels:
+                        for value, start in args[param]:
+                            self.record((domain, value), macro, offset + call.end() + start)
+                    break
+            else:
+                line = self.source.count("\n", 0, offset + call.start()) + 1
+                raise ValueError(f"{self.rel}:{line}: unsupported arguments for {call[1]}!")
+
+    def check(self):
+        # Explicit key imports need not be used: count call sites, never the
+        # 'use' statement itself. Restrict bare-name scanning to real imports.
+        seen = set()
+        for rel, source, parts in self.files:
+            for start, end, scope in parts:
+                if scope not in seen:
+                    seen.add(scope)
+                    for name in scope.named:
+                        symbol = self.binding(scope, name)
+                        if isinstance(symbol, tuple) and len(symbol) == 2:
+                            self.bare.add(name)
+                    for path in scope.globs:
+                        base = self.resolve(scope, path)
+                        if isinstance(base, tuple) and len(base) == 1:
+                            self.bare.update(k.split(".")[1] for k in self.keys
+                                             if k.startswith(base[0] + "."))
+                if "macro_rules" in source[start:end]:
+                    self.definitions(source[start:end], scope)
+        bare = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(self.bare))) + r")\b") if self.bare else None
+        for rel, source, parts in self.files:
+            self.rel, self.source = rel, source
+            for start, end, scope in parts:
+                code = source[start:end]
+                for ref in PATH.finditer(code):
+                    path = tuple(re.split(r"\s*::\s*", ref[0]))
+                    if path[-1].startswith("$"):
+                        continue
+                    value = self.resolve(scope, path)
+                    if isinstance(value, tuple) and len(value) >= 2:
+                        self.record(value[:2], is_macro(code, ref.end()), start + ref.start())
+                if bare:
+                    for ref in bare.finditer(code):
+                        if code[:ref.start()].rstrip().endswith(("::", ".", "$")):
+                            continue
+                        value = self.binding(scope, ref[0])
+                        if isinstance(value, tuple) and len(value) == 2:
+                            self.record(value, is_macro(code, ref.end()), start + ref.start())
+                if "!" in code:
+                    self.wrappers(code, start, scope)
+        return self.used, self.calls
+
+
+def is_macro(code, end):
+    return bool(BANG.match(code, end))
 
 
 def check(root, report):
     studio = root / "crates" / "voidcast-studio"
     keys = load_keys(studio / "catalog")
-    used, spots = set(), defaultdict(list)
-    calls = 0
+    references = RustReferences(keys)
+    spots = defaultdict(list)
     for path in sorted((studio / "src").rglob("*.rs")):
         rel = path.relative_to(studio).as_posix()
         review = report and rel.startswith("src/gpui_app") and "test" not in rel
         code = rust_code(path.read_text(encoding="utf-8"), spots[rel] if review else None)
-        for ref in REF.finditer(code):
-            key = f"{ref[1]}.{ref[2]}"
-            kind = "format" if ref[3] else "text"
-            if key not in keys or keys[key][1] != kind:
-                line = code.count("\n", 0, ref.start()) + 1
-                raise ValueError(f"{rel}:{line}: expected {kind} key {key}")
-            used.add(key)
-            calls += 1
+        references.add(rel, code)
+    used, calls = references.check()
     unused = sorted(keys.keys() - used)
     if unused:
         raise ValueError(f"unused messages ({len(unused)}): {', '.join(unused[:10])}")
-    print(f"Catalog OK: {len(keys)} messages, {calls} direct call sites, {', '.join(LOCALES)}")
+    print(f"Catalog OK: {len(keys)} messages, {calls} resolved call sites, {', '.join(LOCALES)}")
     if report:
         print("Review only: direct CJK literals in common UI calls (heuristic; not a coverage figure)")
         for path, lines in sorted(spots.items(), key=lambda item: -len(item[1]))[:10]:

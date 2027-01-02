@@ -1,6 +1,6 @@
 [package]
 name = "voidcast-studio"
-version = "0.3.0"
+version = "0.3.2"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "VoidCast Community Studio: native GPUI desktop application and show tools"
@@ -102,7 +102,7 @@ windows = { version = "0.61.3", optional = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_RemoteDesktop",
     "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
-    "Win32_UI_Shell",
+    "Win32_UI_HiDpi", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }

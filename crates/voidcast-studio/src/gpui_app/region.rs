@@ -412,6 +412,20 @@ impl VoidCastStudioView {
         }
         true
     }
+    fn region_control(
+        &self,
+        button: gpui::Stateful<Div>,
+        action: Edit,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let rev = self.region.revision();
+        button.stage_control(press::Hit::Region(rev), cx, move |v, e, w, cx| {
+            if v.region.revision() == rev && e.click_count() == 1 {
+                v.region_action(action, w, cx)
+            }
+        })
+    }
+
     fn region_button(
         &self,
         action: Edit,
@@ -419,35 +433,46 @@ impl VoidCastStudioView {
         lit: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let rev = self.region.revision();
         let id = match action {
             Edit::Start => "range-start",
-            Edit::Leave if lit => "range-exit-top",
             Edit::Leave => "range-done",
             Edit::Undo => "range-undo",
             Edit::Copy => "range-copy",
             Edit::Commit => "range-commit",
         };
-        self.keycap(id, label, lit)
+        let button = self
+            .keycap(id, label, lit)
             .flex_shrink_0()
             .h(px(21.))
             .px(px(7.))
-            .text_size(crate::theme::compact_px(11.))
-            .stage_control(press::Hit::Region(rev), cx, move |v, e, w, cx| {
-                if v.region.revision() == rev && e.click_count() == 1 {
-                    v.region_action(action, w, cx)
-                }
-            })
+            .text_size(crate::theme::compact_px(11.));
+        self.region_control(button, action, cx)
     }
-    pub(super) fn region_entry(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let tip = self.tr(crate::msg::region::PICK_TWO_CORNERS_SHIFT_CLICK_INSIDE);
-        if self.selecting() {
-            return self.region_button(Edit::Leave, self.tr(crate::msg::region::EXIT_SELECT), true, cx)
-                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new("Esc").build(w,cx));
-        }
-        self.region_button(Edit::Start, self.tr(crate::msg::region::SELECT), false, cx)
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+
+    pub(super) fn region_entry(&self, width: f32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let label = self.tr(crate::msg::region::SELECT);
+        let (id, action, state, tip) = if self.selecting() {
+            (
+                "range-exit-top",
+                Edit::Leave,
+                console::ToolState::Selected,
+                format!("{} · Esc", self.tr(crate::msg::region::EXIT_SELECT)),
+            )
+        } else {
+            (
+                "range-start",
+                Edit::Start,
+                console::ToolState::Idle,
+                format!(
+                    "{label} · {}",
+                    self.tr(crate::msg::region::PICK_TWO_CORNERS_SHIFT_CLICK_INSIDE)
+                ),
+            )
+        };
+        let button = self.console_tool(id, "icons/select-area.svg", label, tip, width, state);
+        self.region_control(button, action, cx)
     }
+
     pub(super) fn region_footer(&self, decks: Div, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let s = &self.region;
@@ -461,9 +486,11 @@ impl VoidCastStudioView {
                     command = Some((Edit::Commit, self.tr(crate::msg::region::PASTE_HERE)));
                     let n = track_index_for_layer(target.at.0 as usize).unwrap_or_default() + 1;
                     format!(
-                        "{}  Deck {} · L{n} / {:02}",
+                        "{}  {} {} · {} {n} / {:02}",
                         self.tr(crate::msg::region::TOP_LEFT),
+                        self.tr(crate::msg::shared::DECK),
                         s.deck + 1,
+                        self.tr(crate::msg::effects::LAYER),
                         target.at.1 % DECK_COLUMNS + 1
                     )
                 } else if s.undo.is_some() {

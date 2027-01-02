@@ -1,6 +1,7 @@
-//! Optional composite sketch of the four planned lanes. No decoder, device,
-//! TAKE stamp or output surface belongs to this step. The UI owns at most
-//! one small image and there is one bounded job across all board revisions.
+//! The inspector owns a small image and a single bounded job across all
+//! board revisions. Only the foreground authoring monitor may request silent
+//! file playback. No TAKE stamp, device or output surface belongs here.
+mod motion;
 use super::*;
 use crate::workspace::StudioMode;
 use crate::workspace::column_check::{ColumnCheck, LaneAction, Reprise};
@@ -22,13 +23,15 @@ struct Request {
     ticket: u64,
     scene: StageCompositeParams,
     posters: Posters,
+    plan: Option<Arc<motion::Plan>>,
+    elapsed: f32,
     size: [u32; 2],
 }
 
 struct Reply {
     ticket: u64,
     elapsed: Duration,
-    frame: Option<RenderedFrame>,
+    sample: Result<motion::Sample, SketchError>,
 }
 
 struct Worker {
@@ -43,26 +46,7 @@ impl Worker {
         let (results, output) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("column-sketch".into())
-            .spawn(move || {
-                while let Ok(job) = jobs.recv() {
-                    let start = Instant::now();
-                    let frame = voidcast_native::renderer::render_storyboard(
-                        &job.scene,
-                        &job.posters,
-                        job.size,
-                    );
-                    if results
-                        .send(Reply {
-                            ticket: job.ticket,
-                            frame,
-                            elapsed: start.elapsed(),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
+            .spawn(move || motion::run(jobs, results))
             .map_err(|_| SketchError::Busy)?;
         Ok(Self {
             input,
@@ -89,6 +73,7 @@ impl Worker {
 struct Sketch {
     ticket: u64,
     check: ColumnCheck,
+    session: Option<motion::Session>,
     started: Instant,
     due: Instant,
     size: [u32; 2],
@@ -222,6 +207,34 @@ impl GpuPreviewPipeline {
         time: f32,
         now: Instant,
     ) -> Result<u64, SketchError> {
+        self.begin_sketch(ws, check, time, now, false)
+    }
+
+    pub(crate) fn start_column_motion(
+        &mut self,
+        ws: &StudioWorkspace,
+        check: ColumnCheck,
+        time: f32,
+        now: Instant,
+    ) -> Result<u64, SketchError> {
+        if ws.mode != StudioMode::Authoring
+            || check.reprise.is_some()
+            || self.auto_program_shot(ws).is_some()
+            || self.phrase_auditioning()
+        {
+            return Err(SketchError::Unsupported);
+        }
+        self.begin_sketch(ws, check, time, now, true)
+    }
+
+    fn begin_sketch(
+        &mut self,
+        ws: &StudioWorkspace,
+        check: ColumnCheck,
+        time: f32,
+        now: Instant,
+        motion: bool,
+    ) -> Result<u64, SketchError> {
         self.stop_sketch();
         if self.program_fault() || self.live_stage_layer(ws).is_some() {
             return Err(SketchError::Unsupported);
@@ -231,8 +244,11 @@ impl GpuPreviewPipeline {
                 .ok_or(SketchError::Unsupported)?;
         let mut posters: Posters = Default::default();
         let mut stamps = [None; 4];
+        let mut files: [Option<motion::File>; 4] = Default::default();
         for (i, lane) in check.lanes.iter().enumerate() {
-            if !scene.layers[i].active {
+            // A bypassed, solo-excluded, faded or crossfaded-out lane
+            // does not need its own decoder. ColumnCheck tracks visibility.
+            if !scene.layers[i].active || (motion && !lane.visible) {
                 continue;
             }
             // A kept layer may be playing in a different Deck. Never index
@@ -249,12 +265,18 @@ impl GpuPreviewPipeline {
                 .clip_matrix
                 .slot(key.0, key.1)
                 .ok_or(SketchError::Changed)?;
-            if slot.media_path.is_none() {
+            let Some(path) = slot.media_path.as_deref() else {
                 continue;
+            };
+            if motion {
+                files[i] = Some(motion::File::capture(ws, key, path, lane.action)?);
             }
-            let image = self
-                .board_poster(ws, key)
-                .ok_or(SketchError::MissingPoster)?;
+            let Some(image) = self.board_poster(ws, key) else {
+                if motion {
+                    continue; // The private reader can supply an uncached file.
+                }
+                return Err(SketchError::MissingPoster);
+            };
             let bytes = image.as_bytes(0).ok_or(SketchError::MissingPoster)?;
             let size = image.size(0);
             let (w, h) = (u32::from(size.width), u32::from(size.height));
@@ -275,11 +297,18 @@ impl GpuPreviewPipeline {
         }
         self.storyboard.sequence = self.storyboard.sequence.wrapping_add(1);
         let ticket = self.storyboard.sequence;
+        // Rapid scans across column headers should never start a decoder.
+        let started = if motion && files.iter().any(Option::is_some) {
+            now + Duration::from_millis(180)
+        } else {
+            now
+        };
         self.storyboard.sketch = Some(Box::new(Sketch {
             ticket,
             check,
-            started: now,
-            due: now,
+            session: motion.then(|| motion::Session::new(ws, files)),
+            started,
+            due: started,
             posters,
             stamps,
             image: None,
@@ -312,6 +341,14 @@ impl GpuPreviewPipeline {
         ))
     }
 
+    /// None is the explicit poster-only sketch. A motion review can still
+    /// show art for a failed source, which the header must disclose.
+    pub(crate) fn column_motion(&self, ticket: u64) -> Option<bool> {
+        self.storyboard.sketch.as_ref()
+            .filter(|sketch| sketch.ticket == ticket)?
+            .session.as_ref().map(|session| !session.fallback)
+    }
+
     pub(crate) fn poll_sketch(
         &mut self,
         ws: &StudioWorkspace,
@@ -329,6 +366,11 @@ impl GpuPreviewPipeline {
         if self.program_fault()
             || self.live_stage_layer(ws).is_some()
             || ws.arena.program_size() != sketch.size
+            || sketch.session.as_ref().is_some_and(|session| {
+                !session.current(ws)
+                    || self.auto_program_shot(ws).is_some()
+                    || self.phrase_auditioning()
+            })
             || sketch.stamps.iter().flatten().any(|&(key, id)| {
                 self.board_poster(ws, key)
                     .is_none_or(|image| image.id != id)
@@ -350,10 +392,15 @@ impl GpuPreviewPipeline {
             .as_mut()
             .ok_or(SketchError::Changed)?;
         if let Some(result) = reply.filter(|r| r.ticket == ticket) {
-            let image = result
-                .frame
-                .and_then(bgra_frame_to_render_image)
-                .ok_or(SketchError::Busy)?;
+            let motion::Sample::Frame { frame, fallback } = result.sample? else {
+                // A second file starts on another tick, never in this batch.
+                sketch.due = sketch.due.max(now + Duration::from_millis(80));
+                return Ok(());
+            };
+            if let Some(session) = &mut sketch.session {
+                session.fallback = fallback;
+            }
+            let image = bgra_frame_to_render_image(frame).ok_or(SketchError::Busy)?;
             self.pending_drops.extend(sketch.image.replace(image));
             // Avoid saturating a CPU core on complex stacks. The rate is
             // bounded even if the main desk is repainting at 144 Hz.
@@ -382,6 +429,8 @@ impl GpuPreviewPipeline {
                 ticket,
                 scene,
                 posters: sketch.posters.clone(),
+                plan: sketch.session.as_ref().map(|session| session.plan.clone()),
+                elapsed,
                 size: crate::workspace::monitor_size(sketch.size, tier),
             })
             .map_err(|_| SketchError::Busy)?;

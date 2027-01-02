@@ -8,6 +8,7 @@ use std::sync::mpsc::TryRecvError;
 #[cfg(test)]
 mod tests;
 mod worker;
+pub(in crate::gpui_app) use worker::Sample;
 
 type Pad = (u16, u16);
 const DWELL: Duration = Duration::from_secs(1);
@@ -87,6 +88,7 @@ pub(in crate::gpui_app) struct HoverPreview {
     painted: Rc<Cell<bool>>,
     monitor_visible: Cell<bool>,
     worker: Option<worker::Sample>,
+    waiting_for_permit: bool,
     frame: Option<Arc<RenderImage>>,
     retired: Option<Arc<RenderImage>>,
 }
@@ -103,12 +105,17 @@ impl HoverPreview {
     pub(in crate::gpui_app) fn pointer_up(&mut self) {
         self.down = false;
     }
+    // The operator's pad has priority over background file thumbnails.
+    pub(in crate::gpui_app) fn sampling_or_pressed(&self) -> bool {
+        self.down || self.visit.is_some()
+    }
     pub(in crate::gpui_app) fn showing(&self) -> bool {
         self.visit.is_some_and(|visit| visit.visible)
     }
     pub(in crate::gpui_app) fn suspend(&mut self) {
         self.visit = None;
         self.worker = None;
+        self.waiting_for_permit = false;
         self.painted.set(false);
         if let Some(frame) = self.frame.take() {
             self.retired = Some(frame);
@@ -267,10 +274,18 @@ impl VoidCastStudioView {
         // live decoder, and stop a sample immediately when output starts.
         if outputs {
             state.worker = None;
-        } else if begin {
+            state.waiting_for_permit = false;
+        } else if begin || state.waiting_for_permit {
+            // A cancelled shelf thumbnail can still be releasing the lane.
+            // Retry contention only; never restart a failed or finished sample.
+            state.waiting_for_permit = false;
             if let Some(slot) = self.workspace.clip_matrix.slot(l, c) {
                 if let Some(path) = slot.media_path.as_deref() {
-                    state.worker = worker::Sample::start(path, slot.transport.range());
+                    if Sample::busy() {
+                        state.waiting_for_permit = true;
+                    } else {
+                        state.worker = Sample::start(path, slot.transport.range());
+                    }
                 }
             }
         }

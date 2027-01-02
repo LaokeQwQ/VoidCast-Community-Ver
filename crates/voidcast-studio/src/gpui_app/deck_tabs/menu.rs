@@ -74,7 +74,7 @@ impl VoidCastStudioView {
             format!("{}/{}", page.count, MAX_DECKS)
         };
         let details =
-            context_ui::action(p, "icons/sliders.svg", title, format!("Deck {}", index + 1));
+            context_ui::action(p, "icons/sliders.svg", title, desk.deck_page_label(index));
         menu = menu.item(if can_open {
             page.item(view, details, Action::Edit)
         } else {
@@ -102,8 +102,7 @@ impl VoidCastStudioView {
                         let item = PopupMenuItem::element(move |_, _| {
                             h_flex()
                                 .flex_1()
-                                .gap(px(9.))
-                                .h(px(27.))
+                                .gap(px(8.))
                                 .items_center()
                                 .child(
                                     div()
@@ -152,7 +151,7 @@ impl VoidCastStudioView {
         let p = desk.theme.palette;
         let summary = Tally::read(&desk.workspace, index);
         let label = layer_strip::pad_caption(&desk.deck_title(index), 166., 13.);
-        let menu = context_ui::panel(menu, p, label, format!("Deck {}", index + 1));
+        let menu = context_ui::panel(menu, p, label, desk.deck_page_label(index));
         let active = index == page.active;
         let label = if active {
             desk.tr(crate::msg::desk::CURRENT_DECK)
@@ -200,15 +199,21 @@ impl VoidCastStudioView {
             let title = desk.deck_title(index);
             let name = layer_strip::pad_caption(&title, 178., 13.);
             let tally = Tally::read(ws, index);
-            let tone = color(page.color, p.arena_muted());
+            let tone = tab_tint(page.color, desk.theme);
             let item = PopupMenuItem::element(move |_, _| {
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .h(px(30.))
                     .gap(px(8.))
-                    .child(div().size(px(10.)).rounded(px(3.)).bg(to_gpui_rgb(tone)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(TAB_MARKER))
+                            .h(px(15.))
+                            .rounded(px(TAB_MARKER / 2.))
+                            .bg(to_gpui_rgb(tone)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(
                         div()

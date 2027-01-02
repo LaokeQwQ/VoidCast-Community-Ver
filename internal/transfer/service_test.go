@@ -3,7 +3,6 @@ package transfer
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,11 +17,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 type fixture struct {
 	payload []byte
-	key     ed25519.PublicKey
+	key     PublisherKey
 	signed  manifest
 	path    string
 }
@@ -78,7 +79,11 @@ func (x fixture) newService(t *testing.T) *Service {
 func TestTrustedManifest(t *testing.T) {
 	x := makeFixture(t, []byte("asset"), "https://cdn.example/asset.mp4?x=1&y=2")
 	raw := x.signed.encode()
-	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	pub, _, err := mldsa65.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := PublisherKey{pub}
 	if _, err := verifyManifest(raw, other); err == nil {
 		t.Fatal("accepted different publisher")
 	}

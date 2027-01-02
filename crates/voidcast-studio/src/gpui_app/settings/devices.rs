@@ -93,6 +93,7 @@ impl VoidCastStudioView {
     }
 
     pub(in crate::gpui_app) fn cancel_settings_actions(&mut self) {
+        self.cancel_lighting();
         self.output_settings.cancel();
         self.network_panel.cancel_ndi_actions();
         self.network_panel.link_arm = Default::default();
