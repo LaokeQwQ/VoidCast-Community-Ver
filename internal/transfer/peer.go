@@ -112,10 +112,7 @@ func validHex(s string, n int) bool {
 // A digest can only select a local signed receipt, never an arbitrary path.
 // Receipt contents (including the origin URL) stay on the local machine.
 func (p *peer) approved(hash string) (Asset, bool) {
-	if !validHex(hash, 64) {
-		return Asset{}, false
-	}
-	data, err := readFile(filepath.Join(p.service.cache, hash+".receipt"), manifestLimit)
+	data, err := readReceipt(p.service.cache, hash)
 	if err != nil {
 		return Asset{}, false
 	}
